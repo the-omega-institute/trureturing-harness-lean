@@ -275,12 +275,70 @@ mod installed {
         }
     }
 
+    fn recorded_compiler_pin() {
+        use serde_json::{Value, json};
+        let repo = "the-omega-institute/trureturing";
+        let row = json!({"id":10,"run_attempt":2,"event":"schedule","head_branch":"dev",
+            "path":".github/workflows/cache-release-publish.yml","repository":{"full_name":repo},
+            "head_repository":{"full_name":repo},"status":"completed","conclusion":"failure"});
+        let source = "a".repeat(40);
+        let dir = Drivers::stage("recorded", &[("output", b"unchanged\n")]);
+        let cmd = dir.pin_command();
+        let check = |case: &str, expected: &str, input: &Value, events: &str, ok: bool| {
+            fs::write(dir.0.join("reads"), "").unwrap();
+            let path = dir.0.join("attempt");
+            fs::write(&path, input.to_string()).unwrap();
+            let mut child = Command::new(cmd.get_program());
+            let out = child
+                .current_dir(&dir.0)
+                .env_clear()
+                .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+                .env("REPORT_FOLLOW_CASE", case)
+                .args(["verify-report-parent", expected, "10", "2"])
+                .stdin(fs::File::open(path).unwrap())
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(if ok { 0 } else { 1 }),
+                "{case}: {out:?}"
+            );
+            assert_eq!(out.stdout, if ok { "null\n" } else { "" }.as_bytes());
+            assert_eq!(out.stderr.is_empty(), ok, "{case}: {out:?}");
+            assert!(!dir.0.join("unexpected").exists());
+            assert_eq!(
+                fs::read_to_string(dir.0.join("reads")).unwrap().trim(),
+                events,
+                "{case}"
+            );
+            assert_eq!(fs::read(dir.0.join("output")).unwrap(), b"unchanged\n");
+        };
+        let full = "first second pin";
+        check("recorded-valid", &source, &row, full, true);
+        for (field, value) in [
+            ("run_attempt", json!(3)),
+            ("id", json!(11)),
+            ("head_repository", json!({"full_name":"fork/host"})),
+        ] {
+            let mut wrong = row.clone();
+            wrong[field] = value;
+            check("recorded-valid", &source, &wrong, "", false);
+        }
+        for case in ["recorded-expired", "recorded-duplicate"] {
+            check(case, &source, &row, "first second", false);
+        }
+        check("recorded-corrupt", &source, &row, full, false);
+        check("recorded-valid", &"b".repeat(40), &row, full, false);
+        check("recorded-valid", &source, &row, full, true);
+    }
+
     #[test]
     #[ignore = "requires the installed compiler and staged replay commands"]
     fn report_pin() {
         use serde_json::{Value, json};
         use std::time::{Duration, Instant};
 
+        recorded_compiler_pin();
         let reader = PathBuf::from(env::var_os("REPLAY_COMMANDS").unwrap())
             .canonicalize()
             .unwrap();

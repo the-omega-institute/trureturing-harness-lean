@@ -233,6 +233,22 @@ pub(super) fn run(name: &str, args: &[&str], case: &str) {
         "head_repository":{"full_name":REPO}});
     let mut next = false;
     let data = match path {
+        _ if case.starts_with("recorded-") => {
+            next = match path {
+                "actions/runs/10/artifacts?per_page=100" => true,
+                "actions/runs/10/artifacts?per_page=100&page=2" => false,
+                _ => panic!("unexpected backfill read {path}"),
+            };
+            record(if next { "first" } else { "second" });
+            let expired = (next && case != "recorded-duplicate") || case == "recorded-expired";
+            let digest = if case == "recorded-corrupt" {
+                "0".repeat(64)
+            } else {
+                format!("{:x}", Sha256::digest(pin(case)))
+            };
+            json!({"artifacts":[{"name":"generation-pin-10","id":if next {72} else {73},
+                "expired":expired, "digest":format!("sha256:{digest}")}]})
+        }
         "actions/workflows/cache-release-publish.yml/runs?branch=dev&status=in_progress&per_page=100"
             if case != "ended" =>
         {

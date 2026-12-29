@@ -157,6 +157,23 @@ mod native {
         }
     }
 
+    // Keep the issued Python 3.12 pathlib absence rules for both stat
+    // and lstat. Access and I/O errors identify the queried path.
+    fn observed(path: &Path, lookup: io::Result<fs::Metadata>) -> Result<Option<fs::FileType>> {
+        match lookup {
+            Ok(meta) => Ok(Some(meta.file_type())),
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::EBADF | libc::ELOOP)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(io_message(&e, path.as_os_str()).into()),
+        }
+    }
+
     fn clean(state: &Path) -> Result<()> {
         let entries = fs::read_dir(state).map_err(|e| io_message(&e, state.as_os_str()))?;
         for child in entries {
@@ -166,10 +183,13 @@ mod native {
                 continue;
             }
             let path = child.path();
-            let kind = child
-                .file_type()
-                .map_err(|e| io_message(&e, path.as_os_str()))?;
-            if remove_tree(kind.is_dir(), kind.is_symlink()) {
+            // The top-level is_dir check follows a link before deciding
+            // whether to unlink it. A denied target must leave the link in
+            // place. Only a real directory can enter recursive removal.
+            let directory = observed(&path, fs::metadata(&path))?.is_some_and(|k| k.is_dir());
+            let link = directory
+                && observed(&path, fs::symlink_metadata(&path))?.is_some_and(|k| k.is_symlink());
+            if remove_tree(directory, link) {
                 fs::remove_dir_all(&path)
             } else {
                 fs::remove_file(&path)
@@ -331,23 +351,10 @@ mod native {
             .ok_or("regenerate() missing 1 required positional argument: 'root'")?;
         let root = Path::new(root);
         let state = root.join(STATE);
-        // pathlib 3.12 treats these four errors as absent. In particular,
-        // a permission failure must be reported before invoking Lake.
         let kind = if argv.is_empty() {
             None
         } else {
-            match fs::symlink_metadata(&state) {
-                Ok(meta) => Some(meta.file_type()),
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::ENOENT | libc::ENOTDIR | libc::EBADF | libc::ELOOP)
-                    ) =>
-                {
-                    None
-                }
-                Err(e) => return Err(io_message(&e, state.as_os_str()).into()),
-            }
+            observed(&state, fs::symlink_metadata(&state))?
         };
         if let Some(error) = super::refusal(argv.is_empty(), kind.is_some_and(|k| k.is_symlink())) {
             return Err(error.into());
@@ -511,6 +518,47 @@ mod native {
             let long = root.path().join("x".repeat(512));
             let args = [long.into_os_string(), "reader".into()];
             assert!(regenerate(&args, |_, _| panic!()).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn denied_link_target_stops_before_unlinking_and_recovers() -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir()?;
+            let state = root.path().join(STATE);
+            fs::create_dir_all(&state)?;
+            let private = root.path().join("no search");
+            fs::create_dir(&private)?;
+            let file = private.join("target");
+            fs::write(&file, b"private")?;
+            let alias = state.join("alias");
+            symlink(&file, &alias)?;
+            let original = fs::metadata(&private)?.permissions();
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
+            let inaccessible =
+                fs::metadata(&alias).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+            let args = [root.path().as_os_str().to_owned(), "lake".into()];
+            let mut called = false;
+            let result = inaccessible.then(|| {
+                regenerate(&args, |_, _| {
+                    called = true;
+                    Ok(())
+                })
+            });
+            fs::set_permissions(&private, original)?;
+            if let Some(attempt) = result {
+                assert!(!called);
+                assert!(alias.is_symlink());
+                assert!(attempt
+                    .unwrap_err()
+                    .to_string()
+                    .ends_with(&quote(alias.as_os_str())));
+            }
+            regenerate(&args, |_, _| {
+                assert!(!alias.is_symlink());
+                Ok(())
+            })?;
+            assert_eq!(fs::read(file)?, b"private");
             Ok(())
         }
 

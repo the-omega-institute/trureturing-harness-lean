@@ -81,6 +81,13 @@ mod cache_profile;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(same => ensures
+    same == (dev == expected_dev && inode == expected_inode),
+))]
+fn same_file(dev: u64, inode: u64, expected_dev: u64, expected_inode: u64) -> bool {
+    dev == expected_dev && inode == expected_inode
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (host && (count == 0 || count == 1 && regenerate)),
 ))]

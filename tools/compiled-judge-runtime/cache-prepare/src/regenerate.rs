@@ -37,7 +37,7 @@ fn refusal(empty: bool, link: bool) -> Option<&'static str> {
 #[cfg_attr(verus_keep_ghost, verus_spec(rc => ensures
     rc == if success { 0u8 } else { 1u8 },
 ))]
-fn result_code(success: bool) -> u8 {
+pub(crate) fn result_code(success: bool) -> u8 {
     if success {
         0
     } else {
@@ -68,7 +68,7 @@ fn a_clean_child_exit_does_not_override_interruption() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{launch, observed, phase, run};
+pub(crate) use native::{direct, io_message, launch, observed, phase, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -125,7 +125,7 @@ mod native {
         text
     }
 
-    fn io_message(error: &io::Error, path: &OsStr) -> String {
+    pub(crate) fn io_message(error: &io::Error, path: &OsStr) -> String {
         let text = error.to_string();
         match error.raw_os_error() {
             Some(n) => {
@@ -293,35 +293,38 @@ mod native {
         }
     }
 
-    pub(crate) fn launch(
-        root: &Path,
-        argv: &[OsString],
-        regenerate: bool,
-        mut relay: Option<&mut Relay>,
-    ) -> Result<ExitStatus> {
-        let program = &argv[0];
+    // Last setup step for our inherited-environment commands. execve needs
+    // the effective environment, including removals and the selected PATH.
+    pub(crate) fn direct(child: &mut Command) -> Result<()> {
+        let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+        for (key, value) in child.get_envs() {
+            if let Some(value) = value {
+                env.insert(key.to_owned(), value.to_owned());
+            } else {
+                env.remove(key);
+            }
+        }
+        let program = child.get_program();
         let candidates = if program.as_bytes().contains(&b'/') {
             vec![CString::new(program.as_bytes())?]
         } else {
-            let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
-            std::env::split_paths(&path)
+            let path = env
+                .get(OsStr::new("PATH"))
+                .map_or(OsStr::new("/bin:/usr/bin"), OsString::as_os_str);
+            std::env::split_paths(path)
                 .map(|dir| CString::new(dir.join(program).as_os_str().as_bytes()))
                 .collect::<std::result::Result<Vec<_>, _>>()?
         };
-        let arguments = Strings::new(argv.iter().cloned())?;
-        let environment = Strings::new(
-            std::env::vars_os()
-                .filter(|(key, _)| key != crate::lake::prebuilt::CANCEL)
-                .filter(|(key, _)| !regenerate || key != REGENERATE)
-                .map(|(mut key, value)| {
-                    key.push("=");
-                    key.push(value);
-                    key
-                })
-                .chain(regenerate.then(|| format!("{REGENERATE}=1").into())),
+        let arguments = Strings::new(
+            std::iter::once(program)
+                .chain(child.get_args())
+                .map(OsStr::to_owned),
         )?;
-        let mut child = Command::new(program);
-        child.current_dir(root);
+        let environment = Strings::new(env.into_iter().map(|(mut key, value)| {
+            key.push("=");
+            key.push(value);
+            key
+        }))?;
         // Like subprocess.run, use execve directly: execvp may run a shell
         // after ENOEXEC. The parent retains all its descriptors and locks.
         // SAFETY: only async-signal-safe syscalls and preallocated vectors
@@ -360,6 +363,24 @@ mod native {
                     .unwrap_or(last))
             });
         }
+        Ok(())
+    }
+
+    pub(crate) fn launch(
+        root: &Path,
+        argv: &[OsString],
+        regenerate: bool,
+        mut relay: Option<&mut Relay>,
+    ) -> Result<ExitStatus> {
+        let mut child = Command::new(&argv[0]);
+        child
+            .current_dir(root)
+            .args(&argv[1..])
+            .env_remove(crate::lake::prebuilt::CANCEL);
+        if regenerate {
+            child.env(REGENERATE, "1");
+        }
+        direct(&mut child)?;
         if let Some(channel) = &mut relay {
             channel.poll()?;
         }

@@ -10,13 +10,6 @@ pub(crate) fn request(local: bool, plan: bool, same_root: bool, same_exe: bool) 
     local && plan && same_root && same_exe
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(same => ensures
-    same == (dev == expected_dev && inode == expected_inode),
-))]
-fn same_guard(dev: u64, inode: u64, expected_dev: u64, expected_inode: u64) -> bool {
-    dev == expected_dev && inode == expected_inode
-}
-
 // Pass the writer number over a private, one-use socket. A competing
 // invocation must not be able to name a separate fd at the instant the
 // real owner releases its lock. Keep the sending end in the outer reader
@@ -130,7 +123,7 @@ pub(crate) fn inherited(
     let actual = writer.metadata()?;
     let expected = fs::symlink_metadata(path)?;
     if !expected.is_file()
-        || !same_guard(actual.dev(), actual.ino(), expected.dev(), expected.ino())
+        || !crate::same_file(actual.dev(), actual.ino(), expected.dev(), expected.ino())
     {
         return Err("wrong scoped writer descriptor".into());
     }

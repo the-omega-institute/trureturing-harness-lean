@@ -339,7 +339,7 @@ mod native {
     use super::*;
     use crate::dispatch::{logged, Reader, Task};
     use crate::ordinary::{child, reader, requested};
-    use crate::workspace::native::{exit_status, Result};
+    use crate::workspace::native::Result;
     use crate::{build_work::quoted, unique_json};
     use rustix::fs::{access, Access};
     use serde_json::Value;
@@ -354,7 +354,6 @@ mod native {
         process::Command,
     };
 
-    const NATIVE: &str = "tools/lean-inspector/native.py";
     // Program roots of both pinned #839 program_inputs.py files (740d23ca).
     pub(crate) const PROGRAMS: [(&str, &str); 3] = [
         ("leanInspector/reportWorkspace", "ReportWorkspace"),
@@ -659,6 +658,76 @@ mod native {
         }
     }
 
+    // The workspace may be reached via a hard link or a symlink. Compare
+    // the selected file, not its spelling, before asking MSBuild anything.
+    fn workspace_reader(root: &Path, producer: &Path) -> io::Result<bool> {
+        let workspace = root.join("tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll");
+        let Some(local) = metadata(&workspace)? else {
+            return Ok(false);
+        };
+        let chosen = fs::metadata(producer)?;
+        Ok(crate::same_file(
+            local.dev(),
+            local.ino(),
+            chosen.dev(),
+            chosen.ino(),
+        ))
+    }
+
+    fn query(root: &Path, cmd: &mut Command) {
+        cmd.env("FULL_BUILD", "0")
+            .arg("msbuild")
+            .arg(root.join("tools/StrataLint.Lean/StrataLint.Lean.csproj"))
+            .args([
+                "-question",
+                "-p:Configuration=Release",
+                "-nologo",
+                "-v:quiet",
+            ]);
+    }
+
+    fn check_workspace(root: &Path, logs: &Path, mut cmd: Command) -> Result<u8> {
+        use crate::dispatch::{foreground, supervise};
+        use crate::regenerate::{direct, io_message, phase, result_code};
+        use std::io::Write;
+
+        const NAME: &str = "native-check-workspace-producer";
+        let path = env::var_os("STRATALINT_INSPECTOR_PHASES")
+            .filter(|p| !p.is_empty())
+            .map(|p| root.join(p).into_os_string());
+        query(root, &mut cmd);
+        logged(logs, "producer-check", true, |out, mut err| {
+            cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
+            direct(&mut cmd)?;
+            phase(NAME, path.as_deref(), None);
+            let result = foreground(|| {
+                if let Some(code) = crate::interrupt::signal_exit() {
+                    return Ok(code);
+                }
+                let current = match cmd.spawn() {
+                    Ok(child) => {
+                        let status = supervise(child, None)?;
+                        if !status.success() {
+                            writeln!(err, "lean-inspector-native: prebuilt utility reader needs a build; run make lean-report-prepare with the same LEAN_TARGETS or FULL_BUILD=1")?;
+                        }
+                        status.success()
+                    }
+                    Err(error) => {
+                        writeln!(
+                            err,
+                            "lean-inspector-native: {}",
+                            io_message(&error, cmd.get_program())
+                        )?;
+                        false
+                    }
+                };
+                Ok(result_code(current))
+            });
+            phase(NAME, path.as_deref(), Some(matches!(result, Ok(0))));
+            result
+        })
+    }
+
     fn shared_inputs() -> [Member; 3] {
         [
             "Inspector",
@@ -688,27 +757,10 @@ mod native {
                     format!("missing prebuilt Lean producer DLL: {}", producer.display()).into(),
                 );
             }
-            let workspace =
-                root.join("tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll");
-            if let Some(local) = metadata(&workspace)? {
-                let chosen = fs::metadata(producer)?;
-                if (local.dev(), local.ino()) == (chosen.dev(), chosen.ino()) {
-                    let mut cmd = child(driver, root, guard, "python3");
-                    cmd.env("FULL_BUILD", "0")
-                        .arg("-B")
-                        .arg(root.join(NATIVE))
-                        .arg("check-workspace-producer")
-                        .arg(root);
-                    let code = logged(logs, "producer-check", true, |out, err| {
-                        Ok(exit_status(
-                            cmd.stdout(out.try_clone()?)
-                                .stderr(err.try_clone()?)
-                                .status()?,
-                        ))
-                    })?;
-                    if code != 0 {
-                        return Ok(Programs::Failed(code));
-                    }
+            if workspace_reader(root, producer)? {
+                let code = check_workspace(root, logs, child(driver, root, guard, "dotnet"))?;
+                if code != 0 {
+                    return Ok(Programs::Failed(code));
                 }
             }
             let lake = installed_lake(root)?;
@@ -788,6 +840,63 @@ mod native {
     mod tests {
         use super::*;
         use serde_json::json;
+
+        #[test]
+        fn workspace_identity_follows_links_but_not_copies() -> Result<()> {
+            use std::os::unix::fs::symlink;
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let dll = root.join("tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll");
+            let other = root.join("selected.dll");
+            fs::write(&other, b"same bytes")?;
+            assert!(!workspace_reader(root, &other)?);
+            fs::create_dir_all(dll.parent().unwrap())?;
+            fs::copy(&other, &dll)?;
+            assert!(workspace_reader(root, &dll)?);
+            assert!(!workspace_reader(root, &other)?);
+            fs::remove_file(&other)?;
+            fs::hard_link(&dll, &other)?;
+            assert!(workspace_reader(root, &other)?);
+            fs::remove_file(&other)?;
+            symlink(&dll, &other)?;
+            assert!(workspace_reader(root, &other)?);
+            assert!(!crate::same_file(1, 2, 3, 2));
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_query_never_requests_a_build() {
+            let mut cmd = Command::new("dotnet");
+            query(Path::new("/work tree"), &mut cmd);
+            assert!(cmd.get_args().eq([
+                "msbuild",
+                "/work tree/tools/StrataLint.Lean/StrataLint.Lean.csproj",
+                "-question",
+                "-p:Configuration=Release",
+                "-nologo",
+                "-v:quiet",
+            ]));
+            assert_eq!(
+                cmd.get_envs().find(|(k, _)| *k == "FULL_BUILD").unwrap().1,
+                Some(OsStr::new("0"))
+            );
+        }
+
+        #[test]
+        fn malformed_query_executable_cannot_succeed_via_the_shell() -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let tool = root.join("dotnet");
+            // A newline is not an executable image, but a shell accepts it.
+            fs::write(&tool, b"\n")?;
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755))?;
+            let mut cmd = Command::new(&tool);
+            cmd.current_dir(root);
+            assert_eq!(check_workspace(root, root, cmd)?, 1);
+            assert_eq!(fs::read(root.join("producer-check.exit.log"))?, b"1\n");
+            Ok(())
+        }
 
         #[test]
         fn explicit_lake_never_falls_through_to_path() -> Result<()> {

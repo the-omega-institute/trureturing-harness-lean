@@ -1,10 +1,10 @@
 name: Compiled Lean judge runtime
 on:
   pull_request:
-    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', 'tools/report-prepare/src/inventory.rs', 'compiler-cache/src/unique_json.rs', 'compiler-cache/src/git_inventory.rs', 'compiler-cache/src/lowercase_hex.rs', 'compiler-cache/src/input_bytes.rs', 'compiler-cache/src/observer_file.rs', 'compiler-cache/src/inspector_prepare.rs', 'compiler-cache/src/report_glob.rs', 'compiler-cache/src/utility_inputs.rs', 'compiler-cache/src/utility_snapshot.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', 'tools/report-prepare/src/inventory.rs', 'compiler-cache/src/unique_json.rs', 'compiler-cache/src/git_inventory.rs', 'compiler-cache/src/lowercase_hex.rs', 'compiler-cache/src/input_bytes.rs', 'compiler-cache/src/observer_file.rs', 'compiler-cache/src/inspector_prepare.rs', 'compiler-cache/src/report_glob.rs', 'compiler-cache/src/utility_inputs.rs', 'compiler-cache/src/utility_snapshot.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:

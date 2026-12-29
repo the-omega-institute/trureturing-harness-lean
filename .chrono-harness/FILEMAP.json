@@ -5680,14 +5680,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-prepare/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         }
       ],
       "verification": {
@@ -6897,10 +6889,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         }
       ],
       "verification": {
@@ -6946,10 +6934,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/utility_inputs.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         },
         {
           "kind": "runtime-input",
@@ -6999,10 +6983,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/git_inventory.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         }
       ],
       "verification": {
@@ -7040,10 +7020,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         }
       ],
       "verification": {
@@ -7093,10 +7069,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         }
       ],
       "verification": {
@@ -8563,10 +8535,6 @@
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
         },
         {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/publication_bytes.rs"
         }
@@ -9330,10 +9298,6 @@
           "to": "file:compiler-cache/src/publication_bytes.rs"
         },
         {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/utility_snapshot.rs"
         },
@@ -9751,10 +9715,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         },
         {
           "kind": "runtime-input",

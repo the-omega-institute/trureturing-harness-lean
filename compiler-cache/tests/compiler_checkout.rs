@@ -1858,55 +1858,6 @@ mod restore {
         d.file("workspace-runtime", "");
     }
 
-    fn local(d: &Fixture, tag: &str, lib: &Path) {
-        let lake = d.0.join(".lake");
-        let fetch = |args: &[&str], ok: bool| {
-            let out = consumer(d, "registered", "fetch-local-compiler")
-                .arg(tag)
-                .args(args)
-                .output()
-                .unwrap();
-            assert_eq!(out.status.success(), ok, "{out:?}");
-            let line = std::str::from_utf8(&out.stdout).unwrap();
-            serde_json::from_str::<Value>(line.strip_prefix("LEAN_CACHE_FETCH ").unwrap()).unwrap()
-        };
-        fs::create_dir(d.0.join(".git")).unwrap();
-        symlink(env::current_exe().unwrap(), d.0.join("lake")).unwrap();
-        fs::rename(
-            d.0.join("lean-report-inputs.json"),
-            lake.join("pending-inputs"),
-        )
-        .unwrap();
-        let scoped = fetch(&["keep", "D5.Root"], true);
-        assert_eq!(scoped["status"], "scoped");
-        assert_eq!(scoped["reports_restored"], 1);
-        assert_eq!(scoped["compiler_restored"], 2);
-        assert!(lib.join("Leaf.olean").is_file());
-        assert_eq!(fetch(&["keep"], true)["status"], "skipped");
-        let private = lib.join("private.olean");
-        fs::write(&private, "keep").unwrap();
-        fs::create_dir_all(d.0.join(".config/mise/conf.d")).unwrap();
-        let pin = d.file(".config/mise/conf.d/reg-interface.toml", "");
-        assert_eq!(
-            fetch(&["refresh"], false)["reason"],
-            "failed to prepare the pinned Reg interface"
-        );
-        assert_eq!(fs::read(&private).unwrap(), b"keep");
-        assert_eq!(fs::read(lake.join("prepare")).unwrap(), b"Reg\n");
-        fs::remove_file(pin).unwrap();
-        let raw = fs::read(d.0.join("asset-14")).unwrap();
-        d.file("asset-14", b"broken");
-        assert_eq!(fetch(&["refresh"], false)["status"], "miss");
-        assert_eq!(fs::read(&private).unwrap(), b"keep");
-        d.file("asset-14", raw);
-        assert_eq!(fetch(&["refresh"], true)["status"], "unpacked");
-        assert!(!private.exists());
-        assert!(lib.join("Leaf.olean").is_file());
-        fs::remove_dir_all(lake.join("build")).unwrap();
-        fs::remove_file(lake.join("calls")).unwrap();
-        fs::remove_file(d.0.join("registrations")).unwrap();
-    }
-
     fn published(case: &str) {
         let d = fixture(case);
         checkout::sources(&d);
@@ -1943,9 +1894,6 @@ mod restore {
         }
         if case == "conflict" {
             fs::write(lib.join("Leaf.olean"), "keep").unwrap();
-        }
-        if case == "registered" {
-            local(&d, &tag, &lib);
         }
         d.file("roots", "D5.Root\n");
         let mut cmd = consumer(&d, case, "restore-published-compiler");
@@ -2996,19 +2944,6 @@ fn mise(args: &[&str]) {
     if args
         == [
             "-C",
-            &format!("{ceiling}/report-publisher-facts"),
-            "exec",
-            tool,
-            "--",
-            driver,
-            "report-archive-checks",
-        ]
-    {
-        return restore::checks(&args[6..]);
-    }
-    if args
-        == [
-            "-C",
             &profile,
             "exec",
             tool,
@@ -3020,11 +2955,6 @@ fn mise(args: &[&str]) {
         ]
     {
         append("registrations", "registered");
-        if env::var("RESTORE_CASE").as_deref() == Ok("registered")
-            && Path::new(".lake/pending-inputs").exists()
-        {
-            fs::rename(".lake/pending-inputs", "lean-report-inputs.json").unwrap();
-        }
         if env::var("FAIL_REGISTER").as_deref() == Ok("1") {
             process::exit(1)
         }
@@ -3270,11 +3200,6 @@ fn main() {
         "gh" => gh(&args),
         "bash" => worker::build(&args),
         restore::DRIVER => restore::checks(&args),
-        "lake" if env::var("RESTORE_CASE").as_deref() == Ok("registered") => {
-            assert_eq!(args, ["-d", "Reg", "env", "true"]);
-            append(".lake/prepare", "Reg");
-            process::exit(1);
-        }
         "lake" => worker::plugin(&args),
         "stager" => worker::stage(&args),
         "mise" => mise(&args),

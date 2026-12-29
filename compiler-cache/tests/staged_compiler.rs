@@ -1721,6 +1721,50 @@ esac
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+fn restore_inputs() -> [(&'static str, &'static [u8]); 4] {
+    [
+        ("exact.py", include_bytes!("../exact.py")),
+        ("restore.py", include_bytes!("../restore.py")),
+        ("report.py", include_bytes!("../report.py")),
+        (
+            "ModuleArtifactHashes.lean",
+            include_bytes!("../ModuleArtifactHashes.lean"),
+        ),
+    ]
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+#[ignore = "requires the assembled compiler-cache Release layout"]
+fn installed_restore_inputs_match_sources() {
+    let executable = std::env::var_os("STAGED_PUBLICATION_BINARY")
+        .expect("requires the installed compiler publication binary");
+    let bin = std::path::Path::new(&executable).parent().unwrap();
+    for (name, source) in restore_inputs() {
+        assert!(fs::read(bin.join(name)).unwrap() == source, "{name}");
+    }
+    let mut files = fs::read_dir(bin)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "ModuleArtifactHashes.lean",
+            "cache.json",
+            "exact.py",
+            "registry.json",
+            "report.py",
+            "restore.py",
+            "trureturing-compiler-cache",
+            "trureturing-compiler-publication",
+            "trureturing-report-admission",
+        ]
+    );
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 #[ignore = "requires the assembled compiler-cache Release layout"]

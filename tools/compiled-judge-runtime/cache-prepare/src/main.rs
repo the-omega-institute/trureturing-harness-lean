@@ -353,6 +353,7 @@ mod native {
             }
             argv[0] = lake;
         }
+        let mut owner = None;
         crate::lake::scoped::run(
             &root,
             &argv,
@@ -360,15 +361,14 @@ mod native {
             || crate::sparse::matches_plan(&root, &plan, command),
             |cmd, writer| {
                 if command[0] == "inputs" {
-                    use std::os::fd::AsRawFd;
-                    inherit_guard(cmd, writer);
-                    cmd.arg(writer.as_raw_fd().to_string());
+                    owner = Some(crate::scoped_inputs::attach(cmd, writer)?);
                 }
+                Ok(())
             },
         )
     }
 
-    fn scoped_inputs(host: &OsStr, descriptor: &OsStr) -> Result<u8> {
+    fn scoped_inputs(host: &OsStr) -> Result<u8> {
         let root = env::current_dir()?;
         let exe = env::current_exe()?.canonicalize()?;
         let plan = env::var_os("LEAN_CACHE_SPARSE_PLAN").unwrap_or_default();
@@ -386,7 +386,7 @@ mod native {
             &root.join(".lake"),
             &home.join(".cache/stratalint-lean-cache-guards"),
         );
-        let _writer = crate::scoped_inputs::inherited(&path, descriptor)?;
+        let _writer = crate::scoped_inputs::inherited(&path, &std::io::stdin())?;
         if !crate::sparse::matches_plan(&root, &plan, &["inputs".into()])? {
             return Err("scoped inputs differ from the selected preparation plan".into());
         }
@@ -594,8 +594,8 @@ mod native {
         }
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
-            [op, host, descriptor] if op == "scoped-inputs" => {
-                return scoped_inputs(host, descriptor).unwrap_or_else(|e| {
+            [op, host] if op == "scoped-inputs" => {
+                return scoped_inputs(host).unwrap_or_else(|e| {
                     eprintln!("lean-inspector-native: {e}");
                     1
                 });

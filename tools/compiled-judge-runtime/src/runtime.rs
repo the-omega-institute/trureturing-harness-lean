@@ -19,11 +19,9 @@ mod native {
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
-    const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
-    const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
         "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
 
@@ -67,7 +65,6 @@ mod native {
             .lines()
             .chain(frozen_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
-            .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
             .chain(archive_inputs.lines())
         {
             let relative = Path::new(name);
@@ -382,6 +379,9 @@ mod native {
         }
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
+        if matches!(entry, Entry::Build) {
+            return crate::public_build::run(&root, package, targets);
+        }
         let (cache, guard) = shared_guard(&root)?;
         if scoped_mathlib(&entry) {
             // Read the issuer and installed stamp under the same guard as the launcher.
@@ -434,21 +434,7 @@ mod native {
                     DRIVER,
                 )
             }
-            Entry::Build => {
-                let profile = root.join("Meta/lake-build-plan");
-                let tool = "http:trureturing-lake-build-plan";
-                install_tool(&profile, "mise.toml", tool)?;
-                let planner = which(&profile, "mise.toml", tool, PLANNER)?;
-                let mut build = command("/bin/bash");
-                build
-                    .current_dir(&root)
-                    .arg(root.join(BUILD_LAUNCHER))
-                    .arg("--build")
-                    .args(targets)
-                    .env("TRURETURING_LAKE_BUILD_PLAN", planner);
-                cache_reader(&mut build, package)?;
-                (build, "/bin/bash")
-            }
+            Entry::Build => unreachable!("public builds run before shared installation"),
             Entry::EnsureCache | Entry::FetchMathlib | Entry::FetchMathlibRoots => {
                 let mut cache = if matches!(entry, Entry::EnsureCache) {
                     let mut ensure = command("/bin/bash");

@@ -458,16 +458,26 @@ pub(crate) mod native {
         config: &Path,
         interfaces: &[(&'static str, PathBuf)],
     ) -> Result<()> {
-        // The workspace owner reads the caller's live locks and writes only to the staged tools tree.
         checked_status(
-            command(workspace)
-                .arg("prepare")
-                .arg(root)
-                .arg(stage.join("tools"))
-                .env(REG_CONFIG, config)
-                .envs(interfaces.iter().cloned())
-                .stdout(Stdio::null()),
+            &mut reg_command(workspace, root, &stage.join("tools"), config, interfaces),
             "prepare Reg workspace",
         )
+    }
+
+    pub(crate) fn reg_command(
+        workspace: &Path,
+        root: &Path,
+        tools: &Path,
+        config: &Path,
+        interfaces: &[(&'static str, PathBuf)],
+    ) -> Command {
+        let mut cmd = command(workspace);
+        cmd.arg("prepare")
+            .arg(root)
+            .arg(tools)
+            .env(REG_CONFIG, config)
+            .envs(interfaces.iter().cloned())
+            .stdout(Stdio::null());
+        cmd
     }
 }

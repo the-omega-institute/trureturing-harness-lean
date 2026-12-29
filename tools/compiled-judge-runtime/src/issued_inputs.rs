@@ -45,8 +45,7 @@ pub(crate) use release::{original, Issued, MANIFEST};
 mod release {
     use super::{admit, complete, supplement};
     use crate::native::{
-        write_blob, Result, BUILD, BUILD_LAUNCHER, FETCH, MANAGED, PR_FACETS, READER, REPORT,
-        REPORT_SOURCES, REVISION,
+        write_blob, Result, FETCH, MANAGED, PR_FACETS, READER, REPORT, REPORT_SOURCES, REVISION,
     };
     use flate2::read::GzDecoder;
     use sha2::{Digest, Sha256};
@@ -336,7 +335,6 @@ mod release {
                         self.copy(dest, name, &format!("workspace/{name}"), false)?
                     }
                     REVISION | REPORT => self.copy(dest, name, name, false)?,
-                    BUILD => self.copy(dest, name, BUILD_LAUNCHER, false)?,
                     READER => self.copy(dest, name, PR_FACETS, false)?,
                     _ => return Err(format!("unknown source revision: {revision}").into()),
                 }
@@ -423,6 +421,7 @@ mod release {
                     name.as_str(),
                     "tools/lean-inspector/cache_prepare_inputs.py"
                         | "tools/lean-inspector/cache_prepare_native.py"
+                        | "tools/scripts/worktree/lean-cache-public-build.sh"
                 ) {
                     assert!(!payload.join(name).try_exists()?, "{name}");
                     continue;
@@ -445,7 +444,7 @@ mod release {
                 );
                 total += 1;
             }
-            assert_eq!(total, 364);
+            assert_eq!(total, 363);
             assert_eq!(digest(&fs::read(payload.join(FETCH))?), FROZEN_FETCH);
             assert_eq!(
                 digest(&fs::read(stage.path().join("source").join(FETCH))?),

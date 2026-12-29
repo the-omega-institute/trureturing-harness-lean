@@ -48,7 +48,7 @@ pub(super) fn execute(
         return refused(&bytes, &format!("{error}\n"));
     }
     Ok(command::run(
-        root,
+        admission,
         argv,
         &bytes,
         dependencies::fetch_budget(),

@@ -65,7 +65,7 @@ TRURETURING_RUNTIME_ISSUER="restore633/$PLATFORM" "$CARGO_TARGET_DIR/release/pac
 
 Set `TRURETURING_RUNTIME_ISSUER` for each invocation. The packager accepts a supported platform alone or with the `restore633/` or `profiles/` prefix. A missing or invalid selector fails before staging. Use a new output path for each invocation. The build reads the pinned archives directly. The Tools URL and revision identifiers in `provenance.json` describe their source history.
 
-The archive has a flat root with `trureturing-compiled-judge-runtime`, `runtime-files.txt`, `provenance.json`, the public Make launcher, and the 181 pinned source files under `tools/` and `LICENSE`. The 39 framework-dependent .NET publish files are under `managed/`. Keep the root layout and install .NET 10 on the host. The host supplies Bash, Git, Make, Python, its pinned Reg and Elan tools, and normal Lake compiler dependencies or caches. The original capacity fixture also requires the packaged `tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs`.
+The archive has a flat root with `trureturing-compiled-judge-runtime`, `runtime-files.txt`, `provenance.json`, and the 181 pinned source files under `tools/` and `LICENSE`. The 39 framework-dependent .NET publish files are under `managed/`. Keep the root layout and install .NET 10 on the host. The host supplies Bash, Git, Make, Python, its pinned Reg and Elan tools, and normal Lake compiler dependencies or caches. The original capacity fixture also requires the packaged `tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs`.
 
 Before publication the Rust packager reads each completed archive and checks that it contains exactly one regular launcher with mode `0755` and the expected bytes. The workflow treats the original restore and profile launchers as data. It packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against an extracted archive, use the following command.
 
@@ -105,9 +105,11 @@ Run `trureturing-compiled-judge-runtime --host-root HOST frozen-refresh` from an
 
 ## Public Make builds
 
-Run `trureturing-compiled-judge-runtime --host-root HOST build [TARGET ...]` in the host without the aggregate pin. The runtime prepares the shared workspace, resolves the host's planner from `Meta/lake-build-plan/mise.toml`, and runs the tools #165 launcher with the target arguments and the host as its working directory. The public launcher is installed at `tools/scripts/worktree/lean-cache-public-build.sh`. Earlier judge and frozen releases can reuse the same checkout and their original launcher.
+Run `trureturing-compiled-judge-runtime --host-root HOST build [TARGET ...]` without an aggregate pin. The runtime resolves the planner in `Meta/lean-build-workspace/mise.toml`. Supply named Lake targets or explicitly set `FULL_BUILD=1` for all default groups. Empty names and option arguments are refused. The entire plan must specify known workspaces in order, end at a group boundary and account for every target, including duplicates. With downstream targets, the planner appends Inspector targets to that group.
 
-Named targets and empty target lists follow the original Make admission rules. A full build requires `FULL_BUILD=1`. The launcher uses the bundled managed cache reader by default and honors a nonempty `STRATALINT_LEAN_PRODUCER_DLL` override.
+The Reg owner validates host pins and prepares three package overrides in a private directory directly under the checkout. Only Inspector and downstream builds need the packaged Lean sources. The private directory has the same depth as `tools`, so the package-relative root, Reg, dependency and output paths stay intact. The root and Reg groups run in their original workspaces. Each group runs Lake directly. The runtime starts Reg preparation and each Lake invocation in separate process groups. It stops remaining children before releasing the output or discarding private inputs. Executable scripts require an interpreter line. The first failing group stops the build. Normal exit and handled interruption remove the private inputs. Lake owns the resulting artifacts.
+
+This path skips the shared installation, Git common lock and managed cache reader. Reg preparation completes before the output guard is acquired. Only one writer may modify the same physical Lake output at a time, including when a Report worker uses that directory. Both new programs hold the checkout directory descriptor while writing, even with different home directories and before the first build creates .lake. The build, Report shard, dependency and archive writers inherit the descriptors so a killed launcher cannot expose live writes. No file is added to the checkout for this purpose. Older workers only honor the existing per-home guard, so mixed releases still require the same home directory. Public builds do not install the judge workspace for later commands. The nested judge and Report entries prepare their own inputs.
 
 ## Report shard inputs
 
@@ -121,7 +123,7 @@ requires consent.
 
 ## Ensure the compiler cache
 
-Use `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST ensure-cache` for the public cache ensure command. The runtime activates the original launcher and maintenance observer, selects the managed cache reader and forwards the native receipt. A caller may supply a donor or a reader and set `LEAN_CACHE_RESTORE_DEPENDENCIES=1` for a linked checkout. The compile layer uses `fetch-mathlib` to run the original guarded `lake exe cache get` when the receipt identifies missing dependency oleans.
+Use `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST ensure-cache` for the Actions dependency check. The runtime activates the original launcher and maintenance observer, selects the managed cache reader and forwards the native receipt. A caller may supply a donor or a reader and set `LEAN_CACHE_RESTORE_DEPENDENCIES=1` for a linked checkout. The compile layer uses `fetch-mathlib` to run the original guarded `lake exe cache get` when the receipt identifies missing dependency oleans.
 
 For explicit Mathlib module roots, run
 `trureturing-compiled-judge-runtime --host-root HOST fetch-mathlib-roots ROOT ...`.

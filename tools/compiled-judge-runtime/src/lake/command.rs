@@ -25,12 +25,18 @@ use std::time::{Duration, Instant};
 /// Keep Admission alive through this call. The enclosing signal scope owns the
 /// final exit override and the single LEAN_CACHE_INTERRUPTED diagnostic.
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn run(root: &Path, argv: &[OsString], receipt: &[u8], budget: Duration) -> u8 {
+pub(super) fn run(
+    admission: &admission::Admission,
+    argv: &[OsString],
+    receipt: &[u8],
+    budget: Duration,
+) -> u8 {
     let (mut out, mut err) = (Console(io::stdout()), Console(io::stderr()));
     let result = (|| {
         out.write_all(receipt)?;
         out.flush()?;
-        let mut cmd = invocation(root, argv)?;
+        let mut cmd = invocation(admission.root(), argv)?;
+        admission.protect(&mut cmd);
         execute(&mut cmd, budget, &mut out, &mut err)
     })();
     match result {

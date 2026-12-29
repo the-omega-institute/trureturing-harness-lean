@@ -54,7 +54,6 @@ mod controls {
     const CACHE: &str = "build/tools-releases";
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
-    const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
     const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
@@ -140,19 +139,6 @@ mod controls {
                 } else {
                     fs::write(path, format!("shared {name}")).unwrap();
                 }
-            }
-            if let Some(measured) = &measured {
-                fs::copy(measured.join(BUILD), package.join(BUILD)).unwrap();
-            } else {
-                fs::write(
-                    package.join(BUILD),
-                    r#"
-[[ "$1" == "--build" ]] || exit 84
-shift
-exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
-"#,
-                )
-                .unwrap();
             }
             let archive_binary = measured
                 .as_ref()
@@ -240,7 +226,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let tool = args.last().unwrap();
         let config = match tool.as_str() {
             "http:trureturing-frozen-refresh" => host.join("Meta/frozen-refresh"),
-            "http:trureturing-lake-build-plan" => host.join("Meta/lake-build-plan"),
+            "http:trureturing-lake-build-plan" => host.join("Meta/lean-build-workspace"),
             _ => host.join("custom mise/config"),
         };
         assert_eq!(&args[..2], ["-C", config.to_str().unwrap()]);
@@ -280,8 +266,21 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
 
     fn mock_workspace(args: &[String]) {
         assert_eq!(&args[..2], ["prepare", host().to_str().unwrap()]);
+        if env::var_os("BLOCK_PREPARE").is_some() {
+            fs::write(host().join("preparing"), "").unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            fs::write(host().join("late output"), "").unwrap();
+        }
         let staging = Path::new(&args[2]);
-        assert!(staging.starts_with(host().join(CACHE)));
+        if staging.parent() == Some(host().as_path()) {
+            assert!(staging
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".lean-build-"));
+        } else {
+            assert!(staging.starts_with(host().join(CACHE)));
+        }
         for workspace in SPACES {
             let stage = staging.join(workspace.strip_prefix("tools/").unwrap());
             let packaged = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(workspace);
@@ -524,28 +523,120 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 };
                 assert_eq!(Path::new(root), host());
                 assert_eq!(separator, "--");
+                assert_eq!(env::var_os("STRATALINT_LEAN_PRODUCER_DLL"), None);
+                if env::var_os("PLAN_FAIL").is_some() {
+                    process::exit(73);
+                }
                 if targets.is_empty() {
                     env_assert("FULL_BUILD", "1");
+                    print!("build\0\0-d\0{root}/tools/lean-inspector\0build\0\0-d\0{root}/Reg\0build\0\0-d\0{root}/tools/lean-inspector-reg\0build\0\0");
                 } else {
-                    assert_eq!(targets, ["Reg.Example", "argument with space"]);
                     env_assert("FULL_BUILD", "0");
+                    assert_eq!(targets, TEST_TARGETS);
+                    print!("build\0argument with space\0argument with space\0\0-d\0{root}/Reg\0build\0Reg.Example\0\0-d\0{root}/tools/lean-inspector-reg\0build\0regInspector/Y\0LeanInformationAudit.A\0");
+                    if env::var_os("TRUNCATE_PLAN").is_none() {
+                        print!("\0");
+                    }
                 }
-                let expected = env::var_os("EXPECTED_DLL").unwrap_or_else(|| {
-                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
-                        .join("managed/StrataLint.Lean.dll")
-                        .into()
-                });
-                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected);
-                let writer = File::options()
-                    .append(true)
-                    .open(host().join(CACHE).join("install.lock"))
-                    .unwrap();
-                assert!(matches!(
-                    writer.try_lock(),
-                    Err(fs::TryLockError::WouldBlock)
-                ));
-                process::exit(73);
             }
+            "lake" => {
+                assert_eq!(env::current_dir().unwrap(), host());
+                assert_eq!(args[0], "--log-level=error");
+                for key in [
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    "STRATALINT_NATIVE_DOTNET_CLI",
+                    "STRATALINT_LEAN_CACHE_DONOR_REPOSITORY",
+                    "STRATALINT_WARM_DONOR",
+                    "LEAN_SKIP_LOCK",
+                ] {
+                    assert_eq!(env::var_os(key), None, "{key}");
+                }
+                let (group, rest) = if args[1] == "-d" {
+                    let path = Path::new(&args[2]);
+                    let group = path.file_name().unwrap().to_str().unwrap();
+                    if group == "Reg" {
+                        assert_eq!(path, host().join("Reg"));
+                    } else {
+                        let private = path.parent().unwrap();
+                        assert_eq!(private.parent().unwrap(), host());
+                        assert!(private
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with(".lean-build-"));
+                        assert!(
+                            path.join("lakefile.toml").exists()
+                                || path.join("lakefile.lean").exists()
+                        );
+                        for dir in SPACES {
+                            let space = private.join(dir.strip_prefix("tools/").unwrap());
+                            assert_eq!(
+                                fs::read(space.join(".lake/package-overrides.json")).unwrap(),
+                                fs::read(host().join("Reg/lake-manifest.json")).unwrap()
+                            );
+                        }
+                        assert!(private.join("lean-inspector/Inspector.lean").is_file());
+                    }
+                    (group, &args[3..])
+                } else {
+                    ("root", &args[1..])
+                };
+                assert_eq!(rest[0], "build");
+                if env::var_os("FULL_BUILD").unwrap() == "1" {
+                    assert_eq!(rest.len(), 1);
+                } else {
+                    match group {
+                        "root" => {
+                            assert_eq!(rest[1..], ["argument with space", "argument with space"])
+                        }
+                        "Reg" => assert_eq!(rest[1..], ["Reg.Example"]),
+                        "lean-inspector-reg" => {
+                            assert_eq!(rest[1..], ["regInspector/Y", "LeanInformationAudit.A"])
+                        }
+                        _ => panic!("unexpected {group}"),
+                    }
+                }
+                if env::var_os("LEAVE_CHILD").is_some() {
+                    // Keep stdout open in a descendant after the group leader exits.
+                    let _child = Command::new("lake")
+                        .args(&args)
+                        .env_remove("LEAVE_CHILD")
+                        .env("WAIT_FOR_STOP", "1")
+                        .spawn()
+                        .unwrap();
+                    process::exit(47);
+                }
+                println!("{group}");
+                if group == "Reg" && env::var_os("FAIL_REG").is_some() {
+                    process::exit(47);
+                }
+                if group == "root" && env::var_os("WAIT_FOR_STOP").is_some() {
+                    io::stdout().flush().unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    fs::write(host().join("late output"), "unexpected").unwrap();
+                }
+                if group == "root" && env::var_os("INTERRUPT_LAKE").is_some() {
+                    unsafe {
+                        libc::raise(libc::SIGTERM);
+                    }
+                }
+                if group == "root" && env::var_os("CHECK_WRITER").is_some() {
+                    let other = tempfile::tempdir().unwrap();
+                    let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                    let output = Command::new(package.join(RUNTIME))
+                        .arg("--host-root")
+                        .arg(host())
+                        .arg("build")
+                        .args(TEST_TARGETS)
+                        .env("HOME", other.path())
+                        .env_remove("CHECK_WRITER")
+                        .output()
+                        .unwrap();
+                    Fixture::assert_run(output, 1, "Lake output is busy");
+                }
+            }
+
             DRIVER => mock_driver(&args),
             "make" => {
                 let reader = File::options()
@@ -681,6 +772,16 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             .join(format!("{key:x}.lock"))
     }
 
+    fn wait_for_release(root: &Path) -> ! {
+        fs::write(root.join("ready"), "").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !root.join("release-lake").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fs::write(root.join("lake-finished"), "").unwrap();
+        process::exit(91);
+    }
+
     fn mock_lake(args: &[String]) {
         let root = host();
         assert_eq!(env::current_dir().unwrap(), root);
@@ -721,9 +822,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             ));
         }
         if env::var_os("WAIT_FOR_SIGNAL").is_some() {
-            fs::write(root.join("ready"), "").unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            process::exit(91);
+            wait_for_release(&root);
         }
         if env::var_os("CLOSED_READER").is_some() {
             // The worker must flush an unterminated fragment to a closed pipe.
@@ -790,7 +889,13 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             let signal = env::var("WAIT_FOR_SIGNAL").unwrap().parse().unwrap();
             // SAFETY: the test still owns this unreaped writer child.
             assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
-            process::exit(child.wait().unwrap().code().unwrap());
+            let status = child.wait().unwrap();
+            if signal == libc::SIGKILL {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(status.signal(), Some(signal));
+                process::exit(128 + signal);
+            }
+            process::exit(status.code().unwrap());
         }
         process::exit(cmd.status().unwrap().code().unwrap());
     }
@@ -900,6 +1005,28 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         guard.try_lock().unwrap();
         Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
         guard.unlock().unwrap();
+        // A public build and an actual Report worker sharing the same output.
+        let build = Fixture::new();
+        let profile = root.join("Meta/lean-build-workspace");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "pin").unwrap();
+        symlink(env::current_exe().unwrap(), build.bin.join("lake")).unwrap();
+        for home in [root, &build.host] {
+            let mut public = build
+                .runtime()
+                .current_dir(root.parent().unwrap())
+                .env("FAKE_HOST", root)
+                .env("HOME", home)
+                .env("WAIT_FOR_STOP", "1")
+                .arg("build")
+                .args(TEST_TARGETS)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            wait_for_root(&mut public);
+            Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
+            cancel(&mut public, libc::SIGINT);
+        }
         Fixture::assert_run(invoke(), 2, "COLD_BUILD_REFUSED");
         let cold = launch(WORK)
             .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
@@ -933,6 +1060,49 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             Fixture::assert_run(out, code, &format!("LEAN_CACHE_INTERRUPTED exit={code}"));
             guard.try_lock().unwrap();
             guard.unlock().unwrap();
+        }
+        // Kill only the Report proxy. Its live Lake process must still
+        // exclude a build with a different HOME until the last write.
+        for inventory in [false, true] {
+            let mut writer = launch(WORK);
+            if inventory {
+                writer
+                    .env("NESTED_INVENTORY", "1")
+                    .env(CONFIG, root.join("custom mise/config"))
+                    .env(
+                        "TRURETURING_INTERFACE_INVENTORY",
+                        f.bin.join("trureturing-interface-inventory"),
+                    );
+            }
+            let killed = writer
+                .env("WAIT_FOR_SIGNAL", libc::SIGKILL.to_string())
+                .output()
+                .unwrap();
+            Fixture::assert_run(killed, 137, "");
+            let other_build = build
+                .runtime()
+                .current_dir(root.parent().unwrap())
+                .env("FAKE_HOST", root)
+                .env("HOME", &build.host)
+                .arg("build")
+                .args(TEST_TARGETS)
+                .output()
+                .unwrap();
+            let protected = matches!(guard.try_lock(), Err(fs::TryLockError::WouldBlock));
+            assert!(!root.join("lake-finished").exists());
+            fs::write(root.join("release-lake"), "").unwrap();
+            Fixture::assert_run(other_build, 1, "Lake output is busy");
+            assert!(protected);
+            let start = std::time::Instant::now();
+            while guard.try_lock().is_err() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            guard.unlock().unwrap();
+            assert!(root.join("lake-finished").is_file());
+            fs::remove_file(root.join("ready")).unwrap();
+            fs::remove_file(root.join("lake-finished")).unwrap();
+            fs::remove_file(root.join("release-lake")).unwrap();
         }
         for (lane, code) in [(FINAL, 39), (WORK, 0), (FINAL, 0)] {
             let out = launch(lane)
@@ -1103,6 +1273,38 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
     }
 
     fn mock_report_child(name: &str, args: &[String]) {
+        if env::var_os("NESTED_INVENTORY").is_some() {
+            match name {
+                "mise" => return mock_mise(args),
+                "trureturing-reg-workspace" => {
+                    assert_eq!(args[0], "check");
+                    println!(
+                        "{}",
+                        serde_json::json!({"leanInspectorInterface": "a".repeat(40)})
+                    );
+                    return;
+                }
+                "trureturing-interface-inventory" => {
+                    assert_eq!(Path::new(&args[0]), host());
+                    let _ = Command::new("lake")
+                        .current_dir(host().join("Reg"))
+                        .args(["script", "run", "leanInspectorInterface/interfacePaths"])
+                        .output()
+                        .unwrap();
+                    return;
+                }
+                "lake" if args == ["-d", "Reg", "env", "true"] => return,
+                "lake" => {
+                    assert_eq!(
+                        args,
+                        ["script", "run", "leanInspectorInterface/interfacePaths"]
+                    );
+                    assert_eq!(env::current_dir().unwrap(), host().join("Reg"));
+                    wait_for_release(&host());
+                }
+                _ => (),
+            }
+        }
         if env::var_os("TEST_WRITER").is_some() && name == "git" {
             let root = host();
             assert_eq!(env::current_dir().unwrap(), root);
@@ -1948,67 +2150,136 @@ exit 72
         assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
     }
 
+    const TEST_TARGETS: [&str; 5] = [
+        "Reg.Example",
+        "argument with space",
+        "LeanInformationAudit.A",
+        "regInspector/Y",
+        "argument with space",
+    ];
+
+    fn wait_for_root(child: &mut process::Child) {
+        let mut first = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        assert_eq!(first, "root\n");
+    }
+
+    fn cancel(child: &mut process::Child, signal: i32) {
+        let start = std::time::Instant::now();
+        // SAFETY: this process owns the unreaped launcher child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        assert_eq!(child.wait().unwrap().code(), Some(128 + signal));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
     fn public_build_entry() {
         let f = Fixture::new();
-        let profile = f.host.join("Meta/lake-build-plan");
+        let profile = f.host.join("Meta/lean-build-workspace");
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "planner pin").unwrap();
-        let path = env::join_paths(
-            std::iter::once(f.bin.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
+        fs::write(f.host.join("Reg/lakefile.toml"), "reg").unwrap();
+        fs::remove_file(f.package.join("managed/StrataLint.Lean.dll")).unwrap();
+        fs::remove_file(f.package.join(PROBE)).unwrap();
         let build = || {
             let mut cmd = f.runtime();
             cmd.arg("build")
-                .env("PATH", &path)
+                .env("HOME", f.host.parent().unwrap())
                 .env("LEAN_SKIP_LOCK", "1")
                 .env("FULL_BUILD", "0")
-                .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
+                .env("STRATALINT_WARM_DONOR", "1")
+                .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "absent");
             cmd
         };
-        let args = ["Reg.Example", "argument with space"];
-        Fixture::assert_run(build().args(args).output().unwrap(), 73, "");
-        let launcher = f.host.join(BUILD);
-        let original = fs::metadata(&launcher).unwrap().ino();
-        let probe = fs::metadata(f.host.join(PROBE)).unwrap().ino();
-        Fixture::assert_run(f.invoke(), 0, "");
-        let dll = f.host.join("override.dll");
-        fs::write(&dll, "custom").unwrap();
         Fixture::assert_run(
-            build()
-                .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
-                .env("EXPECTED_DLL", &dll)
-                .env("FULL_BUILD", "1")
-                .output()
-                .unwrap(),
-            73,
+            build().output().unwrap(),
+            2,
+            "full build requires explicit FULL_BUILD=1",
+        );
+        for arg in ["", " \t", "\u{b}", "--help"] {
+            Fixture::assert_run(build().arg(arg).output().unwrap(), 2, "empty module target");
+        }
+        let named = || {
+            let mut c = build();
+            c.args(TEST_TARGETS);
+            c
+        };
+        Fixture::assert_run(named().env("PLAN_FAIL", "1").output().unwrap(), 73, "");
+        Fixture::assert_run(
+            named().env("PREPARE_FAIL", "1").output().unwrap(),
+            1,
+            "prepare Reg workspace",
+        );
+        Fixture::assert_run(named().output().unwrap(), 127, "lake");
+        let lake = f.bin.join("lake");
+        fs::write(&lake, "blocked").unwrap();
+        Fixture::assert_run(named().output().unwrap(), 126, "lake");
+        fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).unwrap();
+        for text in ["", "echo unexpected\nexit 0\n"] {
+            fs::write(&lake, text).unwrap();
+            let invalid = named().output().unwrap();
+            assert!(invalid.stdout.is_empty());
+            Fixture::assert_run(invalid, 126, "lake");
+        }
+        fs::remove_file(&lake).unwrap();
+        symlink(env::current_exe().unwrap(), &lake).unwrap();
+        let truncated = named().env("TRUNCATE_PLAN", "1").output().unwrap();
+        assert!(truncated.stdout.is_empty());
+        Fixture::assert_run(truncated, 2, "incomplete Lake invocation");
+        let failure = named().env("FAIL_REG", "1").output().unwrap();
+        assert_eq!(failure.stdout, b"root\nReg\n");
+        Fixture::assert_run(failure, 47, "");
+        Fixture::assert_run(
+            named().env("INTERRUPT_LAKE", "1").output().unwrap(),
+            143,
             "",
         );
-        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
-            Fixture::assert_run(
-                build().output().unwrap(),
-                2,
-                "full build requires explicit FULL_BUILD=1",
-            );
-            Fixture::assert_run(
-                build()
-                    .args(args)
-                    .env("STRATALINT_LEAN_PRODUCER_DLL", f.host.join("absent.dll"))
-                    .output()
-                    .unwrap(),
-                2,
-                "candidate producer DLL is absent",
-            );
+        let mut interrupted = named()
+            .env("WAIT_FOR_STOP", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_root(&mut interrupted);
+        cancel(&mut interrupted, libc::SIGTERM);
+
+        let mut preparing = named().env("BLOCK_PREPARE", "1").spawn().unwrap();
+        let start = std::time::Instant::now();
+        while !f.host.join("preparing").exists() {
+            assert!(preparing.try_wait().unwrap().is_none());
+            assert!(start.elapsed() < std::time::Duration::from_secs(8));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(fs::metadata(&launcher).unwrap().ino(), original);
-        assert_eq!(fs::metadata(f.host.join(PROBE)).unwrap().ino(), probe);
-        fs::write(&launcher, "different contents").unwrap();
-        Fixture::assert_run(
-            build().args(args).output().unwrap(),
-            1,
-            "runtime file collision",
+        let guard = File::open(writer_lock(f.host.parent().unwrap(), &f.host)).unwrap();
+        guard.try_lock().unwrap();
+        cancel(&mut preparing, libc::SIGTERM);
+        guard.unlock().unwrap();
+        // output() drains inherited pipes, so a surviving grandchild will
+        // have written its sentinel by the time this assertion is reached.
+        Fixture::assert_run(named().env("LEAVE_CHILD", "1").output().unwrap(), 47, "");
+        assert!(!f.host.join("late output").exists());
+        let measured = named()
+            .env("CHECK_WRITER", "1")
+            .env("FULL_BUILD", "1")
+            .output()
+            .unwrap();
+        Fixture::assert_run(measured.clone(), 0, "");
+        assert_eq!(measured.stdout, b"root\nReg\nlean-inspector-reg\n");
+        let full = build().env("FULL_BUILD", "1").output().unwrap();
+        Fixture::assert_run(full.clone(), 0, "");
+        assert_eq!(
+            full.stdout,
+            b"root\nlean-inspector\nReg\nlean-inspector-reg\n"
         );
-        assert_eq!(fs::read(&launcher).unwrap(), b"different contents");
+        assert!(!f.host.join("tools").exists());
+        assert!(!f.host.join(CACHE).exists());
+        assert!(fs::read_dir(&f.host).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".lean-build-")));
+        symlink(f.host.join("D5"), f.host.join(".lake")).unwrap();
+        Fixture::assert_run(named().output().unwrap(), 1, "expected a directory");
     }
 
     fn exits_and_shared_snapshot() {

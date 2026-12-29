@@ -31,7 +31,7 @@ pub(super) fn run(root: &Path, argv: &[OsString], receipt: &[u8], budget: Durati
         out.write_all(receipt)?;
         out.flush()?;
         let mut cmd = invocation(root, argv)?;
-        execute(&mut cmd, budget, &mut out, &mut err, None)
+        execute(&mut cmd, budget, &mut out, &mut err, Control::Writer)
     })();
     match result {
         Ok(code) => code,
@@ -61,17 +61,23 @@ fn invocation(root: &Path, argv: &[OsString]) -> io::Result<Command> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn guarded(
-    cmd: &mut Command,
-    budget: Duration,
-    forward: &dyn Fn(u32) -> io::Result<()>,
-) -> Result<u8> {
+pub(super) enum Control<'a> {
+    Writer,
+    Prebuilt(&'a dyn Fn(u32) -> io::Result<()>),
+    Scoped {
+        timed: bool,
+        send: fn(i32) -> io::Result<()>,
+    },
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn guarded(cmd: &mut Command, budget: Duration, control: Control<'_>) -> Result<u8> {
     Ok(execute(
         cmd,
         budget,
         &mut Console(io::stdout()),
         &mut Console(io::stderr()),
-        Some(forward),
+        control,
     )?)
 }
 
@@ -81,7 +87,7 @@ fn execute(
     budget: Duration,
     out: &mut (impl Write + Send),
     err: &mut (impl Write + Send),
-    forward: Option<&dyn Fn(u32) -> io::Result<()>>,
+    control: Control<'_>,
 ) -> io::Result<u8> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "Report writer interrupted");
     if process::signal_exit().is_some() {
@@ -114,20 +120,42 @@ fn execute(
             })?;
             let mut pending = 2;
             let mut complete = [false; 2];
+            let mut exited = None;
+            let mut group = None;
             let failure = loop {
-                if pending == 0 {
-                    if let Some(status) = process.status()? {
-                        return Ok(exit_status(status));
+                // While a timed command runs, the timer owns the process
+                // group. Learn it even without an external interruption.
+                if let Control::Scoped { timed, .. } = control {
+                    if group.is_none() && exited.is_none() {
+                        group = if timed {
+                            process::timer_group(pid as i32)
+                        } else {
+                            Some(pid as i32)
+                        };
                     }
                 }
-                // Forward cancellation until the prebuilt callback exits.
-                // Its reader then removes the private view under the writer lock.
-                if let Some(send) = forward {
-                    if let Err(error) = send(pid) {
+                if exited.is_none() && (pending == 0 || matches!(control, Control::Scoped { .. })) {
+                    exited = process.status()?;
+                    if exited.is_some() {
+                        if let Some(id) = group.take() {
+                            process::stop_remaining(id)?;
+                        }
+                    }
+                }
+                if let Some(status) = exited {
+                    if pending == 0 {
+                        return Ok(exit_status(status));
+                    }
+                } else {
+                    let forwarded = match control {
+                        Control::Writer if process::signal_exit().is_some() => break interrupted(),
+                        Control::Prebuilt(send) => send(pid),
+                        Control::Scoped { send, .. } => group.map_or(Ok(()), send),
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = forwarded {
                         break error;
                     }
-                } else if process::signal_exit().is_some() {
-                    break interrupted();
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -143,6 +171,9 @@ fn execute(
                 }
             };
             process.settle()?;
+            if let Some(id) = group {
+                process::stop_remaining(id)?;
+            }
             // A descendant that outlived its parent can still hold a pipe.
             let cutoff = Instant::now() + Duration::from_secs(5);
             for _ in 0..pending {

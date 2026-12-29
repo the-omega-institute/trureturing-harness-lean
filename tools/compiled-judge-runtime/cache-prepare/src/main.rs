@@ -285,15 +285,16 @@ mod native {
         }
     }
 
-    fn scoped(args: &[OsString], callback: bool) -> Result<u8> {
+    fn scoped(args: &[OsString]) -> Result<u8> {
         let [host, command @ ..] = args else {
             return Err("expected a scoped Report request".into());
         };
         let root = env::current_dir()?;
         let exe = env::current_exe()?.canonicalize()?;
+        let plan = env::var_os("LEAN_CACHE_SPARSE_PLAN").unwrap_or_default();
         let mode = super::scoped_request(
             env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("0")),
-            env::var_os("LEAN_CACHE_SPARSE_PLAN").is_some_and(|s| !s.is_empty()),
+            !plan.is_empty(),
             scoped_command(&root, command),
             Path::new(host) == root && env::var_os(VIEW).as_deref() == Some(exe.as_os_str()),
         );
@@ -301,21 +302,18 @@ mod native {
             return Err("expected a scoped cache preparation command".into());
         }
         let workspace = kind(&root.join("tools/lean-inspector-reg"))?.is_some_and(|k| k.is_dir());
-        if !callback {
-            check_reader(&root, &exe, workspace, mode)?;
-            return crate::lake::prebuilt::scoped(&root, &exe, args, crate::dispatch::forward);
+        check_reader(&root, &exe, workspace, mode)?;
+        let mut argv = command.to_vec();
+        if argv[0] == "lake" {
+            let lake = env::var_os("LAKE_BIN").ok_or("missing selected Lake executable")?;
+            if !Path::new(&lake).is_absolute() || !Path::new(&lake).is_file() {
+                return Err("expected an absolute installed Lake executable".into());
+            }
+            argv[0] = lake;
         }
-        locked(&root, &exe, workspace, mode)?;
-        let mut channel = cancellation()?;
-        if let Some(code) = crate::interrupt::signal_exit() {
-            return Ok(code);
-        }
-        Ok(exit_status(crate::regenerate::launch(
-            &root,
-            command,
-            false,
-            channel.as_mut(),
-        )?))
+        crate::lake::prebuilt::scoped(&root, &argv, crate::dispatch::forward_group, || {
+            crate::sparse::matches_plan(&root, &plan, command)
+        })
     }
 
     fn cancellation() -> Result<Option<crate::dispatch::Relay>> {
@@ -423,14 +421,12 @@ mod native {
     pub(super) fn main(args: &[OsString]) -> u8 {
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
-            [op, rest @ ..]
-                if op == "prebuilt-reader" || op == "scoped-reader" || op == "scoped-command" =>
-            {
+            [op, rest @ ..] if op == "prebuilt-reader" || op == "scoped-reader" => {
                 return crate::dispatch::foreground(|| {
                     if op == "prebuilt-reader" {
                         prebuilt(rest, None)
                     } else {
-                        scoped(rest, op == "scoped-command")
+                        scoped(rest)
                     }
                 })
                 .unwrap_or_else(|error| {

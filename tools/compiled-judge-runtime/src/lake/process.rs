@@ -149,6 +149,51 @@ fn stop_tree(root: i32) {
     }
 }
 
+// The active budget wrapper has one subprocess, GNU timeout. Only use
+// its group after it has left the wrapper's group and parentage is confirmed.
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn timer_group(wrapper: i32) -> Option<i32> {
+    children(wrapper).into_iter().find(|&pid| {
+        // SAFETY: getpgid performs a read-only process lookup.
+        pid > 1 && unsafe { libc::getpgid(pid) } == pid && parent_of(pid) == Some(wrapper)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn stop_remaining(group: i32) -> io::Result<()> {
+    // The direct command may exit before a descendant that closed its pipes.
+    // This group was created for the scoped invocation, never for the caller.
+    if group <= 1 || group == unsafe { libc::getpgrp() } {
+        return Err(io::Error::other("invalid scoped process group"));
+    }
+    // Our group leader has been reaped. Do not signal a recycled PID.
+    // SAFETY: getpgid performs a read-only process lookup.
+    if unsafe { libc::getpgid(group) } >= 0 {
+        return Err(io::Error::other("scoped command group still has a leader"));
+    }
+    if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+        return Err(io::Error::other("unknown scoped command group owner"));
+    }
+    // SAFETY: only the dedicated command group receives the hard stop.
+    if unsafe { libc::killpg(group, libc::SIGKILL) } != 0 {
+        let e = io::Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(e)
+        };
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    // SAFETY: signal zero queries whether any group members are still present.
+    while unsafe { libc::killpg(group, 0) } == 0 {
+        if Instant::now() >= until {
+            return Err(io::Error::other("scoped command group did not stop"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) struct Validator {
     child: Child,

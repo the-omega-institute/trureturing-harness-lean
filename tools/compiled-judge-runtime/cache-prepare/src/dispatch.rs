@@ -147,7 +147,9 @@ fn policy(phase: Phase, skip: bool) -> (bool, bool, bool) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{foreground, forward, logged, supervise, Reader, Relay, Task};
+pub(crate) use native::{
+    foreground, forward, forward_group, logged, selected, supervise, Reader, Relay, Task,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -280,6 +282,25 @@ mod native {
         Ok(exit_status(supervise(child, None)?))
     }
 
+    pub(crate) fn forward_group(group: i32) -> io::Result<()> {
+        if group <= 1 {
+            return Err(io::Error::other("missing scoped command process group"));
+        }
+        let pending = PENDING.swap(0, Ordering::Relaxed);
+        for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
+            if pending & flag != 0 {
+                // SAFETY: the reader selected its own command group, never the host group.
+                if unsafe { libc::killpg(group, signal) } < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn forward(pid: u32, relay: Option<&File>) -> io::Result<()> {
         let pending = PENDING.swap(0, Ordering::Relaxed);
         for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
@@ -361,6 +382,56 @@ mod native {
         interrupts.finish().map_or(result, Ok)
     }
 
+    pub(crate) fn selected(root: &Path, argv: &[OsString], names: &[String]) -> bool {
+        let references = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let groups = partition(&references);
+        [
+            (None, groups.root),
+            (Some("tools/lean-inspector"), groups.inspector),
+            (Some("Reg"), groups.reg),
+            (Some("tools/lean-inspector-reg"), groups.downstream),
+        ]
+        .into_iter()
+        .any(|(directory, group)| {
+            if group.is_empty() {
+                return false;
+            }
+            let mut expected = vec![OsString::from("lake"), "--log-level=error".into()];
+            if let Some(dir) = directory {
+                expected.push("-d".into());
+                expected.push(root.join(dir).into());
+            }
+            expected.push("build".into());
+            expected.extend(group.into_iter().map(OsString::from));
+            argv == expected
+        })
+    }
+
+    // Some installed helpers use PATH even when the caller selects LAKE_BIN.
+    // Expose only this executable, keeping the Git adapter and all other PATH
+    // lookups unchanged. The launcher owns the directory until the reader exits.
+    fn selected_lake(cmd: &mut Command, root: &Path) -> Result<Option<tempfile::TempDir>> {
+        let Some(lake) = env::var_os("LAKE_BIN").map(PathBuf::from) else {
+            return Ok(None);
+        };
+        if !lake.is_absolute() || crate::sparse::which(root, "lake").as_ref() == Some(&lake) {
+            return Ok(None);
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("lean-selected-")
+            .tempdir()?;
+        let bin = dir.path().canonicalize()?;
+        std::os::unix::fs::symlink(lake, bin.join("lake"))?;
+        let path = cmd
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value)
+            .ok_or("missing reader PATH")?;
+        let updated = env::join_paths(std::iter::once(bin).chain(env::split_paths(path)))?;
+        cmd.env("PATH", updated);
+        Ok(Some(dir))
+    }
+
     impl Reader<'_> {
         pub(crate) fn run(&self, task: Task<'_>, out: &File, mut err: &File) -> Result<u8> {
             match foreground(|| self.dispatch(task, out, err)) {
@@ -422,6 +493,11 @@ mod native {
                 },
             );
             crate::reader_git::reader_git(&mut cmd, root, root, true)?;
+            let _lake = if managed {
+                None
+            } else {
+                selected_lake(&mut cmd, root)?
+            };
             if !crate::ordinary::reader(self.producer.is_absolute(), self.producer.is_file()) {
                 return Err("candidate producer DLL is absent".into());
             }
@@ -522,6 +598,30 @@ mod native {
             cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
             wait(&mut cmd, err)
         }
+    }
+
+    #[test]
+    fn selected_programs_must_match_the_nonempty_group_and_directory() {
+        let root = Path::new("/project");
+        let check = |args: &[&str], names: &[&str]| {
+            let argv = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let selected_names = names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            selected(root, &argv, &selected_names)
+        };
+        let wrong = ["lake", "--log-level=error", "build", "reg/Reg"];
+        let right = [
+            "lake",
+            "--log-level=error",
+            "-d",
+            "/project/Reg",
+            "build",
+            "reg/Reg",
+        ];
+        assert!(!check(&wrong, &["reg/Reg"]));
+        assert!(!check(&right, &[]));
+        assert!(!check(&right, &["reg/Other"]));
+        assert!(check(&right, &["reg/Reg"]));
+        assert!(!check(&right, &["reg/Other", "reg/Reg"]));
     }
 
     #[test]

@@ -1450,6 +1450,8 @@ fn public_preflight_lock_precedes_source_and_recovers_without_python() {
         check("other", "source").0,
         "tools installation guard is busy"
     );
+    // A concurrent child can still hold a duplicate descriptor before exec.
+    owner.unlock().unwrap();
     drop(owner);
     assert_eq!(
         check("other", "source").0,
@@ -1472,6 +1474,7 @@ fn public_preflight_lock_precedes_source_and_recovers_without_python() {
     assert_eq!(busy, "explicit source parameters require verification mode");
     assert!(diagnostic.contains("MAINTENANCE_LOG_WARNING event=run_started"));
     assert_eq!(fs::read_to_string(&path).unwrap(), log);
+    held.unlock().unwrap();
     drop(held);
     assert_eq!(check(shared, "ref").0, busy);
     assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 16);

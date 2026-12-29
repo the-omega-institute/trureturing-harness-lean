@@ -62,10 +62,9 @@ impl Prepared {
                     append(&mut reason, "ran the current-pin producer in place; the pin-identity stamp was published after the producer completed");
                 } else {
                     append(&mut reason, "used lake exe cache get");
-                    if !linked {
-                        archive = Self::after_install(admission, &mut project)?;
-                    }
                 }
+                project = Warmth::probe(&admission.owned_lake()?.join("build/lib/lean"));
+                archive = Self::restore(admission, &mut project, linked)?;
                 ("fetched", "cache-get", inventory)
             }
             Err(_) if lake.is_symlink() => {
@@ -113,23 +112,9 @@ impl Prepared {
         })
     }
 
-    fn after_install(admission: &Admission, project: &mut Warmth) -> Result<Attempt> {
-        let archive = match project {
-            Warmth::Cold => archive::fetch(admission, false)?,
-            Warmth::Warm => Attempt::skipped("project olean state is warm"),
-            Warmth::Failed(_) => Attempt::skipped("project olean state is probe_failed"),
-        };
-        if matches!(archive.outcome, ArchiveOutcome::Unpacked) {
-            *project = Warmth::probe(&admission.owned_lake()?.join("build/lib/lean"));
-        }
-        Ok(archive)
-    }
-
-    pub(in crate::lake) fn matching(
-        admission: &Admission,
-        mut project: Warmth,
-        linked: bool,
-    ) -> Result<Self> {
+    // Retry the same archive decision after a fresh fetch, an in-place
+    // retry or a matching stamp. Never replace a partial project build.
+    fn restore(admission: &Admission, project: &mut Warmth, linked: bool) -> Result<Attempt> {
         let lake = admission.owned_lake()?;
         let archive = match project {
             Warmth::Cold if linked => Attempt::not_attempted(),
@@ -142,9 +127,23 @@ impl Prepared {
             Warmth::Failed(_) => Attempt::skipped("project olean state is probe_failed"),
         };
         if matches!(archive.outcome, ArchiveOutcome::Unpacked) {
-            project = Warmth::probe(&lake.join("build/lib/lean"));
+            *project = Warmth::probe(&lake.join("build/lib/lean"));
         }
-        Ok(Self::present(lake, project, archive, linked))
+        Ok(archive)
+    }
+
+    pub(super) fn matching(
+        admission: &Admission,
+        mut project: Warmth,
+        linked: bool,
+    ) -> Result<Self> {
+        let archive = Self::restore(admission, &mut project, linked)?;
+        Ok(Self::present(
+            admission.owned_lake()?,
+            project,
+            archive,
+            linked,
+        ))
     }
 
     fn present(lake: &Path, project: Warmth, archive: Attempt, linked: bool) -> Self {

@@ -1054,13 +1054,8 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             assert!(String::from_utf8_lossy(&failed.stdout).contains("dependency unavailable"));
             assert!(!identity.exists());
             assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
-            // Leave the failed producer's partial directory untouched and
-            // start the archive check with an empty checkout.
-            fs::rename(
-                &lake,
-                root.join(format!("partial-{}-{linked}", lane == FINAL)),
-            )
-            .unwrap();
+            // Retry in the same checkout, without discarding partial inputs.
+            fs::write(lake.join("partial"), "untouched").unwrap();
             let recovered = launch(lane)
                 .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
                 .output()
@@ -1086,6 +1081,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                     .contains("archive fetcher is absent"));
             }
             assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
+            assert_eq!(fs::read(lake.join("partial")).unwrap(), b"untouched");
             assert!(!old.exists());
             assert_eq!(
                 fs::read(other.join(".lake/build/lib/lean/A.zip")).unwrap(),

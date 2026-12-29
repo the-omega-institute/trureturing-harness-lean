@@ -78,8 +78,8 @@ pub(crate) fn single<T>(args: &[T]) -> Result<&T, usize> {
 pub(crate) mod runtime {
     use super::{Route, select};
     use crate::{
-        Result, finish, inspector_batch, inspector_materials, inspector_prepare, observer_io,
-        receipt_selection, report_shard_pack, request, unsupported,
+        Result, finish, inspector_batch, inspector_materials, observer_io, receipt_selection,
+        report_shard_pack, request, unsupported,
     };
     use serde_json::Value;
     use std::{ffi::OsString, io, process::ExitCode};
@@ -98,6 +98,58 @@ pub(crate) mod runtime {
         })
     }
 
+    use crate::{
+        inspector_child::{optional, phase_with},
+        inspector_prepare::{
+            producer_path,
+            runtime::{check_producer, publish},
+        },
+        observer_io::io_message,
+        report_selection::runtime::inspector_inputs,
+        utility_workspace::runtime::workspace,
+    };
+    use std::path::Path;
+
+    fn prepare(
+        args: &[OsString],
+        log: Option<&Path>,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let root = Path::new(operand(args, "prepare", "root")?);
+        std::env::set_current_dir(root).map_err(|e| io_message(&e, root))?;
+        let inputs = phase_with(log, "native-input-selection", "", inspector_inputs)?;
+        let producer = optional("STRATALINT_LEAN_PRODUCER_DLL");
+        if let Some(path) = &producer {
+            if !producer_path(path.is_absolute(), path.is_file()) {
+                return Err("candidate Lean producer must be an existing absolute path".into());
+            }
+        }
+        let snapshot = phase_with(log, "native-utility-input", "", || {
+            if let Some(path) = producer {
+                check_producer(&path)?;
+            }
+            workspace(&[])
+        })?;
+        phase_with(log, "native-input-files", "", || {
+            publish(inputs.modules, inputs.configs, &snapshot, || false)
+        })
+    }
+
+    fn inspector_prepare(args: &[OsString]) -> ExitCode {
+        // Keep the caller's log location even after entering the workspace.
+        let path =
+            optional("STRATALINT_INSPECTOR_PHASES").map(|p| std::path::absolute(&p).unwrap_or(p));
+        let log = path.as_deref();
+        match phase_with(log, "native-prepare", "", || {
+            phase_with(log, "native-inputs", "", || prepare(args, log))
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("lean-inspector-native: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
     fn observed() -> Result<Value> {
         let (units, entries, physical) = request()?;
         let rows = receipt_selection::runtime::observed(units, entries, physical)?;
@@ -107,7 +159,7 @@ pub(crate) mod runtime {
     pub(crate) fn dispatch(args: &[OsString]) -> Option<ExitCode> {
         let (command, rest) = args.split_first()?;
         Some(match select(command.as_encoded_bytes(), rest.len()) {
-            Route::Prepare => inspector_prepare::runtime::run(rest),
+            Route::Prepare => inspector_prepare(rest),
             Route::Batch => inspector_batch::runtime::run(rest),
             Route::Materials => inspector_materials::runtime::run(rest),
             Route::Members => {

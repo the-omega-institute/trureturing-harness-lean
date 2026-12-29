@@ -11,41 +11,11 @@ use sha2::{Digest, Sha256};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-// A close failure takes precedence even if the body write also failed.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result is Ok) == (frame is Ok && closed is Ok),
-    closed is Err ==> result == closed,
-    closed is Ok ==> result == frame,
-))]
-pub(crate) fn ready<E>(
-    frame: std::result::Result<(), E>,
-    closed: std::result::Result<(), E>,
-) -> std::result::Result<(), E> {
-    match closed {
-        Err(error) => Err(error),
-        Ok(()) => frame,
-    }
-}
-
+#[path = "observer_file.rs"]
+mod file;
+pub(crate) use file::ready;
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn close_file(file: std::fs::File) -> std::io::Result<()> {
-    use std::os::fd::IntoRawFd;
-    // SAFETY: consume the sole owner and close exactly once. The descriptor
-    // may have been reused by the time a close error reaches this caller.
-    unsafe { rustix::io::try_close(file.into_raw_fd()) }.map_err(Into::into)
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(crate) fn catch_file_limit() -> Result<()> {
-    // Get EFBIG instead of a fatal SIGXFSZ so Report writers can
-    // remove their temporary files without publishing partial output.
-    use std::sync::{Arc, atomic::AtomicBool};
-    signal_hook::flag::register(
-        signal_hook::consts::SIGXFSZ,
-        Arc::new(AtomicBool::new(false)),
-    )?;
-    Ok(())
-}
+pub(crate) use file::{catch_file_limit, close_file, digest, io_detail, io_message};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(escape => ensures escape == (codepoint >= 0x7f)))]
 fn needs_ascii_escape(codepoint: u32) -> bool {
@@ -73,13 +43,6 @@ pub(crate) fn wire_json(value: &impl serde::Serialize) -> Result<String> {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn fingerprint(value: &Value) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(wire_json(value)?)))
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(crate) fn digest(mut reader: impl std::io::Read) -> Result<String> {
-    let mut hash = Sha256::new();
-    std::io::copy(&mut reader, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[cfg(not(verus_keep_ghost))]

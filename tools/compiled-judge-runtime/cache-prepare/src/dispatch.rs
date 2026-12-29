@@ -176,7 +176,7 @@ mod native {
     pub(crate) enum Task<'a> {
         Programs(&'a [String], Option<&'a Path>),
         Modules(&'a Path, &'a str),
-        Inputs(&'a Path, &'a Path),
+        Inputs(&'a Path),
         Scope(&'a str),
         Prebuilt,
     }
@@ -565,11 +565,8 @@ mod native {
                         .arg(path)
                         .arg(crate::ordinary::binding(path, contents.as_bytes()));
                 }
-                Task::Inputs(python, lake) => {
-                    cmd.env("LAKE_BIN", lake)
-                        .arg(python)
-                        .args(["-B", "tools/lean-inspector/native.py", "prepare"])
-                        .arg(root);
+                Task::Inputs(lake) => {
+                    cmd.env("LAKE_BIN", lake).arg("inputs");
                 }
                 Task::Scope(roots) => {
                     if roots.is_empty() {

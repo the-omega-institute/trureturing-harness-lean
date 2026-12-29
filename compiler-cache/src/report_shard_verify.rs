@@ -132,23 +132,7 @@ pub(crate) mod runtime {
         }
     }
 
-    pub(crate) fn io_message(error: &io::Error, path: &Path) -> String {
-        match error.raw_os_error() {
-            Some(_) => format!("{}: '{}'", io_detail(error), path.display()),
-            None => error.to_string(),
-        }
-    }
-
-    pub(crate) fn io_detail(error: &io::Error) -> String {
-        match error.raw_os_error() {
-            Some(n) => {
-                let s = error.to_string();
-                let reason = s.split(" (os error ").next().unwrap_or(&s);
-                format!("[Errno {n}] {reason}")
-            }
-            None => error.to_string(),
-        }
-    }
+    pub(crate) use crate::observer_io::{io_detail, io_message};
 
     pub(crate) fn read_json(bytes: &[u8]) -> Result<Value> {
         crate::unique_json::decode(bytes).map_err(|error| {

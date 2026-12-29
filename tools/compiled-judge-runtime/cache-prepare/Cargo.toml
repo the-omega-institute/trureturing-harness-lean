@@ -9,9 +9,11 @@ publish = false
 libc = "0.2"
 num-bigint = "0.4"
 regex = "1"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "try_close"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+signal-hook = "0.3"
+uuid = { version = "1", features = ["v4"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 tempfile = "3"
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }

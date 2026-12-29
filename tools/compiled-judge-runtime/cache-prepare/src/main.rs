@@ -16,6 +16,11 @@ mod interface;
 mod lake;
 #[cfg(not(verus_keep_ghost))]
 use lake::guard;
+#[path = "../../../../compiler-cache/src/inspector_prepare.rs"]
+mod inspector_prepare;
+#[cfg(not(verus_keep_ghost))]
+#[path = "../../src/inspector_json.rs"]
+mod inspector_rows;
 #[path = "../../src/interrupt.rs"]
 mod interrupt;
 // Use the same registered paths as scoped Report preparation. Output checks
@@ -28,12 +33,22 @@ mod interrupt;
 )]
 #[path = "../../../report-prepare/src/inventory.rs"]
 mod inventory;
+#[path = "../../../../compiler-cache/src/observer_file.rs"]
+mod observer_io;
 mod ordinary;
-#[path = "../../../../compiler-cache/src/lowercase_hex.rs"]
+#[path = "../../../../compiler-cache/src/input_bytes.rs"]
 mod publication_policy;
 #[path = "../../src/reader_git.rs"]
 mod reader_git;
 mod regenerate;
+#[expect(
+    clippy::char_lit_as_u8,
+    clippy::ptr_arg,
+    reason = "shared Verus glob matches its byte grammar and proves the mutable vector update"
+)]
+#[path = "../../../../compiler-cache/src/report_glob.rs"]
+mod report_glob;
+mod scoped_inputs;
 mod sparse;
 #[path = "../../../../compiler-cache/src/unique_json.rs"]
 mod unique_json;
@@ -296,14 +311,7 @@ mod native {
                         .iter()
                         .all(|name| crate::ordinary::target(name.as_bytes()))
             }
-            [python, flag, script, action, host] => {
-                flag == "-B"
-                    && script == "tools/lean-inspector/native.py"
-                    && action == "prepare"
-                    && Path::new(host) == root
-                    && crate::sparse::which(root, "python3")
-                        .is_some_and(|p| root.join(p) == Path::new(python))
-            }
+            [action] => action == "inputs",
             [python, flag, script, action, targets, roots] => {
                 python == "python3"
                     && flag == "-B"
@@ -335,7 +343,11 @@ mod native {
         let workspace = kind(&root.join("tools/lean-inspector-reg"))?.is_some_and(|k| k.is_dir());
         check_reader(&root, &exe, workspace, mode)?;
         let mut argv = command.to_vec();
-        if argv[0] == "lake" {
+        if argv[0] == "inputs" {
+            // Stay in the admitted writer's local process group and compute
+            // allowance. The callback checks both locks before producing data.
+            argv = vec![exe.into_os_string(), "scoped-inputs".into(), host.clone()];
+        } else if argv[0] == "lake" {
             let lake = env::var_os("LAKE_BIN").ok_or("missing selected Lake executable")?;
             if !Path::new(&lake).is_absolute() || !Path::new(&lake).is_file() {
                 return Err("expected an absolute installed Lake executable".into());
@@ -345,6 +357,32 @@ mod native {
         crate::lake::scoped::run(&root, &argv, crate::dispatch::forward_group, || {
             crate::sparse::matches_plan(&root, &plan, command)
         })
+    }
+
+    fn scoped_inputs(host: &OsStr) -> Result<u8> {
+        let root = env::current_dir()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let plan = env::var_os("LEAN_CACHE_SPARSE_PLAN").unwrap_or_default();
+        let local = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("0"));
+        let mode = crate::scoped_inputs::request(
+            local,
+            !plan.is_empty(),
+            Path::new(host) == root,
+            env::var_os(VIEW).as_deref() == Some(exe.as_os_str()),
+        );
+        let workspace = kind(&root.join("tools/lean-inspector-reg"))?.is_some_and(|k| k.is_dir());
+        locked(&root, &exe, workspace, mode)?;
+        if !crate::sparse::matches_plan(&root, &plan, &["inputs".into()])? {
+            return Err("scoped inputs differ from the selected preparation plan".into());
+        }
+        let profile = profile(exe.parent().unwrap())?;
+        let signals = crate::interrupt::start(crate::interrupt::record)?;
+        let result = crate::scoped_inputs::run(&root, profile, env::var_os(PRODUCER).as_deref());
+        if let Some(code) = signals.finish() {
+            return Ok(code);
+        }
+        result?;
+        Ok(0)
     }
 
     // This read runs before either writer, inside the parent's timed group.
@@ -541,6 +579,12 @@ mod native {
         }
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
+            [op, host] if op == "scoped-inputs" => {
+                return scoped_inputs(host).unwrap_or_else(|e| {
+                    eprintln!("lean-inspector-native: {e}");
+                    1
+                });
+            }
             [op, host] if op == "ordinary-inputs" => {
                 return ordinary_inputs(host).unwrap_or_else(|error| {
                     eprintln!("LEAN_UTILITY_INPUT_INVALID {error}");
@@ -634,6 +678,8 @@ mod native {
                 "build",
                 "Foo"
             ]));
+            assert!(accepts(&["inputs"]));
+            assert!(!accepts(&["inputs", "other"]));
             assert!(!accepts(&["sh", "-c", "exit 0"]));
             assert!(!accepts(&[
                 "python3",

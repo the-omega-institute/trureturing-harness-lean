@@ -154,16 +154,16 @@ fn execute(
         command::guarded(
             &mut cmd,
             dependencies::fetch_budget(),
-            command::Control::Scoped {
+            command::Control::Group {
                 timed: seconds.is_some(),
-                send,
+                send: &|pid| send(pid as i32),
             },
         )
     })
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn invocation(
+pub(super) fn invocation(
     make: impl FnOnce(&OsStr) -> Command,
     program: &OsStr,
     seconds: Option<f64>,
@@ -200,9 +200,9 @@ pub(crate) fn utility(
         command::capture(
             &mut cmd,
             dependencies::fetch_budget(),
-            command::Control::Scoped {
+            command::Control::Group {
                 timed: seconds.is_some(),
-                send,
+                send: &|pid| send(pid as i32),
             },
             output,
         )
@@ -216,7 +216,10 @@ pub(crate) fn utility(
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn with_allowance(root: &Path, launch: impl FnOnce(Option<f64>) -> Result<u8>) -> Result<u8> {
+pub(super) fn with_allowance(
+    root: &Path,
+    launch: impl FnOnce(Option<f64>) -> Result<u8>,
+) -> Result<u8> {
     if !prebuilt::budgeted() {
         return launch(None);
     }

@@ -67,7 +67,9 @@ fn publish(lake: &Path, revision: &str) -> Result<()> {
         },
     )?;
     staged.write_all(b"\n")?;
-    staged.persist(lake.join(FILE)).map_err(|e| e.error)?;
+    staged
+        .persist_noclobber(lake.join(FILE))
+        .map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -165,4 +167,15 @@ impl Admission {
             }
         })
     }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn publication_never_overwrites_a_stamp_created_during_fetch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(FILE);
+    fs::write(&path, b"external")?;
+    assert!(publish(dir.path(), &"a".repeat(40)).is_err());
+    assert_eq!(fs::read(path)?, b"external");
+    Ok(())
 }

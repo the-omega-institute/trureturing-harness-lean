@@ -674,10 +674,10 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         "input directory/members.json",
     ];
 
-    fn writer_lock(root: &Path) -> PathBuf {
+    fn writer_lock(home: &Path, root: &Path) -> PathBuf {
         use sha2::{Digest, Sha256};
         let key = Sha256::digest(root.join(".lake").as_os_str().as_encoded_bytes());
-        root.join(".cache/stratalint-lean-cache-guards")
+        home.join(".cache/stratalint-lean-cache-guards")
             .join(format!("{key:x}.lock"))
     }
 
@@ -700,7 +700,10 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             fs::read_to_string(&args[5]).unwrap(),
             r#"{"reports":["A"],"inputs":["A"],"prebuilt":true}"#
         );
-        for lock in [writer_lock(&root), root.join(CACHE).join("install.lock")] {
+        for lock in [
+            writer_lock(&root, &root),
+            root.join(CACHE).join("install.lock"),
+        ] {
             assert!(matches!(
                 File::open(lock).unwrap().try_lock(),
                 Err(fs::TryLockError::WouldBlock)
@@ -786,7 +789,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let f = Fixture::worker();
         symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
         let root = &f.host;
-        let lock = writer_lock(root);
+        let lock = writer_lock(root, root);
         let launch = |tail: &[&str]| {
             let mut call = f.launch(tail);
             call.env("FULL_BUILD", "1")
@@ -952,6 +955,40 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         }
         fs::write(&identity, stamp.to_string()).unwrap();
         Fixture::assert_run(invoke(), 0, "lake diagnostic");
+        fs::remove_file(&identity).unwrap();
+        let foreign = root.join("foreign-stamp");
+        for kind in ["dangling", "symlink", "fifo"] {
+            if kind == "fifo" {
+                assert!(Command::new("mkfifo")
+                    .arg(&identity)
+                    .status()
+                    .unwrap()
+                    .success());
+            } else {
+                if kind == "symlink" {
+                    fs::write(&foreign, stamp.to_string()).unwrap();
+                }
+                symlink(&foreign, &identity).unwrap();
+            }
+            for lane in [WORK, FINAL] {
+                Fixture::assert_run(launch(lane).output().unwrap(), 2, "not a regular file");
+                assert_eq!(fs::read(&old).unwrap(), b"original");
+                assert!(!lake.join("fetched").exists());
+                if kind == "fifo" {
+                    use std::os::unix::fs::FileTypeExt;
+                    assert!(identity.symlink_metadata().unwrap().file_type().is_fifo());
+                } else {
+                    assert_eq!(fs::read_link(&identity).unwrap(), foreign);
+                }
+            }
+            fs::remove_file(&identity).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), stamp.to_string());
+        for lane in [FINAL, WORK] {
+            Fixture::assert_run(launch(lane).output().unwrap(), 0, "lake diagnostic");
+        }
+        assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
+        assert_eq!(fs::read(&old).unwrap(), b"original");
         // The issued final lane can still supply a source argument. A
         // reserved-looking value must not send the shard back to dotnet.
         Fixture::assert_run(
@@ -1004,7 +1041,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 fs::read(other.join(".lake/build/lib/lean/A.zip")).unwrap(),
                 b"original"
             );
-            assert!(!writer_lock(&other).exists());
+            assert!(!writer_lock(root, &other).exists());
             assert!(!root.join("unexpected-git").exists());
             Fixture::assert_run(launch(lane).output().unwrap(), 2, "COLD_BUILD_REFUSED");
             assert_eq!(invoked.exists(), !linked);

@@ -186,12 +186,13 @@ pub(super) enum Stamp {
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn stamp(lake: &Path, revision: &str) -> Stamp {
     let path = lake.join(FILE);
-    if !path.is_file() {
-        return if path.is_dir() {
-            Stamp::Corrupt("cache producer stamp is not a regular file".into())
-        } else {
-            Stamp::Missing
-        };
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return Stamp::Corrupt("cache producer stamp is not a regular file".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Stamp::Missing,
+        Err(error) => {
+            return Stamp::Corrupt(format!("cache producer stamp is unreadable: {error}"))
+        }
     }
     let document = fs::read(path)
         .map_err(|e| e.to_string())
@@ -307,6 +308,18 @@ mod tests {
         fs::create_dir(&path)?;
         assert!(matches!(check(), Stamp::Corrupt(_)));
         fs::remove_dir(&path)?;
+        symlink("absent", &path)?;
+        assert!(matches!(check(), Stamp::Corrupt(_)));
+        fs::remove_file(&path)?;
+        assert!(matches!(
+            stamp(&root.join("absent"), &revision),
+            Stamp::Missing
+        ));
+        fs::write(root.join("not-a-directory"), "")?;
+        assert!(matches!(
+            stamp(&root.join("not-a-directory"), &revision),
+            Stamp::Corrupt(_)
+        ));
         for bad in ["[", "{}", "null"] {
             fs::write(&path, bad)?;
             assert!(matches!(check(), Stamp::Corrupt(_)));

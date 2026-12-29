@@ -101,7 +101,7 @@ mod release {
                 digest,
             });
         }
-        if result.len() != 29 {
+        if result.len() != 27 {
             return Err("incomplete profile inputs".into());
         }
         Ok(result)

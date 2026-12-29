@@ -90,18 +90,13 @@ pub enum CacheProbe {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
     (route == CacheProbe::Refuse) <==> (mathlib_failed || project_failed),
-    (route == CacheProbe::Consent) <==> (!mathlib_failed && !project_failed && full && cold),
-    (route == CacheProbe::Ready) <==> (!mathlib_failed && !project_failed && !(full && cold)),
+    (route == CacheProbe::Consent) <==> (!mathlib_failed && !project_failed && cold),
+    (route == CacheProbe::Ready) <==> (!mathlib_failed && !project_failed && !cold),
 ))]
-pub fn report_cache_probe(
-    mathlib_failed: bool,
-    project_failed: bool,
-    cold: bool,
-    full: bool,
-) -> CacheProbe {
+pub fn report_cache_probe(mathlib_failed: bool, project_failed: bool, cold: bool) -> CacheProbe {
     if mathlib_failed || project_failed {
         CacheProbe::Refuse
-    } else if full && cold {
+    } else if cold {
         CacheProbe::Consent
     } else {
         CacheProbe::Ready

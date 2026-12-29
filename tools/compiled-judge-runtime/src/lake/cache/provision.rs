@@ -82,14 +82,10 @@ pub(super) fn linked_failure(
 
 #[cfg(not(verus_keep_ghost))]
 impl Preparation {
-    pub(in crate::lake) fn finish(
-        self,
-        admission: &Admission,
-        launch: impl FnOnce(&[u8]) -> Result<u8>,
-    ) -> Result<u8> {
-        let resolved = self.resolve(admission, "lake")?;
+    pub(in crate::lake) fn finish(self, admission: &Admission, argv: &[OsString]) -> Result<u8> {
+        let resolved = self.resolve(admission, argv[0].to_str().ok_or("invalid command")?)?;
         match resolved {
-            Preparation::Complete(cache) => cache.finish(admission, launch),
+            Preparation::Complete(cache) => cache.finish(admission, argv),
             Preparation::Refused(line) => {
                 use std::io::Write;
                 io::stderr().write_all(&line)?;

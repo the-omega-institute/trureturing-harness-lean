@@ -95,11 +95,6 @@ fn parse(bytes: &[u8]) -> Result<Pins> {
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn output(root: &Path, program: &str, cmd: &mut Command) -> Result<Vec<u8>> {
     let output = super::process::run(cmd.current_dir(root), process::Check::Workspace(program))?;
-    checked(program, output)
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(super) fn checked(program: &str, output: std::process::Output) -> Result<Vec<u8>> {
     if !output.status.success() {
         return Err(format!(
             "{program} exited {}: {}",

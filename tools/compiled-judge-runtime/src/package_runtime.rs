@@ -7,7 +7,6 @@ enum Issuer {
     Runtime,
     Restore,
     Profiles,
-    Preparation,
     Reject,
 }
 
@@ -30,12 +29,10 @@ fn launcher_matches(regular: bool, seen: bool, mode: u32, actual: &[u8], expecte
             || platform.spec_bytes() == "macos-aarch64".spec_bytes();
         let restore = prefix matches Some(s) && s.spec_bytes() == "restore633".spec_bytes();
         let profiles = prefix matches Some(s) && s.spec_bytes() == "profiles".spec_bytes();
-        let preparation = prefix matches Some(s) && s.spec_bytes() == "preparation".spec_bytes();
         (selected is Runtime) == (supported && (prefix is None))
         && (selected is Restore) == (supported && restore)
         && (selected is Profiles) == (supported && profiles)
-        && (selected is Preparation) == (supported && preparation)
-        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles && !preparation))
+        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles))
     }),
 ))]
 fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
@@ -43,9 +40,6 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
     proof! {
         reveal_strlit("restore633");
         reveal_strlit("profiles");
-        reveal_strlit("preparation");
-        assert("preparation".is_ascii());
-        vstd::string::is_ascii_spec_bytes("preparation");
         assert("restore633".is_ascii());
         assert("profiles".is_ascii());
         vstd::string::is_ascii_spec_bytes("restore633");
@@ -62,7 +56,6 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
         None => Issuer::Runtime,
         Some(kind) if same_bytes(kind.as_bytes(), "restore633".as_bytes()) => Issuer::Restore,
         Some(kind) if same_bytes(kind.as_bytes(), "profiles".as_bytes()) => Issuer::Profiles,
-        Some(kind) if same_bytes(kind.as_bytes(), "preparation".as_bytes()) => Issuer::Preparation,
         _ => Issuer::Reject,
     }
 }
@@ -103,10 +96,6 @@ fn yaml_dependencies(engine: bool, runtime: bool, lock: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-mod cache_package;
-#[cfg(not(verus_keep_ghost))]
-mod cache_profile;
-#[cfg(not(verus_keep_ghost))]
 mod issued_inputs;
 #[cfg(not(verus_keep_ghost))]
 mod profile_package;
@@ -138,7 +127,6 @@ mod native {
     const TOOLS: &str = "https://github.com/the-omega-institute/trureturing-tools.git";
     pub(super) const REVISION: &str = "46ede580147cee8cf0cf0f717e274ee7b7e017a7";
     pub(super) const BUILD: &str = "beac0d256a8e748a1ec0ea8e37c4840190463162";
-    pub(super) const PREPARE: &str = "50ebb299a24d9f9b46ba2c280def6783ae619cb4";
     pub(super) const READER: &str = "e47d7b50eb43b4f01b37c3882c1a86aee9cdecf4";
     pub(super) const REPORT: &str = "cce70baf8f653afdac1bd832a5c7ccbb2ea0999d";
     const FACETS: &str = "tools/scripts/worktree/lean_generation_facets.py";
@@ -148,11 +136,6 @@ mod native {
     pub(super) const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
     pub(super) const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    pub(super) const PREPARE_ROOT: &str = "tools/lean-inspector";
-    pub(super) const DRIVERS: [(&str, &str); 2] = [
-        ("build_inputs.py", "cache_prepare_inputs.py"),
-        ("native.py", "cache_prepare_native.py"),
-    ];
     pub(super) const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const YAML_DOTNET_OLD: &str = "16.3.0";
@@ -277,15 +260,6 @@ mod native {
         let launcher = stage.join("launcher");
         extract(&launcher, &[LAUNCHER], BUILD)?;
         fs::rename(launcher.join(LAUNCHER), payload.join(BUILD_LAUNCHER))?;
-        let prepare = stage.join("prepare");
-        let names = DRIVERS.map(|(name, _)| format!("{PREPARE_ROOT}/{name}"));
-        extract(&prepare, &names.each_ref().map(String::as_str), PREPARE)?;
-        for (old, new) in DRIVERS {
-            fs::rename(
-                prepare.join(PREPARE_ROOT).join(old),
-                payload.join(PREPARE_ROOT).join(new),
-            )?;
-        }
         let report = stage.join("report");
         extract(&report, &[FACETS], READER)?;
         let readers = payload.join("pr-report-readers");
@@ -487,10 +461,9 @@ mod native {
         Ok(version)
     }
 
-    // The archive records insertion order, including the nested driver map.
+    // The archive records insertion order.
     fn provenance(sdk: &str) -> Result<String> {
         let sdk = serde_json::to_string(sdk)?;
-        let [(first, first_target), (second, second_target)] = DRIVERS;
         Ok(format!(
             r#"{{
   "source": "{TOOLS}",
@@ -510,14 +483,6 @@ mod native {
     "revision": "{BUILD}",
     "source_path": "{LAUNCHER}",
     "installed_path": "{BUILD_LAUNCHER}"
-  }},
-  "cache_regeneration": {{
-    "revision": "{PREPARE}",
-    "directory": "{PREPARE_ROOT}",
-    "drivers": {{
-      "{first}": "{first_target}",
-      "{second}": "{second_target}"
-    }}
   }},
   "pr_report_reader": {{
     "revision": "{READER}",
@@ -592,14 +557,6 @@ mod native {
         let (mode, platform) = select(raw);
         let restore = match mode {
             Issuer::Reject => return Err("missing or invalid TRURETURING_RUNTIME_ISSUER".into()),
-            Issuer::Preparation => {
-                return crate::cache_package::assemble(
-                    issued_dir,
-                    runtime,
-                    &std::path::absolute(output)?,
-                    platform,
-                );
-            }
             Issuer::Profiles => {
                 return crate::profile_package::assemble(
                     issued_dir,
@@ -661,7 +618,7 @@ mod native {
 
     const USAGE: &str = "usage: package-runtime [-h] issued_dir runtime_or_profiles output";
     const HELP: &str =
-        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, restore633/PLATFORM, profiles/PLATFORM or preparation/PLATFORM.
+        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, restore633/PLATFORM or profiles/PLATFORM.
 PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
 
   issued_dir           directory containing pinned inputs for the selected issuer
@@ -766,7 +723,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
             })?;
             assert_eq!(
                 revisions,
-                [REVISION, REVISION, REPORT, REPORT, BUILD, PREPARE, READER]
+                [REVISION, REVISION, REPORT, REPORT, BUILD, READER]
             );
             for file in REPORT_SOURCES {
                 assert_eq!(
@@ -785,12 +742,6 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 fs::read(payload.join("pr-report-readers/restore_pr_reports.py"))?,
                 RESTORE
             );
-            for (_, dest) in DRIVERS {
-                assert_eq!(
-                    fs::read_to_string(payload.join(PREPARE_ROOT).join(dest))?,
-                    PREPARE
-                );
-            }
             Ok(())
         }
 
@@ -817,7 +768,6 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                     ("", Issuer::Runtime),
                     ("restore633/", Issuer::Restore),
                     ("profiles/", Issuer::Profiles),
-                    ("preparation/", Issuer::Preparation),
                 ] {
                     let value = format!("{prefix}{platform}");
                     assert_eq!(select(Some(value.as_ref())), (mode, platform));
@@ -843,7 +793,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 Some(OsStr::new("restore633/windows")),
                 Some(OsStr::new("profiles/../macos-aarch64")),
                 Some(OsStr::new("profiles/restore633/macos-aarch64")),
-                Some(OsStr::new("preparation/windows")),
+                Some(OsStr::new("preparation/linux-x86_64")),
                 Some(OsStr::new("other/linux-x86_64")),
             ] {
                 let err = assemble(raw, &missing, &missing, &output).unwrap_err();

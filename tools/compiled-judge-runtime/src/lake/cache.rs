@@ -109,22 +109,16 @@ impl State {
         }
     }
 
-    pub(super) fn route(&self, full: bool) -> CacheProbe {
+    pub(super) fn route(&self) -> CacheProbe {
         report_cache_probe(
             matches!(self.mathlib, Warmth::Failed(_)),
             matches!(self.project, Warmth::Failed(_)),
             self.project == Warmth::Cold,
-            full,
         )
     }
 
     // True only if the receipt should include cold_build_consent.
-    pub(super) fn consent(
-        &self,
-        root: &Path,
-        full: bool,
-        read: impl FnOnce() -> bool,
-    ) -> Result<bool> {
+    pub(super) fn consent(&self, root: &Path, read: impl FnOnce() -> bool) -> Result<bool> {
         let quote = || format!("'{}'", root.to_string_lossy().replace('\'', "'\"'\"'"));
         let fetch = || {
             format!(
@@ -132,7 +126,7 @@ impl State {
                 quote()
             )
         };
-        match self.route(full) {
+        match self.route() {
             CacheProbe::Ready => Ok(false),
             CacheProbe::Consent if read() => Ok(true),
             CacheProbe::Consent => Err(format!(
@@ -279,20 +273,18 @@ mod tests {
             mathlib: Warmth::Failed("first".into()),
             project: Warmth::Failed("second".into()),
         };
-        assert!(state.consent(root, false, || panic!()).is_err());
-        let error = state.consent(root, true, || panic!()).unwrap_err();
+        let error = state.consent(root, || panic!()).unwrap_err();
         assert_eq!(error.to_string(), "COLD_BUILD_REFUSED cache warmth probe failed (fail-closed): mathlib: first; project: second\nFetch caches with: make -C '/ws/a'\"'\"'b' lean-cache-ensure FULL_BUILD=1\n");
         state.mathlib = Warmth::Cold;
         state.project = Warmth::Cold;
-        assert!(!state.consent(root, false, || panic!())?);
-        assert!(state.consent(root, true, || true)?);
+        assert!(state.consent(root, || true)?);
         assert!(state
-            .consent(root, true, || false)
+            .consent(root, || false)
             .unwrap_err()
             .to_string()
             .contains("LEAN_TARGETS=\"<nonempty module list>\""));
         state.project = Warmth::Warm;
-        assert!(!state.consent(root, true, || panic!())?);
+        assert!(!state.consent(root, || panic!())?);
         Ok(())
     }
 
@@ -363,24 +355,24 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let project = root.join("build/lib/lean");
-        assert_eq!(State::inspect(root).route(true), CacheProbe::Consent);
+        assert_eq!(State::inspect(root).route(), CacheProbe::Consent);
         fs::create_dir_all(project.join("D5"))?;
         fs::write(project.join("D5/File.OLEAN"), "")?;
         fs::write(project.join("D5/File.olean.private"), "")?;
         symlink("D5/File.OLEAN", project.join("alias.olean"))?;
-        assert_eq!(State::inspect(root).route(true), CacheProbe::Consent);
+        assert_eq!(State::inspect(root).route(), CacheProbe::Consent);
         fs::write(project.join("D5/Target.olean"), "")?;
         let state = State::inspect(root);
         assert_eq!(state.mathlib, Warmth::Cold);
-        assert_eq!(state.route(true), CacheProbe::Ready);
+        assert_eq!(state.route(), CacheProbe::Ready);
         fs::rename(&project, root.join("outside"))?;
         symlink(root.join("outside"), &project)?;
-        assert_eq!(State::inspect(root).route(true), CacheProbe::Refuse);
+        assert_eq!(State::inspect(root).route(), CacheProbe::Refuse);
         fs::remove_file(&project)?;
         let math = root.join("packages/mathlib/.lake/build/lib");
         fs::create_dir_all(&math)?;
         fs::write(math.join("lean"), "")?;
-        assert_eq!(State::inspect(root).route(true), CacheProbe::Refuse);
+        assert_eq!(State::inspect(root).route(), CacheProbe::Refuse);
         Ok(())
     }
 
@@ -403,7 +395,7 @@ mod tests {
             "mathlib_revision": revision, "other": true});
         fs::write(&path, value.to_string())?;
         assert_eq!(check(), Stamp::Match);
-        assert_eq!(State::inspect(root).route(true), CacheProbe::Consent);
+        assert_eq!(State::inspect(root).route(), CacheProbe::Consent);
         for key in ["mathlib_revision", "os", "arch"] {
             let mut other = value.clone();
             other[key] = Value::String("a".repeat(40));

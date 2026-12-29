@@ -55,8 +55,6 @@ mod controls {
     const PROBE: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const BUILD: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
-    const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const PLANNER: &str = "trureturing-lake-build-plan";
@@ -120,7 +118,7 @@ mod controls {
                 .lines()
                 .chain(FROZEN_INPUTS.lines())
                 .chain(ARCHIVE_INPUTS.lines())
-                .chain([CACHE_INPUTS, CACHE_NATIVE, PR_RESTORE, PR_FACETS])
+                .chain([PR_RESTORE, PR_FACETS])
             {
                 let path = package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -518,51 +516,6 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 );
                 println!("consumed protected report selection");
                 process::exit(17);
-            }
-            "python3" => {
-                let [no_bytecode, script, action, options @ ..] = args.as_slice() else {
-                    panic!("cache preparation argv")
-                };
-                let expected = if options.is_empty() {
-                    "tools/lean-inspector/build_inputs.py"
-                } else {
-                    env_assert(
-                        "STRATALINT_LEAN_REGENERATION_DRIVER",
-                        PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(CACHE_NATIVE),
-                    );
-                    CACHE_INPUTS
-                };
-                assert_eq!(
-                    (no_bytecode.as_str(), script.as_str(), action.as_str()),
-                    ("-B", expected, "prepare-cache")
-                );
-                assert_eq!(env::current_dir().unwrap(), host());
-                assert_eq!(
-                    fs::read(host().join(script)).unwrap(),
-                    fs::read(PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(script))
-                        .unwrap()
-                );
-                let expected_dll = if options.is_empty() {
-                    env_assert("FULL_BUILD", "0");
-                    PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap())
-                        .join("managed/StrataLint.Lean.dll")
-                } else {
-                    assert_eq!(options, ["--regenerate"]);
-                    env_assert("FULL_BUILD", "1");
-                    PathBuf::from("invalid-override")
-                };
-                env_assert("STRATALINT_LEAN_PRODUCER_DLL", expected_dll);
-                env_assert("STRATALINT_LEAN_BUILD_WORK_FILE", "selected work.json");
-                env_assert("GITHUB_RUN_ATTEMPT", "3");
-                let writer = File::options()
-                    .append(true)
-                    .open(host().join(CACHE).join("install.lock"))
-                    .unwrap();
-                assert!(matches!(
-                    writer.try_lock(),
-                    Err(fs::TryLockError::WouldBlock)
-                ));
-                process::exit(41);
             }
             PLANNER => {
                 assert_eq!(env::current_dir().unwrap(), host());
@@ -1561,7 +1514,14 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let f = Fixture::new();
         let profile = f.host.join("Meta/frozen-refresh");
         let call = || f.runtime().arg("frozen-refresh").output().unwrap();
-        Fixture::assert_run(f.runtime().arg("other").output().unwrap(), 2, "--host-root");
+        for args in [
+            &["other"][..],
+            &["prepare-cache"],
+            &["prepare-cache", "--regenerate"],
+        ] {
+            Fixture::assert_run(f.runtime().args(args).output().unwrap(), 2, "--host-root");
+            assert!(!f.host.join("tools").exists());
+        }
         Fixture::assert_run(
             f.runtime()
                 .args(["frozen-refresh", "extra"])
@@ -1753,7 +1713,6 @@ exit 26
             vec!["fetch-mathlib"],
             vec!["ensure-cache"],
             vec!["build", "Reg"],
-            vec!["prepare-cache"],
             vec!["frozen-refresh"],
         ] {
             Fixture::assert_run(
@@ -1836,53 +1795,6 @@ exit 72
         lock.unlock().unwrap();
         assert_eq!(fs::read_to_string(&extra).unwrap(), "keep");
         assert_eq!(fs::read_to_string(&installed).unwrap(), "exit 99\n");
-    }
-
-    fn cache_preparation_entry() {
-        let f = Fixture::new();
-        symlink(env::current_exe().unwrap(), f.bin.join("python3")).unwrap();
-        for args in [vec!["--wrong"], vec!["--regenerate", "extra"]] {
-            Fixture::assert_run(
-                f.runtime()
-                    .arg("prepare-cache")
-                    .args(args)
-                    .output()
-                    .unwrap(),
-                2,
-                "--host-root",
-            );
-        }
-        assert!(!f.host.join("tools").exists());
-        for regenerate in [false, true] {
-            let mut cmd = f.runtime();
-            cmd.arg("prepare-cache")
-                .env("GITHUB_RUN_ATTEMPT", "3")
-                .env("STRATALINT_LEAN_BUILD_WORK_FILE", "selected work.json");
-            if regenerate {
-                cmd.arg("--regenerate")
-                    .env("FULL_BUILD", "1")
-                    .env("STRATALINT_LEAN_PRODUCER_DLL", "invalid-override");
-            } else {
-                cmd.env("FULL_BUILD", "0")
-                    .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
-            }
-            Fixture::assert_run(cmd.output().unwrap(), 41, "");
-            assert!(!f.host.join(BUILD).exists());
-            for input in FROZEN_INPUTS.lines() {
-                assert_eq!(
-                    fs::read(f.host.join(input)).unwrap(),
-                    fs::read(f.package.join(input)).unwrap()
-                );
-            }
-        }
-        let material = f.host.join(FROZEN_INPUTS.lines().next().unwrap());
-        fs::write(&material, "edited input").unwrap();
-        Fixture::assert_run(
-            f.runtime().arg("prepare-cache").output().unwrap(),
-            1,
-            "runtime file collision",
-        );
-        assert_eq!(fs::read(&material).unwrap(), b"edited input");
     }
 
     fn public_build_entry() {
@@ -3981,7 +3893,6 @@ for line in sys.stdin:
             exits_and_shared_snapshot,
             frozen_entry,
             public_build_entry,
-            cache_preparation_entry,
             cache_ensure_entries,
             cache_root_entries,
             cache_roots_with_issuer,

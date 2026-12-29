@@ -29,7 +29,7 @@ pub(super) enum Failure {
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
-pub(super) struct Guard(pub(super) File);
+struct Guard(File);
 
 #[cfg(not(verus_keep_ghost))]
 impl Drop for Guard {
@@ -43,7 +43,7 @@ impl Drop for Guard {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 pub(super) struct Admission {
-    pub(super) writer: Guard,
+    _writer: Guard,
     _installation: Option<Guard>,
     lake: PathBuf,
     pub(super) pins: pins::Snapshot,
@@ -81,8 +81,9 @@ impl Admission {
         Ok(())
     }
 
-    pub(super) fn omega_pin(&self) -> Result<Option<&str>> {
+    pub(super) fn materialize(&self) -> Result<()> {
         use crate::lake::policy::{report_omega, OmegaSelection};
+        use dependencies::{interface, omega, run};
         let workspace = self.workspace.as_ref();
         let selected = workspace.and_then(|pins| pins.omega.as_deref());
         let pin = self.pins.omega_revision();
@@ -90,24 +91,12 @@ impl Admission {
         match report_omega(workspace.is_some(), selected.is_some(), pin.is_some()) {
             OmegaSelection::Overrides => {
                 self.pins.check_overrides(root)?;
-                Ok(pin)
+                omega(root, pin.expect("root revision"), run)?;
             }
-            OmegaSelection::Workspace => Ok(selected),
-            OmegaSelection::Absent => Ok(None),
+            OmegaSelection::Workspace => omega(root, selected.expect("workspace revision"), run)?,
+            OmegaSelection::Absent => (),
         }
-    }
-
-    pub(super) fn materialize(&self) -> Result<()> {
-        use dependencies::{interface, omega, run};
-        let root = self.root();
-        if let Some(revision) = self.omega_pin()? {
-            omega(root, revision, run)?;
-        }
-        if let Some(revision) = self
-            .workspace
-            .as_ref()
-            .and_then(|pins| pins.interface.as_deref())
-        {
+        if let Some(revision) = workspace.and_then(|pins| pins.interface.as_deref()) {
             interface(root, revision, run)?;
         }
         Ok(())
@@ -212,7 +201,7 @@ pub(super) fn acquire(
     }
     let workspace = reg::check(root, config).map_err(|e| Failure::Workspace(e.to_string()))?;
     Ok(Admission {
-        writer,
+        _writer: writer,
         _installation: installation,
         lake,
         pins,

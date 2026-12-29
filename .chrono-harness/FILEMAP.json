@@ -1241,10 +1241,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/runtime.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -2102,10 +2098,6 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/inspector_rows.rs"
         }
       ],
@@ -2131,10 +2123,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -2343,30 +2331,6 @@
       }
     },
     {
-      "path": "tools/compiled-judge-runtime/cache-prepare/Cargo.lock",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/Cargo.toml"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
       "path": "tools/compiled-judge-runtime/Cargo.toml",
       "owner": "compiled-judge-runtime",
       "surface": "product",
@@ -2379,30 +2343,6 @@
         {
           "kind": "test-execution",
           "to": "test:compiled-judge-runtime-policy"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/Cargo.toml",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
         }
       ],
       "verification": {
@@ -2625,64 +2565,6 @@
       }
     },
     {
-      "path": "tools/compiled-judge-runtime/src/cache_package.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/src/cache_profile.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
       "path": "tools/compiled-judge-runtime/src/byte_match.rs",
       "owner": "compiled-judge-runtime",
       "surface": "product",
@@ -2695,10 +2577,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -2707,280 +2585,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/work_policy.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/build_work.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/build_work.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/ordinary.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/dispatch.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/git.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/scoped_inputs.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/inspector_prepare.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/utility_snapshot.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/utility_inputs.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/ordinary.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/regenerate.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/interface.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/view.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/sparse.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/regenerate.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3197,31 +2801,6 @@
       }
     },
     {
-      "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
       "path": "tools/compiled-judge-runtime/src/lake/mod.rs",
       "owner": "compiled-judge-runtime",
       "surface": "product",
@@ -3238,10 +2817,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3250,84 +2825,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/src/lake/prebuilt.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/report_worker.rs",
-            "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/compiled-judge-runtime/src/lake/scoped.rs",
-      "owner": "compiled-judge-runtime",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/report_worker.rs",
-            "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3345,10 +2842,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/lake/mod.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3357,10 +2850,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3382,10 +2871,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3394,10 +2879,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3419,10 +2900,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3431,10 +2908,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3456,10 +2929,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3468,10 +2937,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3493,10 +2958,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3505,10 +2966,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3530,10 +2987,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3542,10 +2995,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3567,10 +3016,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3579,10 +3024,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3604,10 +3045,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3616,10 +3053,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3641,10 +3074,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3653,10 +3082,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3678,10 +3103,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3690,10 +3111,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3715,10 +3132,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3727,10 +3140,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3752,10 +3161,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3764,10 +3169,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3789,10 +3190,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3801,10 +3198,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3826,10 +3219,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3838,10 +3227,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3863,10 +3248,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3875,10 +3256,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3900,10 +3277,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3912,10 +3285,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3937,10 +3306,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3949,10 +3314,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -3974,10 +3335,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -3986,10 +3343,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4011,10 +3364,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4023,10 +3372,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4048,10 +3393,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4060,10 +3401,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4085,10 +3422,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4097,10 +3430,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4122,10 +3451,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4134,10 +3459,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4159,10 +3480,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4171,10 +3488,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4196,10 +3509,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4208,10 +3517,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4233,10 +3538,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4245,10 +3546,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4270,10 +3567,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4282,10 +3575,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -4311,10 +3600,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -4327,10 +3612,6 @@
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -6399,18 +5680,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-prepare/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge-runtime.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -6419,10 +5688,6 @@
           {
             "path": "tools/report-prepare/src/main.rs",
             "operation": "verify.report-prepare-policy"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -7624,14 +6889,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
         }
       ],
       "verification": {
@@ -7652,10 +6909,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -7684,14 +6937,6 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:compiler-cache/src/input_bytes.rs"
         }
       ],
@@ -7705,10 +6950,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -7742,14 +6983,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/git_inventory.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         }
       ],
       "verification": {
@@ -7762,10 +6995,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -7791,14 +7020,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         }
       ],
       "verification": {
@@ -7811,10 +7032,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -7852,14 +7069,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
         }
       ],
       "verification": {
@@ -7876,10 +7085,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -9184,10 +8389,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/sparse.rs"
         }
       ],
       "verification": {
@@ -9200,10 +8401,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -9338,14 +8535,6 @@
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
         },
         {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/publication_bytes.rs"
         }
@@ -9360,10 +8549,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -10113,14 +9298,6 @@
           "to": "file:compiler-cache/src/publication_bytes.rs"
         },
         {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/utility_snapshot.rs"
         },
@@ -10147,10 +9324,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -10544,14 +9717,6 @@
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
         },
         {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-runtime-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
-        },
-        {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/observer_io.rs"
         }
@@ -10566,10 +9731,6 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
-          },
-          {
-            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
-            "operation": "verify.cache-prepare"
           }
         ]
       }
@@ -12206,9 +11367,7 @@
       "operations": [
         "verify.compiled-judge-runtime-policy",
         "verify.report-worker",
-        "test.compiled-judge-runtime-activation",
-        "verify.cache-prepare",
-        "test.cache-prepare"
+        "test.compiled-judge-runtime-activation"
       ],
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152

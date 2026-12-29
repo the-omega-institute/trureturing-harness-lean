@@ -1,13 +1,13 @@
-//! Git isolation for the installed preparation reader and the package probe.
+//! Git isolation for the package probe.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == ((preparation || count.len() > 0) && (forall|j:int| 0 <= j < count.len() ==> 48 <= #[trigger] count@[j] <= 57)),
+    ok == (count.len() > 0 && (forall|j:int| 0 <= j < count.len() ==> 48 <= #[trigger] count@[j] <= 57)),
 ))]
-fn decimal(count: &[u8], preparation: bool) -> bool {
+fn decimal(count: &[u8]) -> bool {
     if count.is_empty() {
-        return preparation;
+        return false;
     }
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -47,47 +47,23 @@ mod native {
         path::{Path, PathBuf},
         process::Command,
     };
-    fn config_index(count: &[u8], preparation: bool) -> Result<(u32, u32)> {
-        if !super::decimal(count, preparation) {
+    fn config_index(count: &[u8]) -> Result<(u32, u32)> {
+        if !super::decimal(count) {
             return Err("invalid GIT_CONFIG_COUNT".into());
         }
         // Rust parses the validated decimal bytes, including leading zeros.
-        let index = if count.is_empty() {
-            Some(0)
-        } else {
-            std::str::from_utf8(count)?.parse::<u32>().ok()
-        };
-        index
+        std::str::from_utf8(count)?
+            .parse::<u32>()
+            .ok()
             .and_then(|n| super::extend(n).map(|next| (n, next)))
-            .ok_or_else(|| {
-                if preparation {
-                    "GIT_CONFIG_COUNT cannot be extended"
-                } else {
-                    "invalid GIT_CONFIG_COUNT"
-                }
-                .into()
-            })
+            .ok_or_else(|| "invalid GIT_CONFIG_COUNT".into())
     }
 
-    // Resolve Git before adding the reader's private-index adapter. The probe
-    // uses its package copy. Preparation owns a private link to its launcher.
-    pub(crate) fn reader_git(
-        reader: &mut Command,
-        root: &Path,
-        directory: &Path,
-        preparation: bool,
-    ) -> Result<()> {
+    // Resolve Git before adding the reader's private-index adapter.
+    pub(crate) fn reader_git(reader: &mut Command, root: &Path, directory: &Path) -> Result<()> {
         const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
-        let adapter = directory.join(if preparation { "git" } else { GIT_ADAPTER });
-        if preparation {
-            if !adapter.is_file()
-                || rustix::fs::access(&adapter, rustix::fs::Access::EXEC_OK).is_err()
-            {
-                return Err("reader Git adapter is absent".into());
-            }
-        } else {
-            require_file(&adapter)?;
-        }
+        let adapter = directory.join(GIT_ADAPTER);
+        require_file(&adapter)?;
         if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
             return Err(format!(
                 "reader Git adapter is not executable: {}",
@@ -110,7 +86,7 @@ mod native {
             std::iter::once(adapter.parent().unwrap().to_owned()).chain(env::split_paths(&path)),
         )?;
         let count = env::var_os("GIT_CONFIG_COUNT").unwrap_or_else(|| "0".into());
-        let (index, next) = config_index(count.as_bytes(), preparation)?;
+        let (index, next) = config_index(count.as_bytes())?;
         reader
             .env("PATH", reader_path)
             .env(READER_GIT, native_git)
@@ -123,14 +99,13 @@ mod native {
     #[cfg(test)]
     #[test]
     fn reader_appends_to_a_decimal_git_config_count_without_overflow() {
-        assert_eq!(config_index(b"", true).unwrap(), (0, 1));
-        assert!(config_index(b"", false).is_err());
+        assert!(config_index(b"").is_err());
         assert_eq!(
-            config_index(b"0000000000002147483646", true).unwrap(),
+            config_index(b"0000000000002147483646").unwrap(),
             (2147483646, 2147483647)
         );
         for raw in ["-1", "1 ", "+2", "0x10", "2147483647", "900000000000000"] {
-            assert!(config_index(raw.as_bytes(), true).is_err());
+            assert!(config_index(raw.as_bytes()).is_err());
         }
     }
 }

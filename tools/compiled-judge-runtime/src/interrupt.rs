@@ -1,5 +1,4 @@
 //! Record the first interruption while a foreground command owns its child.
-//! Report admission and cache preparation use different child shutdown policies.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 

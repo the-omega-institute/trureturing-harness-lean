@@ -2,8 +2,12 @@
 mod build_work;
 #[path = "../../src/byte_match.rs"]
 mod byte_match;
+mod dispatch;
 #[path = "../../src/lake/guard.rs"]
 mod guard;
+#[cfg(not(verus_keep_ghost))]
+#[path = "../../src/interrupt.rs"]
+mod interrupt;
 // Use the same registered paths as scoped Report preparation. Output checks
 // and material lookups are private to the scoped writer.
 #[cfg_attr(not(verus_keep_ghost), expect(unused_imports, dead_code))]
@@ -15,6 +19,8 @@ mod guard;
 #[path = "../../../report-prepare/src/inventory.rs"]
 mod inventory;
 mod ordinary;
+#[path = "../../src/reader_git.rs"]
+mod reader_git;
 mod regenerate;
 mod sparse;
 #[path = "../../../../compiler-cache/src/unique_json.rs"]
@@ -90,10 +96,11 @@ mod native {
     }
 
     fn stage(package: &Path, temporary: &Path, profile: Profile) -> Result<Vec<PathBuf>> {
-        if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
+        let files = crate::cache_profile::manifest();
+        if fs::read(package.join("runtime-files.txt"))? != files.as_bytes() {
             return Err("package source manifest differs from the runtime executable".into());
         }
-        RUNTIME_FILES
+        files
             .lines()
             .chain(FROZEN.lines())
             .filter(|name| name.starts_with("tools/"))
@@ -111,10 +118,9 @@ mod native {
     }
 
     fn prepare(root: &Path, exe: &Path, profile: Profile, regenerate: bool) -> Command {
-        let mut driver = command("bash");
-        driver
-            .current_dir(root)
-            .args([CACHE_LAUNCHER, "--prebuilt"]);
+        // Only the prebuilt callback tail is carried across preparation.
+        let mut driver = command("dotnet");
+        driver.current_dir(root);
         if profile == Profile::Work {
             driver.env_remove(INSTALLED);
         }
@@ -326,8 +332,8 @@ mod native {
                 assert_eq!(selected, p);
                 for regen in [false, true] {
                     let cmd = prepare(host.path(), &exe, selected, regen);
-                    assert_eq!(cmd.get_program(), "bash");
-                    let mut args = vec![OsStr::new(CACHE_LAUNCHER), OsStr::new("--prebuilt")];
+                    assert_eq!(cmd.get_program(), "dotnet");
+                    let mut args = Vec::new();
                     if regen {
                         args.extend([
                             exe.as_os_str(),

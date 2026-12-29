@@ -31,3 +31,13 @@ impl Profile {
         }
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) const SHELL: &str = "tools/scripts/worktree/lean-cache-run.sh";
+
+// Only the preparation distributions own native dispatch. Other runtime
+// profiles still use the unmodified source manifest.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn manifest() -> String {
+    include_str!("../runtime-files.txt").replace(&format!("{SHELL}\n"), "")
+}

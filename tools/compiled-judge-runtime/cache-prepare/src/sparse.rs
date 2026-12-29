@@ -330,13 +330,14 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{phase, prepare, which, FieldError, Outcome, PROGRAMS};
+pub(crate) use native::{prepare, which, FieldError, Outcome, PROGRAMS};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::*;
+    use crate::dispatch::{logged, Reader, Task};
     use crate::ordinary::{child, reader, requested};
-    use crate::workspace::native::{exit_status, Result, CACHE_LAUNCHER};
+    use crate::workspace::native::{exit_status, Result};
     use crate::{build_work::quoted, unique_json};
     use rustix::fs::{access, Access};
     use serde_json::Value;
@@ -346,7 +347,7 @@ mod native {
         ffi::OsStr,
         fs::{self, File},
         io,
-        os::unix::{fs::MetadataExt, process::ExitStatusExt},
+        os::unix::fs::MetadataExt,
         path::{Path, PathBuf},
         process::Command,
     };
@@ -607,31 +608,6 @@ mod native {
         Ok(kept.into_iter().map(|i| rows[i].0.clone()).collect())
     }
 
-    pub(crate) fn phase(logs: &Path, name: &str, cmd: &mut Command, announce: bool) -> Result<u8> {
-        let stdout = logs.join(format!("{name}.stdout.log"));
-        let stderr = logs.join(format!("{name}.stderr.log"));
-        if announce {
-            eprintln!("LEAN_INSPECTOR_PHASE phase={name} status=started");
-        }
-        let status = cmd
-            .stdout(File::create(&stdout)?)
-            .stderr(File::create(&stderr)?)
-            .status()?;
-        let code = status
-            .code()
-            .unwrap_or_else(|| -status.signal().unwrap_or(1));
-        fs::write(logs.join(format!("{name}.exit.log")), format!("{code}\n"))?;
-        if !status.success() {
-            let mut diagnostic = io::stderr().lock();
-            for p in [stdout, stderr] {
-                io::copy(&mut File::open(p)?, &mut diagnostic)?;
-            }
-        } else if announce {
-            eprintln!("LEAN_INSPECTOR_PHASE phase={name} status=completed exit=0");
-        }
-        Ok(exit_status(status))
-    }
-
     pub(crate) fn which(root: &Path, name: &str) -> Option<PathBuf> {
         let path = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
         env::split_paths(&path)
@@ -676,7 +652,13 @@ mod native {
                         .arg(root.join(NATIVE))
                         .arg("check-workspace-producer")
                         .arg(root);
-                    let code = phase(logs, "producer-check", &mut cmd, true)?;
+                    let code = logged(logs, "producer-check", true, |out, err| {
+                        Ok(exit_status(
+                            cmd.stdout(out.try_clone()?)
+                                .stderr(err.try_clone()?)
+                                .status()?,
+                        ))
+                    })?;
                     if code != 0 {
                         return Ok(Programs::Failed(code));
                     }
@@ -694,44 +676,33 @@ mod native {
                 Err(reason) => Ok(Programs::Unknown(reason)),
             }
         };
+        let reader = Reader {
+            root,
+            driver,
+            install: guard,
+            producer,
+        };
         let next = decide(
             regenerate,
             &shared,
             || changed_modules(&plan),
             resolve,
             |(changed, python, lake, programs)| {
-                let scoped = || {
-                    let mut cmd = child(driver, root, guard, "bash");
-                    cmd.arg(CACHE_LAUNCHER)
-                        .env("FULL_BUILD", "0")
-                        .env("LAKE_BIN", &lake);
-                    cmd
-                };
-
                 let (code, ()) = crate::ordinary::build_pair(
                     || -> Result<_> {
                         let code = if programs.is_empty() {
                             0
                         } else {
-                            phase(
-                                logs,
-                                "programs",
-                                scoped().arg("--build").args(programs),
-                                true,
-                            )?
+                            logged(logs, "programs", true, |out, err| {
+                                reader.run(Task::Programs(&programs, Some(&lake)), out, err)
+                            })?
                         };
                         Ok((code, ()))
                     },
                     |_| {
-                        let code = phase(
-                            logs,
-                            "inputs",
-                            scoped()
-                                .arg(python)
-                                .args(["-B", NATIVE, "prepare"])
-                                .arg(root),
-                            true,
-                        )?;
+                        let code = logged(logs, "inputs", true, |out, err| {
+                            reader.run(Task::Inputs(&python, &lake), out, err)
+                        })?;
                         Ok((code, ()))
                     },
                 )?;
@@ -760,9 +731,9 @@ mod native {
             Next::Reports(names) => names,
         };
         let roots = names.join(" ");
-        let mut cmd = child(driver, root, guard, "bash");
-        cmd.args([CACHE_LAUNCHER, "--build-report-scope", &roots]);
-        let code = phase(logs, "programs", &mut cmd, false)?;
+        let code = logged(logs, "programs", false, |out, err| {
+            reader.run(Task::Scope(&roots), out, err)
+        })?;
         if code != 0 {
             return Ok(Outcome::Finished(code));
         }

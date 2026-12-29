@@ -15,7 +15,7 @@ pub(crate) use release::assemble;
 
 #[cfg(not(verus_keep_ghost))]
 mod release {
-    use crate::cache_profile::{identify, Profile};
+    use crate::cache_profile::{identify, manifest, Profile, SHELL};
     use crate::issued_inputs::original;
     use crate::native::{package_runtime, write_blob, Result, RUNTIME};
     use serde_json::{json, Value};
@@ -69,6 +69,18 @@ mod release {
             let (_, old_mode) = files
                 .remove(OLD_DRIVER)
                 .ok_or("missing regeneration source")?;
+            // Neither shell driver is used by either preparation profile.
+            files.remove(SHELL).ok_or("missing cache launcher")?;
+            files
+                .remove(crate::native::BUILD_LAUNCHER)
+                .ok_or("missing build launcher")?;
+            let (paths, _) = files
+                .get_mut("runtime-files.txt")
+                .ok_or("missing source manifest")?;
+            if paths != include_bytes!("../runtime-files.txt") {
+                return Err("unexpected cache preparation manifest".into());
+            }
+            *paths = manifest().into_bytes();
             let (_, runtime_mode) = files.remove(RUNTIME).ok_or("missing original launcher")?;
             if !super::layout(selection == Some(profile), mode, old_mode, runtime_mode) {
                 return Err("unexpected cache preparation layout".into());
@@ -83,6 +95,9 @@ mod release {
                 .get_mut("provenance.json")
                 .ok_or("missing provenance")?;
             let mut info: Value = serde_json::from_slice(metadata)?;
+            info.as_object_mut()
+                .ok_or("missing provenance object")?
+                .remove("build_launcher");
             let revision = info["cache_regeneration"]["revision"]
                 .as_str()
                 .ok_or("missing driver revision")?;

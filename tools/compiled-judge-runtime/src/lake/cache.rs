@@ -7,6 +7,9 @@ use crate::lake::policy::{report_cache_probe, CacheProbe};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 mod ensure;
 mod fetch;
 mod prepared;
@@ -127,6 +130,55 @@ impl State {
 #[cfg(not(verus_keep_ghost))]
 const FILE: &str = ".stratalint-lean-cache-stamp.json";
 
+// None until the first source. Each observation preserves the prefix of
+// missing names already collected, even if a later product is present.
+struct Inventory {
+    missing: Option<usize>,
+    samples: Vec<String>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.missing == None::<usize>, r.samples@.len() == 0,
+))]
+fn empty_inventory() -> Inventory {
+    Inventory {
+        missing: None,
+        samples: Vec::new(),
+    }
+}
+
+impl Inventory {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+        r.is_none() <==> (!built && self.missing == Some(usize::MAX)),
+        r.is_some() ==> r.unwrap().missing.is_some(),
+        r.is_some() ==> r.unwrap().missing.unwrap() as int
+            == (if self.missing.is_some() { self.missing.unwrap() as int } else { 0 })
+                + (if built { 0int } else { 1int }),
+        r.is_some() && self.samples@.len() <= 5 ==> r.unwrap().samples@.len() <= 5,
+        r.is_some() ==> if !built && self.samples@.len() < 5 {
+            r.unwrap().samples@.len() == self.samples@.len() + 1
+            && r.unwrap().samples@.drop_last() == self.samples@
+            && r.unwrap().samples@.last()@ == stem@
+        } else {
+            r.unwrap().samples@ == self.samples@
+        },
+    ))]
+    fn observe(self, stem: &str, built: bool) -> Option<Self> {
+        let mut count = self.missing.unwrap_or(0);
+        let mut samples = self.samples;
+        if !built {
+            count = count.checked_add(1)?;
+            if samples.len() < 5 {
+                samples.push(stem.to_string());
+            }
+        }
+        Some(Self {
+            missing: Some(count),
+            samples,
+        })
+    }
+}
+
 // The receipt distinguishes unavailable source inventory from zero missing
 // products. Enumeration failures do not veto an otherwise usable checkout.
 #[cfg(not(verus_keep_ghost))]
@@ -134,9 +186,7 @@ pub(super) fn inventory(lake: &Path) -> (Option<usize>, Vec<String>) {
     fn scan(mathlib: &Path) -> io::Result<(Option<usize>, Vec<String>)> {
         let build = mathlib.join(".lake/build/lib/lean");
         let mut pending = std::collections::VecDeque::from([PathBuf::from("Mathlib")]);
-        let mut missing = 0;
-        let mut samples = Vec::new();
-        let mut saw_source = false;
+        let mut result = empty_inventory();
         while let Some(dir) = pending.pop_front() {
             for entry in fs::read_dir(mathlib.join(&dir))? {
                 let entry = entry?;
@@ -144,19 +194,16 @@ pub(super) fn inventory(lake: &Path) -> (Option<usize>, Vec<String>) {
                 if entry.path().is_dir() {
                     pending.push_back(relative);
                 } else if entry.file_name().as_bytes().ends_with(b".lean") {
-                    saw_source = true;
                     let stem = relative.to_string_lossy();
                     let stem = stem.strip_suffix(".lean").expect("source suffix");
-                    if !build.join(format!("{stem}.olean")).is_file() {
-                        missing += 1;
-                        if samples.len() < 5 {
-                            samples.push(stem.to_owned());
-                        }
-                    }
+                    let built = build.join(format!("{stem}.olean")).is_file();
+                    result = result
+                        .observe(stem, built)
+                        .ok_or_else(|| io::Error::other("Mathlib missing count overflow"))?;
                 }
             }
         }
-        Ok((saw_source.then_some(missing), samples))
+        Ok((result.missing, result.samples))
     }
     scan(&lake.join("packages/mathlib")).unwrap_or_default()
 }
@@ -246,6 +293,18 @@ mod tests {
     }
 
     #[test]
+    fn inventory_does_not_wrap_to_complete() {
+        let full = || Inventory {
+            missing: Some(usize::MAX),
+            samples: vec!["Mathlib/A".to_owned(); 5],
+        };
+        assert!(full().observe("Mathlib/Missing", false).is_none());
+        let same = full().observe("Mathlib/Present", true).unwrap();
+        assert_eq!(same.missing, Some(usize::MAX));
+        assert_eq!(same.samples, full().samples);
+    }
+
+    #[test]
     fn inventory_records_unknown_complete_and_missing_separately() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let lake = tmp.path();
@@ -262,12 +321,29 @@ mod tests {
         fs::create_dir_all(&products)?;
         fs::write(products.join("A.B.olean"), "")?;
         assert_eq!(inventory(lake), (Some(0), vec![]));
-        for i in 0..7 {
-            fs::write(mathlib.join(format!("Mathlib/{i}.lean")), "")?;
+        // One source per depth makes traversal order independent of read_dir.
+        let mut dir = PathBuf::from("Mathlib");
+        let mut expected = Vec::new();
+        for name in ["Z", "A", "B.C", "X", "Y", "D", "E"] {
+            dir.push("Next");
+            fs::create_dir_all(mathlib.join(&dir))?;
+            fs::write(mathlib.join(&dir).join(format!("{name}.lean")), "")?;
+            expected.push(dir.join(name).to_string_lossy().into_owned());
         }
-        let (count, sample) = inventory(lake);
-        assert_eq!(count, Some(7));
-        assert_eq!(sample.len(), 5);
+        assert_eq!(inventory(lake), (Some(7), expected[..5].to_vec()));
+
+        // A late enumeration failure invalidates even the first five samples.
+        let last = mathlib.join(dir);
+        let original = last.metadata()?.permissions();
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o000))?;
+        let denied =
+            fs::read_dir(&last).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+        let observed = inventory(lake);
+        fs::set_permissions(&last, original)?;
+        if denied {
+            assert_eq!(observed, (None, vec![]));
+        }
+        assert_eq!(inventory(lake), (Some(7), expected[..5].to_vec()));
         Ok(())
     }
 

@@ -120,8 +120,8 @@ fn execute(
                         return Ok(exit_status(status));
                     }
                 }
-                // The private prebuilt callback owns the view. Let it forward
-                // pending signals and remove the view before releasing its writer.
+                // Forward cancellation until the prebuilt callback exits.
+                // Its reader then removes the private view under the writer lock.
                 if let Some(send) = forward {
                     if let Err(error) = send(pid) {
                         break error;

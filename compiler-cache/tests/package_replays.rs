@@ -284,15 +284,34 @@ mod installed {
         let source = "a".repeat(40);
         let dir = Drivers::stage("recorded", &[("output", b"unchanged\n")]);
         let cmd = dir.pin_command();
+        let command = || {
+            let mut child = Command::new(cmd.get_program());
+            child
+                .current_dir(&dir.0)
+                .env_clear()
+                .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())));
+            child
+        };
+        for args in [
+            &["verify-report-parent", source.as_str(), "10"][..],
+            &["verify-report-parent", source.as_str(), "10", "2", "extra"],
+        ] {
+            let out = command().args(args).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                out.stderr,
+                b"usage: trureturing-compiler-publication verify-report-parent SOURCE RUN ATTEMPT\n"
+            );
+            assert!(!dir.0.join("reads").exists());
+            assert!(!dir.0.join("unexpected").exists());
+            assert_eq!(fs::read(dir.0.join("output")).unwrap(), b"unchanged\n");
+        }
         let check = |case: &str, expected: &str, input: &Value, events: &str, ok: bool| {
             fs::write(dir.0.join("reads"), "").unwrap();
             let path = dir.0.join("attempt");
             fs::write(&path, input.to_string()).unwrap();
-            let mut child = Command::new(cmd.get_program());
-            let out = child
-                .current_dir(&dir.0)
-                .env_clear()
-                .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+            let out = command()
                 .env("REPORT_FOLLOW_CASE", case)
                 .args(["verify-report-parent", expected, "10", "2"])
                 .stdin(fs::File::open(path).unwrap())

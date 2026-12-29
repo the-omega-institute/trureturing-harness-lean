@@ -6,6 +6,8 @@ use std::{error::Error, io, process::ExitCode};
 
 pub(crate) const USAGE: &str =
     "usage: trureturing-compiler-publication checkout|environment|recheck|release|compiler";
+pub(crate) const VERIFY_REPORT_PARENT_USAGE: &str =
+    "usage: trureturing-compiler-publication verify-report-parent SOURCE RUN ATTEMPT";
 
 pub(crate) enum Failure {
     Unsupported(String),

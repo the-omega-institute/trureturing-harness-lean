@@ -504,7 +504,10 @@ mod native {
             return Ok(code);
         }
         if let Err(error) = crate::build_work::record(root, &directory, &work) {
-            eprintln!("{} {error}", crate::work_policy::diagnostic(profile));
+            crate::lake::scoped::notice(format_args!(
+                "{} {error}",
+                crate::work_policy::diagnostic(profile)
+            ));
             return Ok(2);
         }
         Ok(0)

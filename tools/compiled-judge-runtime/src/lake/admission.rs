@@ -43,7 +43,7 @@ impl Drop for Guard {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 pub(super) struct Admission {
-    _writer: Guard,
+    pub(super) writer: Guard,
     _installation: Option<Guard>,
     lake: PathBuf,
     pub(super) pins: pins::Snapshot,
@@ -212,7 +212,7 @@ pub(super) fn acquire(
     }
     let workspace = reg::check(root, config).map_err(|e| Failure::Workspace(e.to_string()))?;
     Ok(Admission {
-        _writer: writer,
+        writer,
         _installation: installation,
         lake,
         pins,

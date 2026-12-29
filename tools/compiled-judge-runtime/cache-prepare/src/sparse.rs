@@ -654,7 +654,7 @@ mod native {
             [_, _, _, action, _, roots] if action == "compile-scope-with-writer" => {
                 Ok(*roots == modules(root, &changed)?.join(" ").as_str())
             }
-            [_, _, _, action, _] => Ok(action == "prepare"),
+            [action] => Ok(action == "inputs"),
             _ => Ok(false),
         }
     }
@@ -688,7 +688,6 @@ mod native {
                     format!("missing prebuilt Lean producer DLL: {}", producer.display()).into(),
                 );
             }
-            let python = root.join(which(root, "python3").ok_or("missing python3")?);
             let workspace =
                 root.join("tools/StrataLint.Lean/bin/Release/net10.0/StrataLint.Lean.dll");
             if let Some(local) = metadata(&workspace)? {
@@ -715,7 +714,7 @@ mod native {
             let lake = installed_lake(root)?;
 
             match programs(root, &changed)? {
-                Ok(names) => Ok(Programs::Ready((changed, python, lake, names))),
+                Ok(names) => Ok(Programs::Ready((changed, lake, names))),
                 Err(reason) => Ok(Programs::Unknown(reason)),
             }
         };
@@ -730,7 +729,7 @@ mod native {
             &shared,
             || changed_modules(&plan),
             resolve,
-            |(changed, python, lake, programs)| {
+            |(changed, lake, programs)| {
                 let (code, ()) = crate::ordinary::build_pair(
                     || -> Result<_> {
                         let code = if programs.is_empty() {
@@ -744,7 +743,7 @@ mod native {
                     },
                     |_| {
                         let code = logged(logs, "inputs", true, |out, err| {
-                            reader.run(Task::Inputs(&python, &lake), out, err)
+                            reader.run(Task::Inputs(&lake), out, err)
                         })?;
                         Ok((code, ()))
                     },

@@ -111,8 +111,9 @@ fn execute(
         return Err(interrupted());
     }
     let capture = err.is_none();
+    // spawn inherits stdin by default. Preserve the private writer channel
+    // configured by the dedicated input producer.
     let mut child = cmd
-        .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(if capture {
             Stdio::inherit()

@@ -352,19 +352,19 @@ mod filesystem {
             Ok(true)
         }
 
-        fn files(
+        fn files<T: Default + Extend<String>>(
             &self,
             host: &Path,
             root: &OwnedFd,
             cache: bool,
             producer: Option<&CacheProducer>,
-        ) -> io::Result<BTreeSet<String>> {
+        ) -> io::Result<T> {
             let excludes = self
                 .exclude
                 .iter()
                 .map(|e| glob(e))
                 .collect::<io::Result<Vec<_>>>()?;
-            let mut result = BTreeSet::new();
+            let mut result = T::default();
             for item in &self.include {
                 let mut p = item.pattern.as_str();
                 if let Some(binding) = producer.filter(|input| {
@@ -411,7 +411,7 @@ mod filesystem {
 
     pub struct Inventory {
         pub modules: BTreeMap<String, String>,
-        pub config: BTreeSet<String>,
+        pub config: Vec<String>,
         pub execution: Option<Object<Execution>>,
         sources: BTreeSet<String>,
         root: OwnedFd,
@@ -599,9 +599,23 @@ mod filesystem {
         let cache = producer.is_some();
         let host = host.canonicalize()?;
         let (root, d) = declaration(&host)?;
-        let files = |paths: &PathSet| paths.files(&host, &root, cache, None);
+        let files = |paths: &PathSet| paths.files::<BTreeSet<String>>(&host, &root, cache, None);
+        let configs = || -> io::Result<Vec<String>> {
+            if !cache {
+                // The ordinary Report serializes the globally sorted set.
+                return Ok(files(&d.config_inputs)?.into_iter().collect());
+            }
+            // Inspector traces declaration order, sorting only within an
+            // include. A repeated match keeps its first position.
+            let mut names = d
+                .config_inputs
+                .files::<Vec<String>>(&host, &root, cache, None)?;
+            let mut seen = BTreeSet::new();
+            names.retain(|path| seen.insert(path.clone()));
+            Ok(names)
+        };
         let config = if super::config_first(cache, d.report_execution.is_some()) {
-            Some(files(&d.config_inputs)?)
+            Some(configs()?)
         } else {
             None
         };
@@ -610,7 +624,7 @@ mod filesystem {
                 || !d.config_inputs.requires("lean-toolchain")
                 || !config
                     .as_ref()
-                    .is_some_and(|values| values.contains("lean-toolchain"))
+                    .is_some_and(|values| values.iter().any(|name| name == "lean-toolchain"))
                 || !exact(&e.tools, &["lake", "lean"])
                 || !exact(&e.platform, &["system", "machine"])
                 || !exact(
@@ -635,9 +649,12 @@ mod filesystem {
             }
         }
         let producers = || -> io::Result<()> {
-            d.producer_scopes
-                .lean_report
-                .files(&host, &root, cache, producer.as_ref())?;
+            d.producer_scopes.lean_report.files::<BTreeSet<String>>(
+                &host,
+                &root,
+                cache,
+                producer.as_ref(),
+            )?;
             files(&d.inspector_sources)?;
             Ok(())
         };
@@ -663,7 +680,7 @@ mod filesystem {
         }
         let config = match config {
             Some(c) => c,
-            None => files(&d.config_inputs)?,
+            None => configs()?,
         };
         let mut sources: BTreeSet<_> = result.values().cloned().collect();
         if let Some(extra) = &d.dependency_sources {

@@ -30,6 +30,7 @@ pub(crate) fn run(
     args: &[OsString],
     forward: fn(i32) -> io::Result<()>,
     check_plan: impl FnOnce() -> Result<bool>,
+    configure: impl FnOnce(&mut Command, &File) -> io::Result<()>,
 ) -> Result<u8> {
     let admission = match admission::enter(root) {
         Ok(owner) => owner,
@@ -51,7 +52,9 @@ pub(crate) fn run(
     writer::admitted(&admission, state, receipt, false, |bytes| {
         io::stdout().write_all(bytes)?;
         io::stdout().flush()?;
-        execute(root, args, forward, true)
+        execute(root, args, forward, true, |cmd| {
+            configure(cmd, &admission.writer.0)
+        })
     })
 }
 
@@ -78,7 +81,7 @@ pub(crate) fn full(
         // Provisioning may have taken time. Check the private module list
         // again immediately before the timed invocation.
         validate()?;
-        execute(root, args, forward, false)
+        execute(root, args, forward, false, |_| Ok(()))
     })
 }
 
@@ -149,6 +152,7 @@ fn execute(
     args: &[OsString],
     send: fn(i32) -> io::Result<()>,
     local: bool,
+    configure: impl FnOnce(&mut Command) -> io::Result<()>,
 ) -> Result<u8> {
     let (program, tail) = args.split_first().ok_or("missing scoped command")?;
     with_allowance(root, |seconds| {
@@ -157,6 +161,7 @@ fn execute(
             prebuilt::local(&mut cmd);
         }
         cmd.current_dir(root).args(tail);
+        configure(&mut cmd)?;
         command::guarded(
             &mut cmd,
             dependencies::fetch_budget(),

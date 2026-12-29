@@ -218,7 +218,7 @@ fn advance(code: u8) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{binding, child, claim_rows, requested, run, verify_modules};
+pub(crate) use native::{binding, child, claim_rows, requested, run, selection, verify_modules};
 #[cfg(all(test, not(verus_keep_ghost)))]
 use native::{manifest, programs};
 
@@ -439,7 +439,7 @@ mod native {
         })
     }
 
-    pub(super) fn selection(
+    pub(crate) fn selection(
         root: &Path,
         profile: crate::cache_profile::Profile,
     ) -> std::io::Result<crate::inventory::Inventory> {
@@ -596,6 +596,22 @@ mod tests {
             assert!(outcome.is_ok());
         }
         assert_eq!(cache().unwrap().modules.len(), 1);
+        let mut ordered = spec;
+        ordered["config_inputs"]["include"] = serde_json::json!([
+            required("lean-toolchain"),
+            required("*.lean"),
+            required("A.lean")
+        ]);
+        fs::write(host.join("A.lean"), "").unwrap();
+        fs::write(host.join(declaration), ordered.to_string()).unwrap();
+        assert_eq!(
+            cache().unwrap().config,
+            ["lean-toolchain", "A.lean", "Demo.lean"]
+        );
+        assert_eq!(
+            load(host).unwrap().config,
+            ["A.lean", "Demo.lean", "lean-toolchain"]
+        );
     }
 
     #[test]

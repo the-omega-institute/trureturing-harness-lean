@@ -61,12 +61,12 @@ fn ascii_record(data: &[u8]) -> bool {
     true
 }
 
-// Only a paired worker selects a managed producer. Validate its declared
+// Both installed readers select a managed producer. Validate its declared
 // inputs as data, without loading the assemblies or searching the checkout.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (absolute && regular),
 ))]
-fn producer_path(absolute: bool, regular: bool) -> bool {
+pub(crate) fn producer_path(absolute: bool, regular: bool) -> bool {
     absolute && regular
 }
 
@@ -128,9 +128,7 @@ fn check_images<E, F: Fn(usize) -> Result<(), E>>(check: F) -> Result<(), E> {
     ))]
     while i < 5 {
         let result = check(i);
-        if let Err(e) = result {
-            return Err(e);
-        }
+        result?;
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(result is Ok);
@@ -145,28 +143,25 @@ fn check_images<E, F: Fn(usize) -> Result<(), E>>(check: F) -> Result<(), E> {
 pub(crate) mod runtime {
     use super::*;
     use crate::{
-        inspector_child::{optional, phase_with},
         inspector_rows::canonical_bytes,
         observer_io::digest,
+        observer_io::io_message,
         observer_io::{catch_file_limit, close_file, ready},
         publication_policy::equal_bytes,
-        report_command::runtime::operand,
         report_glob::matches_glob,
-        report_selection::runtime::{Inputs, directory, inspector_inputs},
-        report_shard_verify::runtime::io_message,
-        utility_workspace::runtime::workspace,
+        utility_snapshot::runtime::directory,
     };
     use rustix::{
         fs::{self, AtFlags, Mode, OFlags},
         io::Errno,
     };
-    use serde_json::{Map, Value, json};
+    use serde_json::json;
+    use serde_json::{Map, Value};
     use std::{
-        ffi::OsString,
+        collections::BTreeMap,
         fs::File,
         io::{Read, Seek, SeekFrom, Write},
         path::Path,
-        process::ExitCode,
     };
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -219,9 +214,13 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn table(inputs: Inputs, utilities: &Map<String, Value>) -> Result<Vec<u8>> {
+    fn table(
+        modules: BTreeMap<String, String>,
+        configs: Vec<String>,
+        utilities: &Map<String, Value>,
+    ) -> Result<Vec<u8>> {
         let mut records = Map::new();
-        for (name, path) in &inputs.modules {
+        for (name, path) in &modules {
             let mut record = match utilities.get(path) {
                 None => json!({"utilities":[], "claims":[], "source_path":path}),
                 Some(u) => {
@@ -234,9 +233,9 @@ pub(crate) mod runtime {
             }
             records.insert(name.clone(), Value::String(String::from_utf8(bytes)?));
         }
-        let modules: Vec<_> = inputs.modules.into_keys().collect();
+        let modules: Vec<_> = modules.into_keys().collect();
         canonical_bytes(
-            &mut json!({"modules":modules,"configs":inputs.configs,"records":records}),
+            &mut json!({"modules":modules,"configs":configs,"records":records}),
             &[],
         )
     }
@@ -252,7 +251,12 @@ pub(crate) mod runtime {
         Ok(dir)
     }
 
-    fn write_changed(dir: &File, name: &str, bytes: &[u8]) -> Result<()> {
+    fn write_changed(
+        dir: &File,
+        name: &str,
+        bytes: &[u8],
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<()> {
         if let Some(mut file) = regular(dir, name)? {
             let mut prior = Vec::new();
             file.read_to_end(&mut prior)?;
@@ -270,8 +274,12 @@ pub(crate) mod runtime {
             Mode::from_raw_mode(0o666),
         )?);
         let written = out.write_all(bytes);
-        let result = ready(written, close_file(out))
-            .and_then(|()| fs::renameat(dir, tmp.as_str(), dir, name).map_err(Into::into));
+        let result = ready(written, close_file(out)).and_then(|()| {
+            if cancelled() {
+                return Err(std::io::Error::other("interrupted Inspector preparation"));
+            }
+            fs::renameat(dir, tmp.as_str(), dir, name).map_err(Into::into)
+        });
         if let Err(error) = result {
             match fs::unlinkat(dir, tmp.as_str(), AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => {}
@@ -309,7 +317,7 @@ pub(crate) mod runtime {
         .into())
     }
 
-    fn check_producer(path: &Path) -> Result<()> {
+    pub(crate) fn check_producer(path: &Path) -> Result<()> {
         let dll = path.canonicalize().map_err(|e| io_message(&e, path))?;
         let config = dll.with_extension("runtimeconfig.json");
         let policy = dll.with_file_name(format!(
@@ -346,54 +354,51 @@ pub(crate) mod runtime {
         check_images(|i| image(&images[i]))
     }
 
-    fn prepare(args: &[OsString], log: Option<&Path>) -> Result<()> {
-        let root = Path::new(operand(args, "prepare", "root")?);
-        std::env::set_current_dir(root).map_err(|e| io_message(&e, root))?;
-        let inputs = phase_with(log, "native-input-selection", "", inspector_inputs)?;
-        let producer = optional("STRATALINT_LEAN_PRODUCER_DLL");
-        if let Some(path) = &producer {
-            if !producer_path(path.is_absolute(), path.is_file()) {
-                return Err("candidate Lean producer must be an existing absolute path".into());
-            }
-        }
-        let snapshot = phase_with(log, "native-utility-input", "", || {
-            if let Some(path) = producer {
-                check_producer(&path)?;
-            }
-            workspace(&[])
-        })?;
-        phase_with(log, "native-input-files", "", || {
-            let utilities = snapshot["utilities"]
-                .as_object()
-                .ok_or("invalid utility inventory")?;
-            let root = File::open(".")?;
-            validate(&root, utilities)?;
-            catch_file_limit()?;
-            let dir = state(root)?;
-            write_changed(&dir, "report-format", b"stratalint-raw-lean-report-v4\n")?;
-            write_changed(&dir, "module-inputs.json", &table(inputs, utilities)?)
-        })
-    }
-
-    pub(crate) fn run(args: &[OsString]) -> ExitCode {
-        // Keep the caller's log location even after entering the workspace.
-        let path =
-            optional("STRATALINT_INSPECTOR_PHASES").map(|p| std::path::absolute(&p).unwrap_or(p));
-        let log = path.as_deref();
-        match phase_with(log, "native-prepare", "", || {
-            phase_with(log, "native-inputs", "", || prepare(args, log))
-        }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("lean-inspector-native: {e}");
-                ExitCode::FAILURE
-            }
-        }
+    pub(crate) fn publish(
+        modules: BTreeMap<String, String>,
+        configs: Vec<String>,
+        snapshot: &Value,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<()> {
+        let utilities = snapshot["utilities"]
+            .as_object()
+            .ok_or("invalid utility inventory")?;
+        let root = File::open(".")?;
+        validate(&root, utilities)?;
+        catch_file_limit()?;
+        let dir = state(root)?;
+        write_changed(
+            &dir,
+            "report-format",
+            b"stratalint-raw-lean-report-v4\n",
+            &cancelled,
+        )?;
+        write_changed(
+            &dir,
+            "module-inputs.json",
+            &table(modules, configs, utilities)?,
+            &cancelled,
+        )
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn cancelled_table_replacement_preserves_the_prior_file_and_cleans_the_temporary() {
+            let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir(&path).unwrap();
+            let root = File::open(&path).unwrap();
+            let name = "module-inputs.json";
+            std::fs::write(path.join(name), b"prior").unwrap();
+            assert!(write_changed(&root, name, b"new", &|| true).is_err());
+            assert_eq!(std::fs::read(path.join(name)).unwrap(), b"prior");
+            assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+            write_changed(&root, name, b"new", &|| false).unwrap();
+            assert_eq!(std::fs::read(path.join(name)).unwrap(), b"new");
+            std::fs::remove_dir_all(path).unwrap();
+        }
 
         #[test]
         fn obligations_bind_unique_paths_and_current_claim_bytes() {

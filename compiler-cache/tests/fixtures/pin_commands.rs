@@ -174,6 +174,12 @@ pub fn run(name: &str, args: &[&str]) {
     }));
     assert_eq!(io::read_to_string(io::stdin()).unwrap(), "");
     let case = env::var("PIN_CASE").unwrap();
+    if case.starts_with("history-") {
+        assert_eq!(
+            name, "git",
+            "Report history must use the supplied comparison"
+        );
+    }
     let exact = case.starts_with("compiler-") || case.starts_with("report-");
     let temp = env::var_os("RUNNER_TEMP").unwrap();
     let scratch = |dir: &str| {

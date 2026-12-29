@@ -277,6 +277,7 @@ mod installed {
 
     fn report_history() {
         use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
         let [a, b, c, d] = ["a", "b", "c", "d"].map(|s| s.repeat(40));
         let compared = json!({"merge_base_commit":{"sha":a},"ahead_by":3});
         let dir = Drivers::stage("report-history", &[("output", b"unchanged")]);
@@ -290,6 +291,7 @@ mod installed {
             let input_path = dir.0.join("comparison");
             fs::write(&input_path, input.to_string()).unwrap();
             fs::write(dir.0.join("reads"), "").unwrap();
+            let start = Instant::now();
             let out = Command::new(cmd.get_program())
                 .current_dir(&dir.0)
                 .env_clear()
@@ -300,6 +302,16 @@ mod installed {
                 .stdin(fs::File::open(input_path).unwrap())
                 .output()
                 .unwrap();
+            if case == "history-timeout" {
+                // Distinguish cancellation from waiting for the six-second fetch to finish.
+                let elapsed = start.elapsed();
+                assert!(elapsed < Duration::from_secs(5), "{case}: {elapsed:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr)
+                        .contains("Release operation deadline exhausted"),
+                    "{case}: {out:?}"
+                );
+            }
             assert!(!dir.0.join("unexpected").exists(), "{case}: {out:?}");
             assert_eq!(
                 fs::read_to_string(dir.0.join("reads")).unwrap().trim(),

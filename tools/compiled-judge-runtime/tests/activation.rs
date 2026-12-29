@@ -396,10 +396,186 @@ mod controls {
         }
     }
 
+    fn probe_child(name: &str, args: &[String]) {
+        let root = host();
+        assert_eq!(env::current_dir().unwrap(), root);
+        env_assert("LC_ALL", "C");
+        let probe = root.join(".lake/bindonly-probe/BindOnlyProbe_case.lean");
+        assert_eq!(
+            fs::read_to_string(&probe).unwrap(),
+            "import Mathlib\n\ntheorem demo : True := by\n  exact?\n"
+        );
+        assert!(File::open(&probe).unwrap().try_lock().is_err());
+        let checkout = File::open(&root).unwrap();
+        match name {
+            "make" => {
+                assert_eq!(args, ["lean", "LEAN_TARGETS=Mathlib"]);
+                checkout.try_lock().unwrap();
+                println!("preparing");
+                eprintln!("Mathlib");
+                if env::var_os("FAIL_PREPARE").is_some() {
+                    process::exit(17);
+                }
+            }
+            "lake" => {
+                if env::var_os("PROBE_CANCEL").is_some() {
+                    use std::os::unix::process::CommandExt;
+                    // A default GNU timeout creates a new group. In foreground
+                    // mode both it and Lean stay in the Lake group.
+                    let mut timer = Command::new("probe-timer");
+                    if !args.iter().any(|a| a == "--foreground") {
+                        timer.process_group(0);
+                    }
+                    process::exit(timer.status().unwrap().code().unwrap());
+                }
+                let timer = if cfg!(target_os = "macos") {
+                    "gtimeout"
+                } else {
+                    "timeout"
+                };
+                assert_eq!(
+                    args,
+                    [
+                        "env",
+                        timer,
+                        "--foreground",
+                        "19",
+                        "lean",
+                        probe.to_str().unwrap()
+                    ]
+                );
+                assert!(checkout.try_lock().is_err());
+                env_assert("FULL_BUILD", "0");
+                for key in [
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    "STRATALINT_NATIVE_DOTNET_CLI",
+                    "STRATALINT_LEAN_CACHE_DONOR_REPOSITORY",
+                    "STRATALINT_WARM_DONOR",
+                    "LEAN_SKIP_LOCK",
+                ] {
+                    assert_eq!(env::var_os(key), None);
+                }
+                println!("searching");
+                eprintln!("{}", env::var("DIAGNOSTIC").unwrap());
+                process::exit(env::var("LEAN_CODE").unwrap().parse().unwrap());
+            }
+            "probe-timer" => wait_for_release(&root),
+            _ => panic!("unexpected probe tool {name}"),
+        }
+    }
+
+    fn bindonly_probe() {
+        let f = Fixture::new();
+        fs::remove_dir_all(f.package.join("managed")).unwrap();
+        symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
+        let statement = f.host.join("bare statement");
+        fs::write(&statement, "theorem demo : True").unwrap();
+        let probe = f.host.join(".lake/bindonly-probe/BindOnlyProbe_case.lean");
+        let invoke = || {
+            let mut command = f.runtime();
+            command
+                .arg("bindonly-probe")
+                .arg(&statement)
+                .args(["case", "19"])
+                .env("BINDONLY_TEST", "1")
+                .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "unused")
+                .env("STRATALINT_WARM_DONOR", "unused")
+                .env("LEAN_SKIP_LOCK", "1");
+            command
+        };
+        let check = |output: Output, exit: i32, marker: &str| {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(exit), "{stdout}");
+            assert!(output.stderr.is_empty());
+            assert_eq!(stdout.lines().count(), 1);
+            assert!(
+                stdout.starts_with("BINDONLY_PROBE status=") && stdout.contains(marker),
+                "{stdout}"
+            );
+            assert!(!f.host.join(CACHE).exists());
+        };
+        check(
+            invoke().env("FAIL_PREPARE", "1").output().unwrap(),
+            2,
+            "reason=ensure-failed",
+        );
+        assert_eq!(
+            fs::read(probe.with_extension("lean.ensure.log")).unwrap(),
+            b"preparing\nMathlib\n"
+        );
+        for (code, diag, exit, marker) in [
+            (0, "Try this", 3, "status=closed"),
+            (124, "error: unknown package", 0, "reason=timeout budget=19"),
+            (1, "error: could not close the goal", 0, "status=open"),
+            (
+                1,
+                "error: unknown package\nerror: bad term",
+                2,
+                "reason=mathlib-unavailable-in-lane",
+            ),
+            (
+                1,
+                "error: could not close the goal\nerror: bad term",
+                2,
+                "reason=statement-did-not-elaborate errors=1",
+            ),
+        ] {
+            check(
+                invoke()
+                    .env("LEAN_CODE", code.to_string())
+                    .env("DIAGNOSTIC", diag)
+                    .output()
+                    .unwrap(),
+                exit,
+                marker,
+            );
+            assert_eq!(
+                fs::read_to_string(probe.with_extension("lean.out")).unwrap(),
+                format!("searching\n{diag}\n")
+            );
+            File::open(&f.host).unwrap().try_lock().unwrap();
+        }
+        let flight = File::open(&probe).unwrap();
+        flight.try_lock().unwrap();
+        check(invoke().output().unwrap(), 2, "reason=flight-in-use");
+        drop(flight);
+        symlink(env::current_exe().unwrap(), f.bin.join("probe-timer")).unwrap();
+        let mut run = invoke()
+            .env("PROBE_CANCEL", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !f.host.join("ready").exists() {
+            assert!(run.try_wait().unwrap().is_none());
+            assert!(start.elapsed() < std::time::Duration::from_secs(8));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: this test owns the live, unreaped probe.
+        assert_eq!(unsafe { libc::kill(run.id() as i32, libc::SIGTERM) }, 0);
+        check(
+            run.wait_with_output().unwrap(),
+            2,
+            "reason=probe-runner-failed",
+        );
+        fs::write(f.host.join("release-lake"), "").unwrap();
+        // The inherited descriptors close on exit. A surviving timer would
+        // resume the search and write a late result before dropping them.
+        File::open(&f.host).unwrap().lock().unwrap();
+        File::open(&probe).unwrap().lock().unwrap();
+        assert!(!f.host.join("lake-finished").exists(), "orphan timer");
+        fs::remove_file(f.bin.join("lake")).unwrap();
+        check(invoke().output().unwrap(), 2, "reason=probe-runner-failed");
+    }
+
     fn mock(name: &str) {
         let args: Vec<_> = env::args().skip(1).collect();
         if name != "make" {
             assert_eq!(env::var_os(MARKER), None, "{name}");
+        }
+        if env::var_os("BINDONLY_TEST").is_some() {
+            return probe_child(name, &args);
         }
         if env::var_os("REPORT_CHILD").is_some() {
             return mock_report_child(name, &args);
@@ -4518,6 +4694,7 @@ for line in sys.stdin:
             refusals_and_recovery,
             exits_and_shared_snapshot,
             frozen_entry,
+            bindonly_probe,
             public_build_entry,
             read_dependencies,
             cache_ensure_entries,

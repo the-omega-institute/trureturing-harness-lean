@@ -156,33 +156,6 @@ mod native {
         Ok(reader)
     }
 
-    fn probe_reader(root: &Path, budget: &OsStr, probe: &Path, log: &File) -> Result<i32> {
-        let exe = env::current_exe()?.canonicalize()?;
-        let (_, guard) = shared_guard(root)?;
-        guard.lock_shared()?;
-        let mut reader = managed_reader(root, exe.parent().unwrap(), &reg_config(root)?)?;
-        if let Some(donor) =
-            env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
-        {
-            reader.arg("--donor-repository").arg(donor);
-        }
-        let timeout = if cfg!(target_os = "macos") {
-            "gtimeout"
-        } else {
-            "timeout"
-        };
-        reader
-            .args(["--", "lake", "env", timeout])
-            .arg(budget)
-            .arg("lean")
-            .arg(probe)
-            .env("LC_ALL", "C")
-            .stdout(log.try_clone()?)
-            .stderr(log.try_clone()?);
-        inherit_guard(&mut reader, &guard);
-        Ok(i32::from(exit_status(reader.status()?)))
-    }
-
     fn judge_command(root: &Path, exe: &Path, stage: &Path, dll: &Path) -> Result<Command> {
         let bin = stage.join("bin");
         fs::create_dir(&bin)?;
@@ -541,11 +514,7 @@ mod native {
                     && !root.as_bytes().starts_with(b"--") =>
             {
                 if suffix.first().is_some_and(|arg| arg == "bindonly-probe") {
-                    return crate::bindonly::native::run(
-                        Path::new(root),
-                        &suffix[1..],
-                        probe_reader,
-                    );
+                    return crate::bindonly::native::run(Path::new(root), &suffix[1..]);
                 }
                 if matches!(suffix, [command] if command == "oom-guard") {
                     return crate::oom_guard::run(Path::new(root));

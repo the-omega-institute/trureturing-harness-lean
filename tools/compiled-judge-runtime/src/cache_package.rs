@@ -80,6 +80,28 @@ mod release {
         Ok(caller)
     }
 
+    // Keep the authenticated sparse and prebuilt paths. The launcher now
+    // owns the log directory, clear-before-selection and ordinary compilation.
+    // The shared build_inputs.py remains untouched for other commands.
+    fn phases(caller: &str) -> Result<String> {
+        let mut text = caller.to_owned();
+        for (start,end,replacement) in [
+            ("def prepare(roots,", "    out = directory / 'programs.stdout.log'",
+                "def prepare(roots, directory):\n    commands = [['bash', 'tools/scripts/worktree/lean-cache-run.sh', '--build-report-scope', roots]]\n"),
+            ("    work_file.unlink(", "    targets = [':moduleReports']", ""),
+            ("    else:\n        prepare('', logs)", "    activity = logs /", ""),
+            ("def compile_scope(", "    parser.add_argument('--regenerate'",
+                "def main():\n    parser = argparse.ArgumentParser(description=__doc__)\n    parser.add_argument('action', choices=['prepare-cache'])\n"),
+            ("    if args.action == 'compile-scope-with-writer':", "if __name__ == '__main__':",
+                "    prepare_cache(Path(os.environ['TRURETURING_PREPARE_LOGS']), args.regenerate)\n\n\n"),
+        ] {
+            let (prefix, rest) = text.split_once(start).ok_or("missing preparation section")?;
+            let suffix = rest.find(end).ok_or("incomplete preparation section")?;
+            text = format!("{prefix}{replacement}{}", &rest[suffix..]);
+        }
+        Ok(text.replace("import tempfile\n", ""))
+    }
+
     pub(crate) fn assemble(
         issued: &Path,
         binary: &Path,
@@ -124,12 +146,12 @@ mod release {
                 .remove(OLD_DRIVER)
                 .ok_or("missing regeneration source")?;
             let (_, runtime_mode) = files.remove(RUNTIME).ok_or("missing original launcher")?;
-            let data = bind(
+            let data = phases(&bind(
                 std::str::from_utf8(&caller)?,
                 profile,
                 selection == Some(profile),
                 old_mode == 0o755 && runtime_mode == 0o755,
-            )?;
+            )?)?;
             let (metadata, _) = files
                 .get_mut("provenance.json")
                 .ok_or("missing provenance")?;

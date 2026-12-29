@@ -4,6 +4,17 @@ mod build_work;
 mod byte_match;
 #[path = "../../src/lake/guard.rs"]
 mod guard;
+// Use the same registered paths as scoped Report preparation. Output checks
+// and material lookups are private to the scoped writer.
+#[cfg_attr(not(verus_keep_ghost), expect(unused_imports, dead_code))]
+#[expect(
+    clippy::manual_range_contains,
+    clippy::nonminimal_bool,
+    reason = "shared Verus predicates mirror the Report path grammar"
+)]
+#[path = "../../../report-prepare/src/inventory.rs"]
+mod inventory;
+mod ordinary;
 mod regenerate;
 mod work_policy;
 // The worker and runtime also use archive admission and reader adapters.
@@ -132,14 +143,22 @@ mod native {
         prepare_reg(&workspace, &root, temp.path(), &config, &interfaces)?;
         paths.extend(OVERRIDES.map(PathBuf::from));
         let mut driver = prepare(&root, &exe, selected, regenerate);
-        if env::var_os(PRODUCER).is_none_or(|p| p.is_empty()) {
+        let producer = if let Some(dll) = env::var_os(PRODUCER).filter(|p| !p.is_empty()) {
+            PathBuf::from(dll)
+        } else {
             let dll = package.join("managed/StrataLint.Lean.dll");
             require_file(&dll)?;
-            driver.env(PRODUCER, dll);
-        }
+            dll
+        };
+        driver.env(PRODUCER, &producer);
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, temp.path(), &paths, &guard, false, snapshot)?;
-        Ok(run_driver(&mut driver, "python3", &guard))
+        Ok(
+            crate::ordinary::run(&root, &mut driver, &guard, &producer).unwrap_or_else(|error| {
+                eprintln!("lean-report build: {error}");
+                2
+            }),
+        )
     }
 
     // The prebuilt reader owns the writer and the launcher holds the install

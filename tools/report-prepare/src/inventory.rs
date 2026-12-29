@@ -15,6 +15,15 @@ pub fn include_satisfied(optional: bool, count: usize) -> bool {
     optional || count > 0
 }
 
+// A native cache producer replaces only its own required launcher entry.
+// An excluded registration is still an error, even if the new input exists.
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    selected == (launcher && !optional && !excluded),
+))]
+fn use_profile(launcher: bool, optional: bool, excluded: bool) -> bool {
+    launcher && !optional && !excluded
+}
+
 // Only the cache preparer follows pathlib's narrow absence rules for
 // optional literals. Keep the scoped reader's previous lookup behavior.
 #[cfg_attr(verus_keep_ghost, verus_spec(ignored => ensures
@@ -46,13 +55,13 @@ pub fn registered_component(component: &[u8]) -> bool {
 const DECLARATION: &str = "lean-report-inputs.json";
 
 #[cfg(not(verus_keep_ghost))]
+pub use filesystem::{check_outputs, load, Inventory, Object};
+#[cfg(not(verus_keep_ghost))]
 #[allow(
     unused_imports,
     reason = "cache preparation selects its own validation order"
 )]
-pub use filesystem::load_inputs;
-#[cfg(not(verus_keep_ghost))]
-pub use filesystem::{check_outputs, load, Inventory, Object};
+pub use filesystem::{load_inputs, CacheProducer};
 
 #[cfg(not(verus_keep_ghost))]
 mod filesystem {
@@ -332,7 +341,24 @@ mod filesystem {
                 .any(|i| i.pattern == path && !i.optional)
         }
 
-        fn files(&self, host: &Path, root: &OwnedFd, cache: bool) -> io::Result<BTreeSet<String>> {
+        fn literal_file(host: &Path, root: &OwnedFd, path: &str, cache: bool) -> io::Result<bool> {
+            if !literal(&host.join(path), cache)? {
+                return Ok(false);
+            }
+            let (prefix, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+            let fd = checked_dir(root, prefix)?
+                .ok_or_else(|| invalid(format!("missing input {path}")))?;
+            regular_at(&fd, leaf.as_ref(), path)?;
+            Ok(true)
+        }
+
+        fn files(
+            &self,
+            host: &Path,
+            root: &OwnedFd,
+            cache: bool,
+            producer: Option<&CacheProducer>,
+        ) -> io::Result<BTreeSet<String>> {
             let excludes = self
                 .exclude
                 .iter()
@@ -340,7 +366,19 @@ mod filesystem {
                 .collect::<io::Result<Vec<_>>>()?;
             let mut result = BTreeSet::new();
             for item in &self.include {
-                let p = &item.pattern;
+                let mut p = item.pattern.as_str();
+                if let Some(binding) = producer.filter(|input| {
+                    super::use_profile(
+                        p == input.launcher,
+                        item.optional,
+                        excluded(p.as_bytes(), &excludes),
+                    )
+                }) {
+                    // Reject unsafe remnants, but never let a leftover launcher
+                    // satisfy the required native producer registration.
+                    Self::literal_file(host, root, p, cache)?;
+                    p = binding.profile;
+                }
                 let mut matched = BTreeSet::new();
                 if let Some(prefix) = walk_prefix(p) {
                     if let Some(fd) = checked_dir(root, prefix)? {
@@ -351,12 +389,10 @@ mod filesystem {
                         };
                         walk(&fd, display.as_bytes(), &glob(p)?, &excludes, &mut matched)?;
                     }
-                } else if !excluded(p.as_bytes(), &excludes) && literal(&host.join(p), cache)? {
-                    let (prefix, leaf) = p.rsplit_once('/').unwrap_or(("", p));
-                    let fd = checked_dir(root, prefix)?
-                        .ok_or_else(|| invalid(format!("missing input {p}")))?;
-                    regular_at(&fd, leaf.as_ref(), p)?;
-                    matched.insert(p.clone());
+                } else if !excluded(p.as_bytes(), &excludes)
+                    && Self::literal_file(host, root, p, cache)?
+                {
+                    matched.insert(p.to_owned());
                 }
                 if !include_satisfied(item.optional, matched.len()) {
                     return Err(invalid(format!(
@@ -548,16 +584,22 @@ mod filesystem {
         Ok(())
     }
 
+    pub struct CacheProducer {
+        pub launcher: &'static str,
+        pub profile: &'static str,
+    }
+
     pub fn load(host: &Path) -> io::Result<Inventory> {
-        load_inputs(host, false)
+        load_inputs(host, None)
     }
 
     // The cache preparer constructs its module index before validating the
     // producer scope. Only an explicit execution contract needs config first.
-    pub fn load_inputs(host: &Path, cache: bool) -> io::Result<Inventory> {
+    pub fn load_inputs(host: &Path, producer: Option<CacheProducer>) -> io::Result<Inventory> {
+        let cache = producer.is_some();
         let host = host.canonicalize()?;
         let (root, d) = declaration(&host)?;
-        let files = |paths: &PathSet| paths.files(&host, &root, cache);
+        let files = |paths: &PathSet| paths.files(&host, &root, cache, None);
         let config = if super::config_first(cache, d.report_execution.is_some()) {
             Some(files(&d.config_inputs)?)
         } else {
@@ -593,7 +635,9 @@ mod filesystem {
             }
         }
         let producers = || -> io::Result<()> {
-            files(&d.producer_scopes.lean_report)?;
+            d.producer_scopes
+                .lean_report
+                .files(&host, &root, cache, producer.as_ref())?;
             files(&d.inspector_sources)?;
             Ok(())
         };

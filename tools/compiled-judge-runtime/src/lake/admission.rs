@@ -43,9 +43,9 @@ impl Drop for Guard {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 pub(super) struct Admission {
-    _checkout: Guard,
-    _writer: Guard,
-    _installation: Option<Guard>,
+    checkout: File,
+    writer: File,
+    installation: Option<Guard>,
     lake: PathBuf,
     pub(super) pins: pins::Snapshot,
     pub(super) workspace: Option<reg::Pins>,
@@ -53,6 +53,16 @@ pub(super) struct Admission {
 
 #[cfg(not(verus_keep_ghost))]
 impl Admission {
+    // A killed proxy cannot reap a surviving writer. Inherit the same open
+    // file descriptions and let the last writer's close release them.
+    pub(super) fn protect(&self, cmd: &mut Command) {
+        inherit_guard(cmd, &self.checkout);
+        inherit_guard(cmd, &self.writer);
+        if let Some(installation) = &self.installation {
+            inherit_guard(cmd, &installation.0);
+        }
+    }
+
     pub(super) fn owned_lake(&self) -> Result<&Path> {
         let target = self
             .lake
@@ -84,7 +94,8 @@ impl Admission {
 
     pub(super) fn materialize(&self) -> Result<()> {
         use crate::lake::policy::{report_omega, OmegaSelection};
-        use dependencies::{interface, omega, run};
+        use dependencies::{interface, omega};
+        let run = self.run_dependency();
         let workspace = self.workspace.as_ref();
         let selected = workspace.and_then(|pins| pins.omega.as_deref());
         let pin = self.pins.omega_revision();
@@ -142,7 +153,7 @@ pub(super) fn access_denied(path: &Path) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn writer(lake: &Path, guards: &Path, pin: &str) -> std::result::Result<Guard, Failure> {
+fn writer(lake: &Path, guards: &Path, pin: &str) -> std::result::Result<File, Failure> {
     // A dangling .lake link still gets a writer before the symlink refusal.
     // The parent checkout passed to this function is already canonical.
     let physical = lake.canonicalize().unwrap_or_else(|_| lake.to_owned());
@@ -167,7 +178,7 @@ fn writer(lake: &Path, guards: &Path, pin: &str) -> std::result::Result<Guard, F
         }
     })?;
     file.try_lock().map_err(|_| busy())?;
-    Ok(Guard(file))
+    Ok(file)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -203,9 +214,9 @@ pub(super) fn acquire(
     let checkout = guard::checkout(root).map_err(|_| Failure::WriterBusy(pins.identity.clone()))?;
     let workspace = reg::check(root, config).map_err(|e| Failure::Workspace(e.to_string()))?;
     Ok(Admission {
-        _checkout: Guard(checkout),
-        _writer: writer,
-        _installation: installation,
+        checkout,
+        writer,
+        installation,
         lake,
         pins,
         workspace,

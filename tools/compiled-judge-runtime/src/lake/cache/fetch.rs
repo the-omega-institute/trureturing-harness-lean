@@ -115,7 +115,7 @@ impl Admission {
         existing: bool,
     ) -> std::result::Result<Inventory, Failure> {
         self.fetch_with(existing, || {
-            dependencies::run(
+            self.run_dependency()(
                 self.root(),
                 "lake",
                 &["exe", "cache", "get"],

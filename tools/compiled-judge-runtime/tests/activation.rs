@@ -573,7 +573,7 @@ mod controls {
                             let space = private.join(dir.strip_prefix("tools/").unwrap());
                             assert_eq!(
                                 fs::read(space.join(".lake/package-overrides.json")).unwrap(),
-                                b"live Reg lock"
+                                fs::read(host().join("Reg/lake-manifest.json")).unwrap()
                             );
                         }
                         assert!(private.join("lean-inspector/Inspector.lean").is_file());
@@ -813,7 +813,11 @@ mod controls {
         }
         if env::var_os("WAIT_FOR_SIGNAL").is_some() {
             fs::write(root.join("ready"), "").unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(10));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            while !root.join("release-lake").exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fs::write(root.join("lake-finished"), "").unwrap();
             process::exit(91);
         }
         if env::var_os("CLOSED_READER").is_some() {
@@ -881,7 +885,13 @@ mod controls {
             let signal = env::var("WAIT_FOR_SIGNAL").unwrap().parse().unwrap();
             // SAFETY: the test still owns this unreaped writer child.
             assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
-            process::exit(child.wait().unwrap().code().unwrap());
+            let status = child.wait().unwrap();
+            if signal == libc::SIGKILL {
+                use std::os::unix::process::ExitStatusExt;
+                assert_eq!(status.signal(), Some(signal));
+                process::exit(128 + signal);
+            }
+            process::exit(status.code().unwrap());
         }
         process::exit(cmd.status().unwrap().code().unwrap());
     }
@@ -1047,6 +1057,35 @@ mod controls {
             guard.try_lock().unwrap();
             guard.unlock().unwrap();
         }
+        // Kill only the Report proxy. Its live Lake process must still
+        // exclude a build with a different HOME until the last write.
+        let killed = launch(WORK)
+            .env("WAIT_FOR_SIGNAL", libc::SIGKILL.to_string())
+            .output()
+            .unwrap();
+        Fixture::assert_run(killed, 137, "");
+        let other_build = build
+            .runtime()
+            .current_dir(root.parent().unwrap())
+            .env("FAKE_HOST", root)
+            .env("HOME", &build.host)
+            .arg("build")
+            .args(TEST_TARGETS)
+            .output()
+            .unwrap();
+        let protected = matches!(guard.try_lock(), Err(fs::TryLockError::WouldBlock));
+        assert!(!root.join("lake-finished").exists());
+        fs::write(root.join("release-lake"), "").unwrap();
+        Fixture::assert_run(other_build, 1, "Lake output is busy");
+        assert!(protected);
+        let start = std::time::Instant::now();
+        while guard.try_lock().is_err() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        guard.unlock().unwrap();
+        assert!(root.join("lake-finished").is_file());
+        fs::remove_file(root.join("ready")).unwrap();
         for (lane, code) in [(FINAL, 39), (WORK, 0), (FINAL, 0)] {
             let out = launch(lane)
                 .env("LAKE_EXIT", code.to_string())

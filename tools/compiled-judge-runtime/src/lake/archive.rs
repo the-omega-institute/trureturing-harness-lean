@@ -61,6 +61,7 @@ pub(super) fn fetch(admission: &admission::Admission, refresh_stale: bool) -> Re
         cmd.arg("--refresh-stale");
     }
     cmd.arg("--writer-owned");
+    admission.protect(&mut cmd);
     match process::run(&mut cmd, process::Check::Archive) {
         Ok(output) => Ok(Attempt::parse(
             &output.stdout,

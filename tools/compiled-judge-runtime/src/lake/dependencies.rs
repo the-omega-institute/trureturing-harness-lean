@@ -42,7 +42,23 @@ pub(super) fn fetch_budget() -> Duration {
 }
 
 #[cfg(not(verus_keep_ghost))]
-type Runner = fn(&Path, &str, &[&str], Duration) -> Result<Output>;
+impl admission::Admission {
+    pub(super) fn run_dependency(
+        &self,
+    ) -> impl Fn(&Path, &str, &[&str], Duration) -> Result<Output> + Copy + '_ {
+        move |root, program, args, budget| {
+            let mut cmd = command(program);
+            if program == "lake" {
+                self.protect(&mut cmd);
+            }
+            Ok(process::run_for(
+                cmd.current_dir(root).args(args),
+                process::Check::Workspace(program),
+                budget,
+            )?)
+        }
+    }
+}
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn run(root: &Path, program: &str, args: &[&str], budget: Duration) -> Result<Output> {
@@ -68,7 +84,11 @@ fn checkout(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn inspect_omega(root: &Path, revision: &str, invoke: Runner) -> Result<bool> {
+pub(super) fn inspect_omega(
+    root: &Path,
+    revision: &str,
+    invoke: impl Fn(&Path, &str, &[&str], Duration) -> Result<Output> + Copy,
+) -> Result<bool> {
     let dir = checkout(root, OMEGA)?;
     if !dir.exists() {
         return Ok(false);
@@ -108,7 +128,11 @@ pub(super) fn inspect_omega(root: &Path, revision: &str, invoke: Runner) -> Resu
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn omega(root: &Path, revision: &str, invoke: Runner) -> Result<()> {
+pub(super) fn omega(
+    root: &Path,
+    revision: &str,
+    invoke: impl Fn(&Path, &str, &[&str], Duration) -> Result<Output> + Copy,
+) -> Result<()> {
     if inspect_omega(root, revision, invoke)? {
         return Ok(());
     }
@@ -134,7 +158,11 @@ pub(super) fn omega(root: &Path, revision: &str, invoke: Runner) -> Result<()> {
 // The Report launcher passes no --prebuilt. The inventory checks the resolved
 // workspace even when the initial Git checkout already had the requested HEAD.
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn interface(root: &Path, revision: &str, invoke: Runner) -> Result<()> {
+pub(super) fn interface(
+    root: &Path,
+    revision: &str,
+    invoke: impl Fn(&Path, &str, &[&str], Duration) -> Result<Output> + Copy,
+) -> Result<()> {
     let dir = checkout(root, INTERFACE)?;
     let valid = if dir.join(".git").exists() {
         let head = invoke(

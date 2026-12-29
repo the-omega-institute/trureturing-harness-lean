@@ -25,7 +25,6 @@ use std::time::{Duration, Instant};
 pub(super) enum Check<'a> {
     Manifest(&'a [u8]),
     Workspace(&'a str),
-    Inventory(&'a str),
     Archive,
 }
 
@@ -40,9 +39,7 @@ impl Check<'_> {
     fn limit(&self) -> (usize, &'static str) {
         match self {
             Self::Manifest(_) => (64 * 1024, "process output exceeded 65536 bytes"),
-            Self::Inventory(_) | Self::Workspace(_) => {
-                (64 * 1024 * 1024, "Reg workspace output exceeds 64 MiB")
-            }
+            Self::Workspace(_) => (64 * 1024 * 1024, "Reg workspace output exceeds 64 MiB"),
             Self::Archive => (64 * 1024 * 1024, "process output exceeded 67108864 bytes"),
         }
     }
@@ -153,73 +150,18 @@ fn stop_tree(root: i32) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn stop_remaining(group: i32) -> io::Result<()> {
-    // The direct command may exit before a descendant that closed its pipes.
-    // This group was created for the scoped invocation, never for the caller.
-    if group <= 1 || group == unsafe { libc::getpgrp() } {
-        return Err(io::Error::other("invalid scoped process group"));
-    }
-    // Our group leader has been reaped. Do not signal a recycled PID.
-    // SAFETY: getpgid performs a read-only process lookup.
-    if unsafe { libc::getpgid(group) } >= 0 {
-        return Err(io::Error::other("scoped command group still has a leader"));
-    }
-    if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-        return Err(io::Error::other("unknown scoped command group owner"));
-    }
-    // SAFETY: only the dedicated command group receives the hard stop.
-    if unsafe { libc::killpg(group, libc::SIGKILL) } != 0 {
-        let e = io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::ESRCH) => return Ok(()),
-            // Darwin can report EPERM while the timer's SIGKILL is already
-            // tearing down the group. Only observed disappearance is success.
-            Some(libc::EPERM) => (),
-            _ => return Err(e),
-        }
-    }
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
-        // SAFETY: signal zero checks the group without sending another signal.
-        if unsafe { libc::killpg(group, 0) } != 0 {
-            let e = io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(libc::ESRCH) => return Ok(()),
-                Some(libc::EPERM) if Instant::now() < until => (),
-                _ => return Err(e),
-            }
-        }
-        if Instant::now() >= until {
-            return Err(io::Error::other("scoped command group did not stop"));
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
 pub(super) struct Validator {
     child: Child,
     reaped: bool,
-    scoped_group: bool,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Validator {
-    pub(super) fn for_command(child: Child, scoped_group: bool) -> Self {
+    pub(super) fn new(child: Child) -> Self {
         Self {
             child,
             reaped: false,
-            scoped_group,
         }
-    }
-
-    // Keep group ownership in the same guard that reaps the leader. Even an
-    // early return before either pipe reader starts must settle both.
-    fn finish_group(&mut self) -> io::Result<()> {
-        if self.reaped && std::mem::take(&mut self.scoped_group) {
-            stop_remaining(self.child.id() as i32)?;
-        }
-        Ok(())
     }
 
     pub(super) fn status(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -228,7 +170,6 @@ impl Validator {
             Ok(exit) => exit.is_some(),
             Err(e) => e.raw_os_error() == Some(libc::ECHILD),
         };
-        self.finish_group()?;
         status
     }
 
@@ -240,7 +181,7 @@ impl Validator {
             self.child.wait()?;
             self.reaped = true;
         }
-        self.finish_group()
+        Ok(())
     }
 }
 
@@ -316,22 +257,15 @@ pub(super) fn run_for(
     }
     let (program, mut input, stdin) = match check {
         Check::Manifest(bytes) => ("Reg manifest verifier", bytes, Stdio::piped()),
-        Check::Workspace(name) | Check::Inventory(name) => (name, &[][..], Stdio::null()),
+        Check::Workspace(name) => (name, &[][..], Stdio::null()),
         Check::Archive => ("/bin/bash", &[][..], Stdio::inherit()),
     };
-    // The prebuilt reader owns a temporary workspace until every Lake
-    // descendant is gone. Ordinary validators share the caller's group.
-    let inventory = matches!(check, Check::Inventory(_));
-    if inventory {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
     let child = cmd
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut validator = Validator::for_command(child, inventory);
+    let mut validator = Validator::new(child);
     let mut deadline = budget.map(|duration| Instant::now() + duration);
     let mut settling = false;
     let mut stdin = validator.child.stdin.take().filter(|_| !input.is_empty());
@@ -348,11 +282,6 @@ pub(super) fn run_for(
         let drained = pipes.iter().all(|p| p.fd < 0);
         // A completed verdict may already be available when the foreground
         // group is interrupted. The caller still owns the signal exit code.
-        // A descendant can keep either pipe open after the inventory exits.
-        // Settle the group now, then drain the bytes it already wrote.
-        if inventory && !drained && !validator.reaped {
-            validator.status()?;
-        }
         if can_finish(drained, failure.is_some()) {
             if let Some(status) = validator.status()? {
                 return Ok(Output {
@@ -449,46 +378,5 @@ pub(super) fn run_for(
                 pipes[0].fd = -1;
             }
         }
-    }
-}
-
-#[cfg(all(test, not(verus_keep_ghost)))]
-mod tests {
-    use super::*;
-    use std::os::unix::process::CommandExt;
-
-    #[test]
-    fn early_reader_error_still_stops_the_scoped_group() -> io::Result<()> {
-        const STEP: &str = "MOCK_WRITER_DESCENDANT";
-        let mut mock = Command::new(env::current_exe()?);
-        mock.args([
-            "--exact",
-            "lake::process::tests::early_reader_error_still_stops_the_scoped_group",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        match env::var(STEP).as_deref() {
-            Ok("leader") => {
-                // The mock group leader exits before the readers can start.
-                drop(mock.env(STEP, "child").spawn()?);
-                return Ok(());
-            }
-            Ok("child") => {
-                std::thread::sleep(Duration::from_secs(3));
-                return Ok(());
-            }
-            _ => {}
-        }
-        let mut owner =
-            Validator::for_command(mock.env(STEP, "leader").process_group(0).spawn()?, true);
-        let group = owner.child.id() as i32;
-        assert!(owner.child.wait()?.success());
-        // SAFETY: signal zero checks existence without delivering a signal.
-        assert_eq!(unsafe { libc::killpg(group, 0) }, 0);
-        drop(owner);
-        // SAFETY: only probe the group created by this test.
-        assert_eq!(unsafe { libc::killpg(group, 0) }, -1);
-        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
-        Ok(())
     }
 }

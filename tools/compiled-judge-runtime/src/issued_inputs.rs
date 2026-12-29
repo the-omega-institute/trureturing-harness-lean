@@ -45,8 +45,8 @@ pub(crate) use release::{original, Issued, MANIFEST};
 mod release {
     use super::{admit, complete, supplement};
     use crate::native::{
-        write_blob, Result, BUILD, BUILD_LAUNCHER, DRIVERS, FETCH, MANAGED, PREPARE, PREPARE_ROOT,
-        PR_FACETS, READER, REPORT, REPORT_SOURCES, REVISION,
+        write_blob, Result, BUILD, BUILD_LAUNCHER, FETCH, MANAGED, PR_FACETS, READER, REPORT,
+        REPORT_SOURCES, REVISION,
     };
     use flate2::read::GzDecoder;
     use sha2::{Digest, Sha256};
@@ -337,13 +337,6 @@ mod release {
                     }
                     REVISION | REPORT => self.copy(dest, name, name, false)?,
                     BUILD => self.copy(dest, name, BUILD_LAUNCHER, false)?,
-                    PREPARE => {
-                        let (_, target) = DRIVERS
-                            .iter()
-                            .find(|(file, _)| name == format!("{PREPARE_ROOT}/{file}"))
-                            .ok_or("unknown cache preparation input")?;
-                        self.copy(dest, name, &format!("{PREPARE_ROOT}/{target}"), false)?;
-                    }
                     READER => self.copy(dest, name, PR_FACETS, false)?,
                     _ => return Err(format!("unknown source revision: {revision}").into()),
                 }

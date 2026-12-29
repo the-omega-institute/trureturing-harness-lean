@@ -5,7 +5,6 @@ pub enum Entry {
     Judge,
     Frozen,
     Build,
-    PrepareCache,
     EnsureCache,
     FetchMathlib,
     RestorePrReports,
@@ -42,12 +41,11 @@ pub fn host_route(selected: &Entry, issuer: bool, archive: bool) -> HostRoute {
 }
 
 /// Report production and archive restoration validate the registered producer sources.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::PrepareCache || *selected == Entry::EnsureCache || *selected == Entry::RestorePrReports || *selected == Entry::RestorePublishedReports)))]
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::EnsureCache || *selected == Entry::RestorePrReports || *selected == Entry::RestorePublishedReports)))]
 pub fn needs_report_inputs(selected: &Entry) -> bool {
     matches!(
         selected,
         Entry::Frozen
-            | Entry::PrepareCache
             | Entry::EnsureCache
             | Entry::RestorePrReports
             | Entry::RestorePublishedReports
@@ -63,18 +61,14 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     (result == Some(Entry::RestorePrReports)) <==> (suffix_count == 2 && requested == Entry::RestorePrReports),
     (result == Some(Entry::RestorePublishedReports)) <==> (suffix_count == 2 && requested == Entry::RestorePublishedReports),
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Entry::Frozen),
-    (result == Some(Entry::PrepareCache)) <==> (
-        requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate))
-    ),
     (result == None::<Entry>) <==> (suffix_count > 0
         && requested != Entry::Build
         && !(suffix_count >= 2 && requested == Entry::FetchMathlibRoots)
         && !(suffix_count == 2 && requested == Entry::RestorePrReports)
         && !(suffix_count == 2 && requested == Entry::RestorePublishedReports)
-        && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen))
-        && !(requested == Entry::PrepareCache && (suffix_count == 1 || (suffix_count == 2 && regenerate)))),
+        && !(suffix_count == 1 && (requested == Entry::EnsureCache || requested == Entry::FetchMathlib || requested == Entry::Frozen))),
 ))]
-pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<Entry> {
+pub fn entry(suffix_count: usize, requested: Entry) -> Option<Entry> {
     match (suffix_count, requested) {
         (0, _) => Some(Entry::Judge),
         (_, Entry::Build) => Some(Entry::Build),
@@ -84,8 +78,6 @@ pub fn entry(suffix_count: usize, requested: Entry, regenerate: bool) -> Option<
         (2, Entry::RestorePrReports) => Some(Entry::RestorePrReports),
         (2, Entry::RestorePublishedReports) => Some(Entry::RestorePublishedReports),
         (1, Entry::Frozen) => Some(Entry::Frozen),
-        (1, Entry::PrepareCache) => Some(Entry::PrepareCache),
-        (2, Entry::PrepareCache) if regenerate => Some(Entry::PrepareCache),
         _ => None,
     }
 }

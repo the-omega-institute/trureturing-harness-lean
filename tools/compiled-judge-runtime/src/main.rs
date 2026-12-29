@@ -2,10 +2,6 @@
 
 mod archives;
 mod bindonly;
-#[cfg(verus_keep_ghost)]
-mod cache_package;
-#[cfg(verus_keep_ghost)]
-mod cache_profile;
 mod composition;
 mod frontier;
 mod inputs;

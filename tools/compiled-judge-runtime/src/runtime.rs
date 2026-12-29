@@ -20,14 +20,12 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
-    const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const PLANNER: &str = "trureturing-lake-build-plan";
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | prepare-cache [--regenerate] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
 
     fn check_host(root: &Path, entry: &Entry) -> Result<HostRoute> {
         let issuer =
@@ -70,7 +68,6 @@ mod native {
             .chain(frozen_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
             .chain(matches!(entry, Entry::Build).then_some(BUILD_LAUNCHER))
-            .chain(matches!(entry, Entry::PrepareCache).then_some(CACHE_INPUTS))
             .chain(archive_inputs.lines())
         {
             let relative = Path::new(name);
@@ -128,7 +125,7 @@ mod native {
 
     fn managed_reader(root: &Path, package: &Path, config: &Path) -> Result<Command> {
         let mut reader = command("dotnet");
-        crate::reader_git::reader_git(&mut reader, root, package, false)?;
+        crate::reader_git::reader_git(&mut reader, root, package)?;
         let dll = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
             .filter(|dll| !dll.is_empty())
             .map(PathBuf::from);
@@ -471,25 +468,6 @@ mod native {
                 cache_reader(&mut cache, package)?;
                 (cache, "/bin/bash")
             }
-            Entry::PrepareCache => {
-                let mut prepare = command("python3");
-                let inputs = if targets.is_empty() {
-                    "tools/lean-inspector/build_inputs.py"
-                } else {
-                    CACHE_INPUTS
-                };
-                prepare
-                    .current_dir(&root)
-                    .args(["-B", inputs, "prepare-cache"])
-                    .args(targets);
-                if !targets.is_empty() {
-                    let native = package.join(CACHE_NATIVE);
-                    require_file(&native)?;
-                    prepare.env("STRATALINT_LEAN_REGENERATION_DRIVER", native);
-                }
-                cache_reader(&mut prepare, package)?;
-                (prepare, "python3")
-            }
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");
                 let tool = "http:trureturing-frozen-refresh";
@@ -589,11 +567,9 @@ mod native {
                     Some("ensure-cache") => Entry::EnsureCache,
                     Some("fetch-mathlib") => Entry::FetchMathlib,
                     Some("fetch-mathlib-roots") => Entry::FetchMathlibRoots,
-                    Some("prepare-cache") => Entry::PrepareCache,
                     _ => Entry::Judge,
                 };
-                let regenerate = suffix.get(1).is_some_and(|arg| arg == "--regenerate");
-                let Some(selected) = entry(suffix.len(), requested, regenerate) else {
+                let Some(selected) = entry(suffix.len(), requested) else {
                     eprintln!("{USAGE}");
                     return 2;
                 };

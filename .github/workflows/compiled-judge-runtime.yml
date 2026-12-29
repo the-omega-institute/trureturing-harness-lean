@@ -81,25 +81,6 @@ jobs:
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-report-worker --test activation
-          preparation="$project/cache-prepare/Cargo.toml"
-          cargo +1.95.0 fmt --manifest-path "$preparation" --check
-          cargo +1.95.0 test --manifest-path "$preparation" --target-dir "$RUNNER_TEMP/cache-target" --release --locked
-          cargo +1.95.0 build --manifest-path "$preparation" --target-dir "$RUNNER_TEMP/cache-target" --release --locked
-          inputs="$RUNNER_TEMP/preparation-inputs"
-          mkdir "$inputs"
-          base=https://github.com/the-omega-institute/trureturing-harness-lean/releases/download
-          for source in 273 157; do
-            curl --fail --silent --show-error --location --retry 2 \
-              "$base/compiled-judge-runtime-v0.1.0-alpha.66.pr.839.from.$source/trureturing-compiled-judge-runtime-$PLATFORM.tar.gz" \
-              --output "$inputs/from.$source.tar.gz"
-          done
-          launcher="$RUNNER_TEMP/cache-target/release/trureturing-compiled-judge-runtime"
-          for output in preparation repeat-preparation; do
-            TRURETURING_RUNTIME_ISSUER="preparation/$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$inputs" "$launcher" "$RUNNER_TEMP/$output"
-          done
-          for source in 273 157; do
-            cmp "$RUNNER_TEMP/preparation/from.$source.tar.gz" "$RUNNER_TEMP/repeat-preparation/from.$source.tar.gz"
-          done
       - name: Build and verify the pinned restore distribution
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -165,15 +146,6 @@ jobs:
             tools/compiled-judge-runtime/src/main.rs -o "$RUNNER_TEMP/compiled-judge-runtime-policy.rlib"
           mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 --num-threads 2 \
             tools/compiled-judge-runtime/src/report_worker.rs -o "$RUNNER_TEMP/report-worker.rlib"
-          mise exec http:verus -- verus --no-cheating --no-external-by-default --crate-type=lib --edition=2021 --num-threads 2 \
-            tools/compiled-judge-runtime/cache-prepare/src/main.rs -o "$RUNNER_TEMP/cache-prepare.rlib"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: cache-preparation-${{ matrix.platform }}
-          path: ${{ runner.temp }}/preparation/*.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-compiled-judge-runtime-${{ matrix.platform }}

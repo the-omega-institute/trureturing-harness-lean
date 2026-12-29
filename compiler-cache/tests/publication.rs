@@ -1773,7 +1773,7 @@ mod compiler_progress {
                 .arg(&self.directory)
                 .output()?;
             assert_eq!(output.status.code(), Some(code), "{op}: {output:?}");
-            if code == 0 || op == "changed" {
+            if code == 0 {
                 assert!(output.stderr.is_empty(), "{op}: {output:?}");
                 Ok(String::from_utf8(output.stdout)?)
             } else {
@@ -1806,7 +1806,6 @@ mod compiler_progress {
         fn checkpoint(&self) -> Result<Vec<u8>> {
             assert_eq!(self.run("mark", 0, &[])?, "");
             self.module()?;
-            assert_eq!(self.run("changed", 0, &[])?, "");
             let saved = self.run("save", 0, &[])?;
             let bytes = fs::read(self.directory.join("outputs.tar.gz"))?;
             assert_eq!(
@@ -1877,7 +1876,6 @@ mod compiler_progress {
         let manifest = fs::read(&record)?;
         assert_eq!(f.run("mark", 0, &[])?, "");
         let unchanged = || -> Result<()> {
-            assert_eq!(f.run("changed", 1, &[])?, "");
             assert_eq!(f.run("save", 0, &[])?, EMPTY);
             assert_eq!(fs::read(&record)?, manifest);
             assert_eq!(fs::read(f.directory.join("outputs.tar.gz"))?, archive);
@@ -1892,7 +1890,6 @@ mod compiler_progress {
         f.write("reg/ir/Example.c.hash", HASH, 102)?;
         unchanged()?;
         f.write(TRACE, &trace, 102)?;
-        assert_eq!(f.run("changed", 0, &[])?, "");
 
         fs::write(f.baseline(), "{")?;
         assert!(!f.run("save", 1, &[])?.is_empty());

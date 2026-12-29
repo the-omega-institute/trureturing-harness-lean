@@ -1,4 +1,5 @@
 //! Private command boundaries for the installed publication CLI.
+mod layer_commands;
 mod pin_commands;
 mod report_follow;
 
@@ -342,6 +343,9 @@ fn main() {
     let argv: Vec<_> = env::args().collect();
     let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
     let name = Path::new(&argv[0]).file_name().unwrap().to_str().unwrap();
+    if env::var_os("LAYER_COMMANDS").is_some() {
+        return layer_commands::run(name, &args);
+    }
     if let Ok(case) = env::var("REPORT_FOLLOW_CASE") {
         return report_follow::run(name, &args, &case);
     }

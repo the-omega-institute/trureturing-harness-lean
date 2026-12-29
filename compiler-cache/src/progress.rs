@@ -80,13 +80,19 @@ pub(crate) mod runtime {
         Ok(lock)
     }
 
-    fn save(build: &Path, directory: &Path, groups: u64, paths: &[String]) -> Result<()> {
+    fn save(
+        build: &Path,
+        directory: &Path,
+        groups: u64,
+        paths: &[String],
+        seeds: impl FnOnce() -> Result<Value>,
+    ) -> Result<()> {
         if paths.is_empty() {
             println!("LEAN_REPORT_PROGRESS groups=0 bytes=0");
             return Ok(());
         }
         let identity = coordinates(ID)?;
-        let seeds = coordinates(SEEDS)?;
+        let seeds = seeds()?;
         fs::create_dir_all(directory)?;
         let stage = Scratch::named(directory, ".progress")?;
         let payload = stage.0.join(ARCHIVE);
@@ -122,10 +128,10 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn restore(lake: &Path, directory: &Path) -> Result<()> {
+    fn restore(lake: &Path, directory: &Path, seeds: impl FnOnce() -> Result<Value>) -> Result<()> {
         let record: Value = serde_json::from_reader(fs::File::open(directory.join(RECORD))?)?;
         let identity = coordinates(ID)?;
-        let seeds = coordinates(SEEDS)?;
+        let seeds = seeds()?;
         match source(record["identity"] == identity, record["seeds"] == seeds) {
             Restore::Refuse => {
                 return Err(
@@ -150,7 +156,16 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn execute(action: &str, root: &Path, directory: &Path) -> Result<ExitCode> {
+    pub(crate) fn apply(action: &str, root: &Path, directory: &Path, seeds: &Value) -> Result<()> {
+        execute(action, root, directory, || Ok(seeds.clone()))
+    }
+
+    fn execute(
+        action: &str,
+        root: &Path,
+        directory: &Path,
+        seeds: impl FnOnce() -> Result<Value>,
+    ) -> Result<()> {
         let lake = root.canonicalize()?.join(".lake");
         let build = lake.join("build");
         if lake.is_symlink() || build.is_symlink() || directory.is_symlink() {
@@ -167,44 +182,36 @@ pub(crate) mod runtime {
                 fs::write(&file, serde_json::to_vec(&scan::mark(&build)?)?)?;
                 fs::rename(file, baseline)?;
             }
-            "changed" | "save" => {
+            "save" => {
                 let before: Value = serde_json::from_reader(fs::File::open(baseline)?)?;
-                if !before.is_object() {
-                    return Err("invalid compiler progress baseline".into());
-                }
-                let probe = action == "changed";
-                let _guard = if probe {
-                    None
-                } else {
-                    Some(guard(&lake, true)?)
-                };
-                let (groups, paths) = scan::select(&build, &before, probe)?;
-                if probe {
-                    return Ok(if groups > 0 {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::FAILURE
-                    });
-                }
-                save(&build, &directory, groups, &paths)?;
+                let _guard = guard(&lake, true)?;
+                let (groups, paths) = scan::select(&build, &before)?;
+                save(&build, &directory, groups, &paths, seeds)?;
             }
-            "restore" => restore(&lake, &directory)?,
-            _ => unreachable!(),
+            "restore" => restore(&lake, &directory, seeds)?,
+            _ => return Err("invalid compiler progress operation".into()),
         }
-        Ok(ExitCode::SUCCESS)
+        Ok(())
     }
+
     pub(crate) fn run(args: &[OsString]) -> ExitCode {
-        if let [op, root, directory] = args {
-            if let Some(action @ ("mark" | "changed" | "save" | "restore")) = op.to_str() {
-                return execute(action, Path::new(root), Path::new(directory)).unwrap_or_else(
-                    |error| {
-                        eprintln!("{error}");
-                        ExitCode::FAILURE
-                    },
-                );
-            }
-        }
-        eprintln!("usage: compiler-progress mark|changed|save|restore ROOT DIRECTORY");
-        ExitCode::from(2)
+        let usage = || {
+            eprintln!("usage: compiler-progress mark|save|restore ROOT DIRECTORY");
+            ExitCode::from(2)
+        };
+        let [op, root, directory] = args else {
+            return usage();
+        };
+        let Some(action @ ("mark" | "save" | "restore")) = op.to_str() else {
+            return usage();
+        };
+        execute(action, Path::new(root), Path::new(directory), || {
+            coordinates(SEEDS)
+        })
+        .map(|()| ExitCode::SUCCESS)
+        .unwrap_or_else(|error| {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        })
     }
 }

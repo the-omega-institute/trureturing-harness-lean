@@ -166,6 +166,11 @@ mod catalog_rate;
 #[path = "../catalog_transport.rs"]
 mod catalog_transport;
 
+#[path = "../layer.rs"]
+mod layer;
+#[path = "../layer_build.rs"]
+mod layer_build;
+
 #[path = "../progress.rs"]
 mod progress;
 #[path = "../progress_archive.rs"]
@@ -860,6 +865,9 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd] if cmd == "pin-compiler") {
         return compiler_pin::runtime::run();
+    }
+    if matches!(args.first(), Some(cmd) if cmd == "layer-action") {
+        return layer::runtime::run(&args[1..]);
     }
     if args
         .first()

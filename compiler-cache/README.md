@@ -249,6 +249,34 @@ uses the installed publication inputs for authenticated GitHub HTTP and its
 shared request budget. The command prints the addressed Release after accepting
 an existing Release, creating one, or confirming a concurrent creation.
 
+The compiler action runs
+`trureturing-compiler-publication layer-action NODE ARTIFACT_SDK` with two
+absolute paths. An empty or unset `INPUT_OPERATION` selects `build`. A build
+restores matching earlier attempts in numeric attempt and round order.
+The project seed covers the checkout, stage and empty target list. The
+dependency seed covers the Git tree entries for the toolchain and Lake
+manifest. The progress reader checks the source and platform before deciding
+whether to skip a checkpoint with different seeds.
+
+A supervisor timeout (124) saves only complete changed groups. With no new
+groups, the next timeout doubles from 900 seconds up to 21,600. A confirmed
+progress upload retains the manifest and outputs for seven days and resets
+the timeout to 900 seconds. Other failures stop the build.
+
+`INPUT_OPERATION=upload-current-products` considers the first 500 sorted
+entries under `CURRENT_PRODUCT_DIR`. Each entry belongs to this attempt and
+names a numeric wave and batch. Each upload retains the manifest and compiler
+archive for one day. Only positive receipts enter the `batches` output.
+An unconfirmed batch stays on the normal Omega build path. The SDK receives
+one JSON request per line on stdin and returns one JSON response per line
+on stdout. It uses the job's artifact service and writes diagnostics to stderr.
+
+Verus checks operation selection, numeric fields, stage admission, checkpoint
+order, result classification, timeout selection, upload count and receipt
+acceptance. Git output, the filesystem, JSON decoding, subprocesses and the
+SDK are observed inputs. Installed tests exercise these boundaries with Rust
+command substitutes.
+
 The cold Release workflow calls
 `trureturing-compiler-publication cold-compiler-support --sparse-consumer SHA`
 from the selected source checkout. The caller passes the commit used by the

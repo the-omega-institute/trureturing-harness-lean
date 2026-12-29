@@ -14,7 +14,7 @@ pub fn phase(success: bool, completed: bool, count: u64, unknown: bool) -> Optio
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use native::record;
+pub use native::{quoted, record};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -169,7 +169,7 @@ mod native {
     }
 
     /// Python's public JSON format uses ASCII escapes, including surrogate pairs.
-    fn quoted(value: &OsStr) -> String {
+    pub fn quoted(value: &OsStr) -> String {
         let mut output = String::from("\"");
         for chunk in value.as_bytes().utf8_chunks() {
             let json = serde_json::to_string(chunk.valid()).expect("string is serializable");

@@ -15,6 +15,22 @@ pub fn include_satisfied(optional: bool, count: usize) -> bool {
     optional || count > 0
 }
 
+// Only the cache preparer follows pathlib's narrow absence rules for
+// optional literals. Keep the scoped reader's previous lookup behavior.
+#[cfg_attr(verus_keep_ghost, verus_spec(ignored => ensures
+    ignored == (!cache || missing || not_dir || bad_fd || link_loop),
+))]
+fn absent(cache: bool, missing: bool, not_dir: bool, bad_fd: bool, link_loop: bool) -> bool {
+    !cache || missing || not_dir || bad_fd || link_loop
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(first => ensures
+    first == (!cache || execution),
+))]
+fn config_first(cache: bool, execution: bool) -> bool {
+    !cache || execution
+}
+
 /// Registered path components exclude the empty, current-directory and parent-directory names.
 #[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
     accepted == (component.len() > 0 &&
@@ -29,6 +45,12 @@ pub fn registered_component(component: &[u8]) -> bool {
 #[cfg(not(verus_keep_ghost))]
 const DECLARATION: &str = "lean-report-inputs.json";
 
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    unused_imports,
+    reason = "cache preparation selects its own validation order"
+)]
+pub use filesystem::load_inputs;
 #[cfg(not(verus_keep_ghost))]
 pub use filesystem::{check_outputs, load, Inventory, Object};
 
@@ -271,6 +293,26 @@ mod filesystem {
         Ok(())
     }
 
+    fn literal(path: &Path, cache: bool) -> io::Result<bool> {
+        match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                let is = |kind: Errno| e.raw_os_error() == Some(kind.raw_os_error());
+                if super::absent(
+                    cache,
+                    is(Errno::NOENT),
+                    is(Errno::NOTDIR),
+                    is(Errno::BADF),
+                    is(Errno::LOOP),
+                ) {
+                    Ok(false)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
     impl PathSet {
         fn validate(&self) -> io::Result<()> {
             for p in self
@@ -290,7 +332,7 @@ mod filesystem {
                 .any(|i| i.pattern == path && !i.optional)
         }
 
-        fn files(&self, host: &Path, root: &OwnedFd) -> io::Result<BTreeSet<String>> {
+        fn files(&self, host: &Path, root: &OwnedFd, cache: bool) -> io::Result<BTreeSet<String>> {
             let excludes = self
                 .exclude
                 .iter()
@@ -309,9 +351,7 @@ mod filesystem {
                         };
                         walk(&fd, display.as_bytes(), &glob(p)?, &excludes, &mut matched)?;
                     }
-                } else if !excluded(p.as_bytes(), &excludes)
-                    && host.join(p).symlink_metadata().is_ok()
-                {
+                } else if !excluded(p.as_bytes(), &excludes) && literal(&host.join(p), cache)? {
                     let (prefix, leaf) = p.rsplit_once('/').unwrap_or(("", p));
                     let fd = checked_dir(root, prefix)?
                         .ok_or_else(|| invalid(format!("missing input {p}")))?;
@@ -509,13 +549,26 @@ mod filesystem {
     }
 
     pub fn load(host: &Path) -> io::Result<Inventory> {
+        load_inputs(host, false)
+    }
+
+    // The cache preparer constructs its module index before validating the
+    // producer scope. Only an explicit execution contract needs config first.
+    pub fn load_inputs(host: &Path, cache: bool) -> io::Result<Inventory> {
         let host = host.canonicalize()?;
         let (root, d) = declaration(&host)?;
-        let config = d.config_inputs.files(&host, &root)?;
+        let files = |paths: &PathSet| paths.files(&host, &root, cache);
+        let config = if super::config_first(cache, d.report_execution.is_some()) {
+            Some(files(&d.config_inputs)?)
+        } else {
+            None
+        };
         if let Some(e) = &d.report_execution {
             if e.toolchain != "lean-toolchain"
                 || !d.config_inputs.requires("lean-toolchain")
-                || !config.contains("lean-toolchain")
+                || !config
+                    .as_ref()
+                    .is_some_and(|values| values.contains("lean-toolchain"))
                 || !exact(&e.tools, &["lake", "lean"])
                 || !exact(&e.platform, &["system", "machine"])
                 || !exact(
@@ -539,10 +592,16 @@ mod filesystem {
                 return Err(invalid(format!("missing required registration {path}")));
             }
         }
-        d.producer_scopes.lean_report.files(&host, &root)?;
-        d.inspector_sources.files(&host, &root)?;
+        let producers = || -> io::Result<()> {
+            files(&d.producer_scopes.lean_report)?;
+            files(&d.inspector_sources)?;
+            Ok(())
+        };
+        if !cache {
+            producers()?;
+        }
         let mut result = BTreeMap::new();
-        for path in d.report_modules.files(&host, &root)? {
+        for path in files(&d.report_modules)? {
             let module = path
                 .strip_suffix(".lean")
                 .ok_or_else(|| {
@@ -555,9 +614,16 @@ mod filesystem {
                 return Err(invalid(format!("conflicting module name {module}")));
             }
         }
+        if cache {
+            producers()?;
+        }
+        let config = match config {
+            Some(c) => c,
+            None => files(&d.config_inputs)?,
+        };
         let mut sources: BTreeSet<_> = result.values().cloned().collect();
         if let Some(extra) = &d.dependency_sources {
-            for path in extra.files(&host, &root)? {
+            for path in files(extra)? {
                 if !path.ends_with(".lean") {
                     return Err(invalid(format!(
                         "{path}: expected a Lean dependency source"

@@ -255,6 +255,17 @@ mod cases {
             ),
             [json!(["replace", []])]
         );
+        for op in ["candidates", "report-mirrors"] {
+            let malformed = json!([op, [["missing fields"]]]);
+            let bad = invoke(
+                install,
+                "report-archive-checks",
+                malformed.to_string().as_bytes(),
+            );
+            assert_eq!(bad.status.code(), Some(1));
+            assert!(bad.stdout.is_empty());
+            assert!(!bad.stderr.is_empty());
+        }
         let failed = invoke(
             install,
             "report-archive-checks",
@@ -531,6 +542,59 @@ mod cases {
             .unwrap()
     }
 
+    fn mirrors(mut ask: impl FnMut(&str, Value, Value)) {
+        let key = "a1".repeat(32);
+        let digest = format!("sha256:{key}");
+        let other = format!("sha256:{}", "b2".repeat(32));
+        let op = "report-mirrors";
+        ask(op, json!([]), json!([{}, []]));
+        let base = "lean-modules-0123456789abcdef0123456789abcdef01234567-report";
+        let part = format!("{base}-part-2");
+        let shard = "D5";
+        let expected = json!({(shard): [part, 75, key]});
+        let input = json!([
+            [shard, base, "uploaded", 74, digest],
+            [shard, base, "uploaded", true, digest],
+            [shard, base, "uploaded", 75.0, digest],
+            [shard, base, "draft", 75, digest],
+            [shard, base, "uploaded", 75, key],
+            [shard, base, "uploaded", 75, format!("sha256:{key}0")],
+            [shard, base, "uploaded", 75, format!("sha256é{key}")],
+            [
+                shard,
+                base,
+                "uploaded",
+                75,
+                format!("sha256:{}", key.to_uppercase())
+            ],
+            [shard, part, "uploaded", 75, digest],
+            [shard, base, "uploaded", 75, digest],
+            [shard, base, "uploaded", 74, other],
+            ["empty", base, "uploaded", 75, null]
+        ]);
+        ask("candidates", input.clone(), expected.clone());
+        ask(op, input.clone(), json!([expected, []]));
+        for (first, second) in [(&digest, &other), (&other, &digest)] {
+            let mut rows = input.as_array().unwrap().clone();
+            rows.extend([
+                json!(["Z", base, "uploaded", 75, first]),
+                json!(["Z", part, "uploaded", 75, second]),
+                json!(["Z", base, "uploaded", 75, first]),
+                json!(["A", part, "uploaded", 76, first]),
+                json!(["A", base, "uploaded", 75, first]),
+                json!(["A", part, "uploaded", 76, first]),
+            ]);
+            ask(op, json!(rows), json!([expected, ["A", "Z"]]));
+            ask("candidates", json!(rows), expected.clone());
+        }
+        // A new request can select a previously disputed group.
+        ask(
+            op,
+            json!([["Z", base, "uploaded", 75, digest]]),
+            json!([{"Z": [base, 75, key]}, []]),
+        );
+    }
+
     fn replay(root: &Path, install: &Path) {
         let mut child = reader(root, install);
         let mut input = child.stdin.take().unwrap();
@@ -545,6 +609,7 @@ mod cases {
                 "{op} {request}"
             );
         };
+        mirrors(&mut ask);
         // Each failed diagnostic must leave the publisher ready for the next line.
         let missing = "report-repair-missing";
         let prefix = "published compiler prerequisite unavailable: ";

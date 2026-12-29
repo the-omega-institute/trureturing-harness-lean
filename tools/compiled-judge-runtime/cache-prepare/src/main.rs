@@ -1,0 +1,354 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+mod build_work;
+#[path = "../../src/byte_match.rs"]
+mod byte_match;
+#[path = "../../src/lake/guard.rs"]
+mod guard;
+mod regenerate;
+mod work_policy;
+// The worker and runtime also use archive admission and reader adapters.
+// Preparation only accepts a checkout without an aggregate issuer.
+#[cfg_attr(
+    not(verus_keep_ghost),
+    expect(dead_code, reason = "shared workspace archive and reader entry points")
+)]
+#[path = "../../src/workspace.rs"]
+mod workspace;
+
+#[cfg(not(verus_keep_ghost))]
+const CLEAR_CACHE_ENV: [&str; 0] = [];
+
+#[path = "../../src/cache_profile.rs"]
+mod cache_profile;
+use cache_profile::Profile;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(own => ensures
+    own == (profile == Profile::Work || regenerate),
+))]
+fn profile_inputs(profile: Profile, regenerate: bool) -> bool {
+    matches!(profile, Profile::Work) || regenerate
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (host && (count == 0 || count == 1 && regenerate)),
+))]
+fn prepare_request(host: bool, count: usize, regenerate: bool) -> bool {
+    host && (count == 0 || count == 1 && regenerate)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (full && selected && workspace && reading && writing),
+))]
+fn admitted(full: bool, selected: bool, workspace: bool, reading: bool, writing: bool) -> bool {
+    full && selected && workspace && reading && writing
+}
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use crate::{
+        cache_profile::{identify, Profile},
+        profile_inputs,
+        workspace::native::*,
+    };
+    use std::env;
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{self, File, TryLockError};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const FROZEN: &str = include_str!("../../frozen-inputs.txt");
+    const RECORDER: &str = "TRURETURING_BUILD_WORK_RECORDER";
+    const INSTALLED: &str = "TRURETURING_CACHE_PREPARE_INSTALLED_ROOT";
+    const REGENERATOR: &str = "STRATALINT_LEAN_REGENERATION_DRIVER";
+    const PRODUCER: &str = "STRATALINT_LEAN_PRODUCER_DLL";
+    const ORDINARY: &str = "tools/lean-inspector/build_inputs.py";
+
+    fn profile(package: &Path) -> Result<Profile> {
+        let inputs = |p: Profile| -> Result<bool> {
+            let path = package.join(p.inputs());
+            if kind(&path)?.is_none() {
+                return Ok(false);
+            }
+            require_file(&path)?;
+            Ok(true)
+        };
+        identify(inputs(Profile::Work)?, inputs(Profile::Prepare)?)
+            .ok_or_else(|| "missing or ambiguous cache preparation inputs".into())
+    }
+
+    fn snapshot(root: &Path) -> Result<()> {
+        if directories(root, Path::new("Meta"), false)? && kind(&root.join(ISSUER))?.is_some() {
+            return Err("Meta/tools-release.json is present, use the aggregate host route".into());
+        }
+        host_inputs(root)
+    }
+
+    fn stage(package: &Path, temporary: &Path, profile: Profile) -> Result<Vec<PathBuf>> {
+        if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
+            return Err("package source manifest differs from the runtime executable".into());
+        }
+        RUNTIME_FILES
+            .lines()
+            .chain(FROZEN.lines())
+            .filter(|name| name.starts_with("tools/"))
+            .chain([profile.inputs()])
+            .map(|name| {
+                let path = Path::new(name);
+                let parent = path.parent().unwrap();
+                directories(package, parent, false)?;
+                require_file(&package.join(path))?;
+                directories(temporary, parent, true)?;
+                fs::copy(package.join(path), temporary.join(path))?;
+                Ok(path.to_owned())
+            })
+            .collect()
+    }
+
+    fn prepare(root: &Path, exe: &Path, profile: Profile, regenerate: bool) -> Command {
+        let mut driver = command("python3");
+        let inputs = if profile_inputs(profile, regenerate) {
+            profile.inputs()
+        } else {
+            ORDINARY
+        };
+        driver
+            .current_dir(root)
+            .args(["-B", inputs, "prepare-cache"]);
+        if profile == Profile::Work {
+            driver.env_remove(INSTALLED).env(RECORDER, exe);
+        }
+        if regenerate {
+            driver.arg("--regenerate").env(REGENERATOR, exe);
+        }
+        driver
+    }
+
+    fn run(host: &OsStr, regenerate: bool) -> Result<u8> {
+        let root = Path::new(host).canonicalize()?;
+        snapshot(&root)?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let package = exe.parent().unwrap();
+        let selected = profile(package)?;
+        let config = reg_config(&root)?;
+        let interfaces = interface_tools(&config)?;
+        let pin = "reg-workspace.toml";
+        let tool = "http:trureturing-reg-workspace";
+        install_tool(&config, pin, tool)?;
+        let workspace = which(&config, pin, tool, "trureturing-reg-workspace")?;
+        let (cache, guard) = shared_guard(&root)?;
+        let temp = tempfile::Builder::new()
+            .prefix(".compiled-judge-runtime-")
+            .tempdir_in(cache)?;
+        let mut paths = stage(package, temp.path(), selected)?;
+        prepare_reg(&workspace, &root, temp.path(), &config, &interfaces)?;
+        paths.extend(OVERRIDES.map(PathBuf::from));
+        let mut driver = prepare(&root, &exe, selected, regenerate);
+        if env::var_os(PRODUCER).is_none_or(|p| p.is_empty()) {
+            let dll = package.join("managed/StrataLint.Lean.dll");
+            require_file(&dll)?;
+            driver.env(PRODUCER, dll);
+        }
+        driver.env(REG_CONFIG, &config).envs(interfaces);
+        install_snapshot(&root, temp.path(), &paths, &guard, false, snapshot)?;
+        Ok(run_driver(&mut driver, "python3", &guard))
+    }
+
+    // The prebuilt reader owns the writer and the launcher holds the install
+    // lock. Never create a lock file here or wait on the enclosing invocation.
+    // A conflicting flock alone does not identify its owner. Also bind the
+    // callback to the selected package, host and private prebuilt workspace.
+    fn guards(root: &Path, home: &Path) -> Result<(bool, bool)> {
+        let install = root.join("build/tools-releases/install.lock");
+        let lake = root.join(".lake");
+        let writer = crate::guard::path(&lake, &home.join(".cache/stratalint-lean-cache-guards"));
+        require_file(&install)?;
+        require_file(&writer)?;
+        let reading = matches!(
+            File::open(install)?.try_lock(),
+            Err(TryLockError::WouldBlock)
+        );
+        let writing = matches!(
+            File::open(writer)?.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        );
+        Ok((reading, writing))
+    }
+
+    fn callback(args: &[OsString]) -> Result<()> {
+        let [host, lake, level, flag, directory, build, target] = args else {
+            return Err("expected the prebuilt report build".into());
+        };
+        let root = env::current_dir()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let driver = env::var_os(REGENERATOR);
+        let view = Path::new(directory);
+        if Path::new(host) != root
+            || driver.as_deref() != Some(exe.as_os_str())
+            || lake.is_empty()
+            || level != "--log-level=error"
+            || flag != "-d"
+            || build != "build"
+            || target != ":moduleReports"
+        {
+            return Err("expected the cache preparation callback".into());
+        }
+        let selected = profile(exe.parent().unwrap())?;
+        let inputs = selected.inputs();
+        let installed = root.join(inputs);
+        require_file(&installed)?;
+        let bound = fs::read(installed)? == fs::read(exe.parent().unwrap().join(inputs))?;
+        let workspace = view.parent() == Some(root.join("tools").as_path())
+            && view
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b".report-workspace-"))
+            && kind(view)?.is_some_and(|k| k.is_dir());
+        let home = env::home_dir().ok_or("missing writer guard directory")?;
+        let (reading, writing) = guards(&root, &home)?;
+        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+        if !super::admitted(full, bound, workspace, reading, writing) {
+            return Err("expected a locked prebuilt report workspace".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn main(args: &[OsString]) -> u8 {
+        const NAME: &str = "trureturing-compiled-judge-runtime";
+        match args {
+            [op, rest @ ..] if op == "regenerate" => {
+                if let Err(error) = callback(rest) {
+                    eprintln!("{NAME}: {error}");
+                    return 2;
+                }
+                return crate::regenerate::run(rest);
+            }
+            [op, rest @ ..] if op == "record-build-work" => {
+                if let Err(error) = crate::build_work::record(rest) {
+                    eprintln!("LEAN_BUILD_WORK_UNKNOWN {error}");
+                    return 2;
+                }
+                return 0;
+            }
+            [flag, root, op, tail @ ..] if flag == "--host-root" && op == "prepare-cache" => {
+                let regen = tail.first().is_some_and(|arg| arg == "--regenerate");
+                let host = !root.is_empty() && !root.as_bytes().starts_with(b"--");
+                if super::prepare_request(host, tail.len(), regen) {
+                    return run(root, regen).unwrap_or_else(|error| {
+                        eprintln!("{NAME}: {error}");
+                        1
+                    });
+                }
+            }
+            _ => {}
+        }
+        eprintln!("Usage: {NAME} --host-root HOST prepare-cache [--regenerate]");
+        2
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn callback_needs_the_install_reader_and_an_exclusive_cache_writer() -> Result<()> {
+            let host = tempfile::tempdir()?;
+            let root = host.path();
+            let (_, install) = shared_guard(root)?;
+            let locks = root.join(".cache/stratalint-lean-cache-guards");
+            fs::create_dir_all(&locks)?;
+            let path = crate::guard::path(&root.join(".lake"), &locks);
+            assert!(guards(root, root).is_err());
+            assert!(!path.exists());
+            let writer = File::create(path)?;
+            assert_eq!(guards(root, root)?, (false, false));
+            install.lock_shared()?;
+            writer.lock_shared()?;
+            assert_eq!(guards(root, root)?, (true, false));
+            writer.unlock()?;
+            writer.lock()?;
+            assert_eq!(guards(root, root)?, (true, true));
+            install.unlock()?;
+            assert_eq!(guards(root, root)?, (false, true));
+            Ok(())
+        }
+
+        #[test]
+        fn direct_regenerate_cannot_delete_or_run_a_command() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let state = root.path().join(".lake/build/lean-inspector");
+            fs::create_dir_all(&state)?;
+            let report = state.join("report.zip");
+            fs::write(&report, b"prior")?;
+            let args = [
+                "regenerate".into(),
+                root.path().as_os_str().to_owned(),
+                root.path().join("no-such-program").into_os_string(),
+            ];
+            assert_eq!(main(&args), 2);
+            assert_eq!(fs::read(report)?, b"prior");
+            Ok(())
+        }
+
+        #[test]
+        fn package_owns_the_choice_even_when_the_host_has_both_snapshots() -> Result<()> {
+            let host = tempfile::tempdir()?;
+            let package = tempfile::tempdir()?;
+            let exe = package.path().join("runtime");
+            let profiles = [Profile::Work, Profile::Prepare];
+            for dir in [host.path(), package.path()] {
+                fs::create_dir_all(dir.join("tools/lean-inspector"))?;
+            }
+            for p in profiles {
+                fs::write(host.path().join(p.inputs()), b"previous")?;
+            }
+            assert!(profile(package.path()).is_err());
+            for p in profiles {
+                let input = package.path().join(p.inputs());
+                fs::write(&input, b"selected")?;
+                let selected = profile(package.path())?;
+                assert_eq!(selected, p);
+                for regen in [false, true] {
+                    let cmd = prepare(host.path(), &exe, selected, regen);
+                    let mut args = vec![
+                        "-B",
+                        if p == Profile::Prepare && !regen {
+                            ORDINARY
+                        } else {
+                            p.inputs()
+                        },
+                        "prepare-cache",
+                    ];
+                    if regen {
+                        args.push("--regenerate");
+                    }
+                    assert_eq!(cmd.get_args().collect::<Vec<_>>(), args);
+                    assert_eq!(cmd.get_current_dir(), Some(host.path()));
+                    let var = |key: &str| {
+                        cmd.get_envs()
+                            .find(|(name, _)| *name == key)
+                            .map(|(_, v)| v)
+                    };
+                    assert_eq!(var(REGENERATOR), regen.then_some(Some(exe.as_os_str())));
+                    assert_eq!(
+                        var(RECORDER),
+                        (p == Profile::Work).then_some(Some(exe.as_os_str()))
+                    );
+                    assert_eq!(var(INSTALLED), (p == Profile::Work).then_some(None));
+                }
+                fs::remove_file(input)?;
+            }
+            for p in profiles {
+                fs::write(package.path().join(p.inputs()), b"mixed")?;
+            }
+            assert!(profile(package.path()).is_err());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn main() -> std::process::ExitCode {
+    native::main(&std::env::args_os().skip(1).collect::<Vec<_>>()).into()
+}

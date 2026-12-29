@@ -1,0 +1,138 @@
+//! Issue only the two cache preparation distributions. The general profiles
+//! retain their original launchers and the reader installed by their issuer.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (matches && old == 1 && new == 0 && executable),
+))]
+fn layout(matches: bool, old: usize, new: usize, executable: bool) -> bool {
+    matches && old == 1 && new == 0 && executable
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use release::assemble;
+
+#[cfg(not(verus_keep_ghost))]
+mod release {
+    use crate::cache_profile::{identify, Profile};
+    use crate::issued_inputs::original;
+    use crate::native::{package_runtime, write_blob, Result, RUNTIME};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+    const WORK: &str = "tools/lean-inspector/cache_build_work_inputs.py";
+    const PREPARE: &str = "tools/lean-inspector/cache_prepare_inputs.py";
+    const OLD_DRIVER: &str = "tools/lean-inspector/cache_prepare_native.py";
+    const CALL: &str = "        # A released preparer can coexist with an earlier registered native.py in the host.\n        regeneration_driver = os.environ.get('STRATALINT_LEAN_REGENERATION_DRIVER') or 'tools/lean-inspector/native.py'\n        command.extend([sys.executable, '-B', regeneration_driver, 'regenerate', str(ROOT)])\n";
+    const DIRECT: &str = "        command.extend([os.environ['STRATALINT_LEAN_REGENERATION_DRIVER'], 'regenerate', str(ROOT)])\n";
+
+    fn bind(source: &str, matches: bool, executable: bool) -> Result<String> {
+        if !super::layout(
+            matches,
+            source.matches(CALL).count(),
+            source.matches(DIRECT).count(),
+            executable,
+        ) {
+            return Err("unexpected cache preparation layout".into());
+        }
+        Ok(source.replacen(CALL, DIRECT, 1))
+    }
+
+    pub(crate) fn assemble(
+        issued: &Path,
+        binary: &Path,
+        output: &Path,
+        platform: &str,
+    ) -> Result<()> {
+        let (work, prepare) = match platform {
+            "linux-x86_64" => (
+                "82dc5c5c4fbe3522c3d8c91fac674a23384b466a6799d5dd0304ab87ab82cfaf",
+                "3283439a882bbe09001fbb0e32431046670020d92db5a6c885819ed72de8f592",
+            ),
+            "linux-aarch64" => (
+                "277ac38ac1670477fb7a46fa28f44c84a0f09bd36a942ed29613589fcbf674d1",
+                "0b35eb5535373f7296f7c7b22ba5b0441c6271188297437dfef3052509f1b105",
+            ),
+            "macos-aarch64" => (
+                "60655423b6f357209059d6dd028ddbe4f5dafde87c1a8969ec100ecf2b60efd0",
+                "6c238fb7625f486625097b7ade8c6f3555593bc9409b015df920cd79123549b4",
+            ),
+            _ => return Err("unsupported preparation platform".into()),
+        };
+        if output.try_exists()? {
+            return Err("preparation output already exists".into());
+        }
+        let meta = fs::symlink_metadata(binary)?;
+        if !crate::executable(meta.is_file(), meta.permissions().mode()) {
+            return Err("expected an executable preparation launcher".into());
+        }
+        let launcher = fs::read(binary)?;
+        let temp = tempfile::tempdir_in(output.parent().ok_or("missing output parent")?)?;
+        let ready = temp.path().join("ready");
+        fs::create_dir(&ready)?;
+        for (version, profile, digest, input) in [
+            ("273", Profile::Work, work, WORK),
+            ("157", Profile::Prepare, prepare, PREPARE),
+        ] {
+            let name = format!("from.{version}.tar.gz");
+            let mut files = original(&issued.join(&name), digest)?;
+            let selection = identify(files.contains_key(WORK), files.contains_key(PREPARE));
+            let (caller, mode) = files.remove(input).ok_or("missing preparation inputs")?;
+            let (_, old_mode) = files
+                .remove(OLD_DRIVER)
+                .ok_or("missing regeneration source")?;
+            let (_, runtime_mode) = files.remove(RUNTIME).ok_or("missing original launcher")?;
+            let data = bind(
+                std::str::from_utf8(&caller)?,
+                selection == Some(profile),
+                old_mode == 0o755 && runtime_mode == 0o755,
+            )?;
+            let (metadata, _) = files
+                .get_mut("provenance.json")
+                .ok_or("missing provenance")?;
+            let mut info: Value = serde_json::from_slice(metadata)?;
+            let revision = info["cache_regeneration"]["revision"]
+                .as_str()
+                .ok_or("missing driver revision")?;
+            info["cache_regeneration"] = json!({
+                "base_revision": revision, "archive_sha256": digest,
+                "profile": format!("0.1.0-alpha.66.pr.839.from.{version}"),
+                "inputs": profile.inputs(), "inputs_sha256": format!("{:x}", Sha256::digest(data.as_bytes())),
+                "launcher": RUNTIME, "launcher_sha256": format!("{:x}", Sha256::digest(&launcher)),
+                "command": "regenerate"
+            });
+            *metadata = serde_json::to_vec_pretty(&info)?;
+            metadata.push(b'\n');
+            let payload = tempfile::tempdir_in(temp.path())?;
+            for (path, (bytes, permissions)) in files {
+                write_blob(&payload.path().join(path), &bytes, permissions)?;
+            }
+            write_blob(
+                &payload.path().join(profile.inputs()),
+                data.as_bytes(),
+                mode,
+            )?;
+            write_blob(&payload.path().join(RUNTIME), &launcher, runtime_mode)?;
+            package_runtime(payload.path(), &ready.join(name), &launcher)?;
+        }
+        fs::rename(ready, output)?;
+        Ok(())
+    }
+
+    #[test]
+    fn exactly_one_regeneration_call_changes() -> Result<()> {
+        let sparse = "sys.executable, '-B', 'tools/lean-inspector/native.py', 'prepare'";
+        assert_eq!(
+            bind(&format!("{sparse}\n{CALL}"), true, true)?,
+            format!("{sparse}\n{DIRECT}")
+        );
+        for text in ["", DIRECT, &CALL.repeat(2), &format!("{CALL}{DIRECT}")] {
+            assert!(bind(text, true, true).is_err());
+        }
+        assert!(bind(CALL, false, true).is_err());
+        assert!(bind(CALL, true, false).is_err());
+        Ok(())
+    }
+}

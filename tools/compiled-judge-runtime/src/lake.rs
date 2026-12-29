@@ -6,6 +6,7 @@ mod cache;
 mod command;
 mod dependencies;
 mod donor;
+mod guard;
 mod pins;
 mod policy;
 mod process;
@@ -34,10 +35,8 @@ use std::{
 
 #[cfg(not(verus_keep_ghost))]
 fn lake_guard_path(physical: &Path, guards: &Path) -> io::Result<PathBuf> {
-    use sha2::{Digest, Sha256};
     fs::create_dir_all(guards)?;
-    let key = Sha256::digest(physical.as_os_str().as_bytes());
-    Ok(guards.join(format!("{key:x}.lock")))
+    Ok(guard::path(physical, guards))
 }
 
 #[cfg(not(verus_keep_ghost))]

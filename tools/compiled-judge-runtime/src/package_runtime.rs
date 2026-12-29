@@ -7,30 +7,13 @@ enum Issuer {
     Runtime,
     Restore,
     Profiles,
+    Preparation,
     Reject,
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == (arg@ == spelling@)))]
-fn same_bytes(arg: &[u8], spelling: &[u8]) -> bool {
-    if arg.len() != spelling.len() {
-        return false;
-    }
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= arg.len(), spelling.len() == arg.len(),
-            forall|j: int| 0 <= j < i ==> #[trigger] arg@[j] == spelling@[j],
-        decreases arg.len() - i,
-    ))]
-    while i < arg.len() {
-        if arg[i] != spelling[i] {
-            return false;
-        }
-        i += 1;
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(arg@ =~= spelling@); }
-    true
-}
+#[path = "byte_match.rs"]
+mod byte_match;
+use self::byte_match::same_bytes;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (regular && !seen && mode == 0o755u32 && actual@ == expected@),
@@ -47,10 +30,12 @@ fn launcher_matches(regular: bool, seen: bool, mode: u32, actual: &[u8], expecte
             || platform.spec_bytes() == "macos-aarch64".spec_bytes();
         let restore = prefix matches Some(s) && s.spec_bytes() == "restore633".spec_bytes();
         let profiles = prefix matches Some(s) && s.spec_bytes() == "profiles".spec_bytes();
+        let preparation = prefix matches Some(s) && s.spec_bytes() == "preparation".spec_bytes();
         (selected is Runtime) == (supported && (prefix is None))
         && (selected is Restore) == (supported && restore)
         && (selected is Profiles) == (supported && profiles)
-        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles))
+        && (selected is Preparation) == (supported && preparation)
+        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles && !preparation))
     }),
 ))]
 fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
@@ -58,6 +43,9 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
     proof! {
         reveal_strlit("restore633");
         reveal_strlit("profiles");
+        reveal_strlit("preparation");
+        assert("preparation".is_ascii());
+        vstd::string::is_ascii_spec_bytes("preparation");
         assert("restore633".is_ascii());
         assert("profiles".is_ascii());
         vstd::string::is_ascii_spec_bytes("restore633");
@@ -74,6 +62,7 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
         None => Issuer::Runtime,
         Some(kind) if same_bytes(kind.as_bytes(), "restore633".as_bytes()) => Issuer::Restore,
         Some(kind) if same_bytes(kind.as_bytes(), "profiles".as_bytes()) => Issuer::Profiles,
+        Some(kind) if same_bytes(kind.as_bytes(), "preparation".as_bytes()) => Issuer::Preparation,
         _ => Issuer::Reject,
     }
 }
@@ -113,6 +102,10 @@ fn yaml_dependencies(engine: bool, runtime: bool, lock: bool) -> bool {
     engine && runtime && lock
 }
 
+#[cfg(not(verus_keep_ghost))]
+mod cache_package;
+#[cfg(not(verus_keep_ghost))]
+mod cache_profile;
 #[cfg(not(verus_keep_ghost))]
 mod issued_inputs;
 #[cfg(not(verus_keep_ghost))]
@@ -599,6 +592,14 @@ mod native {
         let (mode, platform) = select(raw);
         let restore = match mode {
             Issuer::Reject => return Err("missing or invalid TRURETURING_RUNTIME_ISSUER".into()),
+            Issuer::Preparation => {
+                return crate::cache_package::assemble(
+                    issued_dir,
+                    runtime,
+                    &std::path::absolute(output)?,
+                    platform,
+                );
+            }
             Issuer::Profiles => {
                 return crate::profile_package::assemble(
                     issued_dir,
@@ -660,10 +661,10 @@ mod native {
 
     const USAGE: &str = "usage: package-runtime [-h] issued_dir runtime_or_profiles output";
     const HELP: &str =
-        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, restore633/PLATFORM or profiles/PLATFORM.
+        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, restore633/PLATFORM, profiles/PLATFORM or preparation/PLATFORM.
 PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
 
-  issued_dir           directory containing pinned Lean and Scribe archives
+  issued_dir           directory containing pinned inputs for the selected issuer
   runtime_or_profiles  native launcher or, for profiles, original archive directory
   output               new archive or profile directory under an existing parent";
 
@@ -816,6 +817,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                     ("", Issuer::Runtime),
                     ("restore633/", Issuer::Restore),
                     ("profiles/", Issuer::Profiles),
+                    ("preparation/", Issuer::Preparation),
                 ] {
                     let value = format!("{prefix}{platform}");
                     assert_eq!(select(Some(value.as_ref())), (mode, platform));
@@ -841,6 +843,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 Some(OsStr::new("restore633/windows")),
                 Some(OsStr::new("profiles/../macos-aarch64")),
                 Some(OsStr::new("profiles/restore633/macos-aarch64")),
+                Some(OsStr::new("preparation/windows")),
                 Some(OsStr::new("other/linux-x86_64")),
             ] {
                 let err = assemble(raw, &missing, &missing, &output).unwrap_err();

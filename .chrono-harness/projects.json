@@ -340,6 +340,41 @@
             "--test",
             "activation"
           ]
+        },
+        "preparation": {
+          "operation": "verify.cache-prepare",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.cache-prepare.rlib,dep-info={operation_state}/verify.cache-prepare.rlib.d",
+            "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
+            "-o",
+            "{operation_state}/verify.cache-prepare.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.04.24.f8e1704",
+            "commit": "f8e17045c4ac17a02e566b8997070f2eecc255be"
+          }
+        },
+        "cache_inputs": {
+          "operation": "test.cache-prepare",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "tools/compiled-judge-runtime/cache-prepare/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiled-judge-runtime/cache-prepare"
+          ]
         }
       }
     },

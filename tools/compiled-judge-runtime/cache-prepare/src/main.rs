@@ -311,7 +311,7 @@ mod native {
             }
             argv[0] = lake;
         }
-        crate::lake::prebuilt::scoped(&root, &argv, crate::dispatch::forward_group, || {
+        crate::lake::scoped::run(&root, &argv, crate::dispatch::forward_group, || {
             crate::sparse::matches_plan(&root, &plan, command)
         })
     }

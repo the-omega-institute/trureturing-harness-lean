@@ -39,7 +39,7 @@ use admission::Admission;
 use std::io::Write;
 
 #[cfg(not(verus_keep_ghost))]
-fn local(cmd: &mut Command) -> &mut Command {
+pub(super) fn local(cmd: &mut Command) -> &mut Command {
     cmd.env_remove("LAKE_ARTIFACT_CACHE")
         .env("LAKE_NO_CACHE", "true")
         .env("MATHLIB_NO_CACHE_ON_UPDATE", "1")
@@ -130,13 +130,7 @@ fn validate(admission: &Admission) -> Result<()> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn invocation(
-    root: &Path,
-    exe: &Path,
-    view: Option<&Path>,
-    args: &[OsString],
-    wrap: bool,
-) -> Command {
+fn invocation(root: &Path, exe: &Path, view: &Path, args: &[OsString], wrap: bool) -> Command {
     let mut cmd = if wrap {
         let mut budget = command("python3");
         budget
@@ -148,9 +142,7 @@ fn invocation(
         command(exe)
     };
     local(&mut cmd).current_dir(root);
-    if let Some(dir) = view {
-        cmd.arg("prebuilt-workspace").arg(dir);
-    }
+    cmd.arg("prebuilt-workspace").arg(view);
     cmd.args(args);
     cmd
 }
@@ -198,54 +190,11 @@ pub(crate) fn run(
         eprintln!("{error}");
         return Ok(2);
     }
-    in_view(root, |view| invoke(root, exe, Some(view), args, forward))
+    in_view(root, |view| invoke(root, exe, view, args, forward))
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn scoped(
-    root: &Path,
-    args: &[OsString],
-    forward: fn(i32) -> io::Result<()>,
-    check_plan: impl FnOnce() -> Result<bool>,
-) -> Result<u8> {
-    let admission = match admission::enter(root) {
-        Ok(owner) => owner,
-        Err(failure) => {
-            io::stderr().write_all(&failure.render(root)?)?;
-            return Ok(2);
-        }
-    };
-    // Recheck the selected group and input table while the physical writer
-    // is held, before retiring anything or materializing dependencies.
-    if !check_plan()? {
-        return Err("scoped command differs from the selected preparation plan".into());
-    }
-    let state = cache::State::inspect(admission.owned_lake()?);
-    let mut receipt = receipt::Receipt::new("ready", root, Some(&admission.pins.identity));
-    receipt.method = "lake-local";
-    receipt.archive_status = "skipped";
-    receipt.archive_skip_reason = Some("scoped build");
-    writer::admitted(&admission, state, receipt, false, |bytes| {
-        io::stdout().write_all(bytes)?;
-        io::stdout().flush()?;
-        use std::os::unix::process::CommandExt;
-        let wrap = budgeted();
-        let (program, tail) = args.split_first().ok_or("missing scoped command")?;
-        let mut cmd = invocation(root, Path::new(program), None, tail, wrap);
-        cmd.env_remove(CANCEL).process_group(0);
-        command::guarded(
-            &mut cmd,
-            dependencies::fetch_budget(),
-            command::Control::Scoped {
-                timed: wrap,
-                send: forward,
-            },
-        )
-    })
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn budgeted() -> bool {
+pub(super) fn budgeted() -> bool {
     compute(
         env::var_os("STRATALINT_CI_COMPUTE_BUDGET").is_some_and(|s| !s.is_empty()),
         env::var_os("STRATALINT_CI_COMPUTE_ACTIVE").as_deref() == Some(OsStr::new("1")),
@@ -256,7 +205,7 @@ fn budgeted() -> bool {
 fn invoke(
     root: &Path,
     exe: &Path,
-    view: Option<&Path>,
+    view: &Path,
     args: &[OsString],
     forward: fn(u32, Option<&File>) -> io::Result<()>,
 ) -> Result<u8> {
@@ -332,7 +281,7 @@ mod tests {
             let cmd = invocation(
                 root,
                 &exe,
-                Some(Path::new("/private view")),
+                Path::new("/private view"),
                 &["one target".into()],
                 compute(budget, active),
             );

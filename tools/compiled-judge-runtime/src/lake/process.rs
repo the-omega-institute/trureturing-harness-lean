@@ -149,16 +149,6 @@ fn stop_tree(root: i32) {
     }
 }
 
-// The active budget wrapper has one subprocess, GNU timeout. Only use
-// its group after it has left the wrapper's group and parentage is confirmed.
-#[cfg(not(verus_keep_ghost))]
-pub(super) fn timer_group(wrapper: i32) -> Option<i32> {
-    children(wrapper).into_iter().find(|&pid| {
-        // SAFETY: getpgid performs a read-only process lookup.
-        pid > 1 && unsafe { libc::getpgid(pid) } == pid && parent_of(pid) == Some(wrapper)
-    })
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn stop_remaining(group: i32) -> io::Result<()> {
     // The direct command may exit before a descendant that closed its pipes.

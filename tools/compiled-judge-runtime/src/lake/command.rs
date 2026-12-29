@@ -121,19 +121,10 @@ fn execute(
             let mut pending = 2;
             let mut complete = [false; 2];
             let mut exited = None;
-            let mut group = None;
+            // A scoped command or its timeout is the group leader from
+            // spawn. The reader never needs to discover a transient child.
+            let mut group = matches!(control, Control::Scoped { .. }).then_some(pid as i32);
             let failure = loop {
-                // While a timed command runs, the timer owns the process
-                // group. Learn it even without an external interruption.
-                if let Control::Scoped { timed, .. } = control {
-                    if group.is_none() && exited.is_none() {
-                        group = if timed {
-                            process::timer_group(pid as i32)
-                        } else {
-                            Some(pid as i32)
-                        };
-                    }
-                }
                 if exited.is_none() && (pending == 0 || matches!(control, Control::Scoped { .. })) {
                     exited = process.status()?;
                     if exited.is_some() {
@@ -144,6 +135,14 @@ fn execute(
                 }
                 if let Some(status) = exited {
                     if pending == 0 {
+                        if let Control::Scoped { timed: true, .. } = control {
+                            use std::os::unix::process::ExitStatusExt;
+                            if let Some(signal) = status.signal() {
+                                // The previous budget owner returned subprocess's
+                                // negative signal as an unsigned process status.
+                                return Ok((-signal) as u8);
+                            }
+                        }
                         return Ok(exit_status(status));
                     }
                 } else {

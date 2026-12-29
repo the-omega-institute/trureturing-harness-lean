@@ -31,7 +31,7 @@ pub(super) fn run(root: &Path, argv: &[OsString], receipt: &[u8], budget: Durati
         out.write_all(receipt)?;
         out.flush()?;
         let mut cmd = invocation(root, argv)?;
-        execute(&mut cmd, budget, &mut out, &mut err)
+        execute(&mut cmd, budget, &mut out, &mut err, None)
     })();
     match result {
         Ok(code) => code,
@@ -61,11 +61,27 @@ fn invocation(root: &Path, argv: &[OsString]) -> io::Result<Command> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(super) fn guarded(
+    cmd: &mut Command,
+    budget: Duration,
+    forward: &dyn Fn(u32) -> io::Result<()>,
+) -> Result<u8> {
+    Ok(execute(
+        cmd,
+        budget,
+        &mut Console(io::stdout()),
+        &mut Console(io::stderr()),
+        Some(forward),
+    )?)
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn execute(
     cmd: &mut Command,
     budget: Duration,
     out: &mut (impl Write + Send),
     err: &mut (impl Write + Send),
+    forward: Option<&dyn Fn(u32) -> io::Result<()>>,
 ) -> io::Result<u8> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "Report writer interrupted");
     if process::signal_exit().is_some() {
@@ -80,6 +96,7 @@ fn execute(
     let deadline = Instant::now() + budget;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
+    let pid = child.id();
     let mut process = process::Validator::new(child);
     let stop = AtomicBool::new(false);
     let counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -103,7 +120,13 @@ fn execute(
                         return Ok(exit_status(status));
                     }
                 }
-                if process::signal_exit().is_some() {
+                // Forward cancellation until the prebuilt callback exits.
+                // Its reader then removes the private view under the writer lock.
+                if let Some(send) = forward {
+                    if let Err(error) = send(pid) {
+                        break error;
+                    }
+                } else if process::signal_exit().is_some() {
                     break interrupted();
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());

@@ -54,7 +54,7 @@ pub(super) fn run(root: &Path, program: &str, args: &[&str], budget: Duration) -
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn checkout(root: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn checkout(root: &Path, name: &str) -> Result<PathBuf> {
     let packages = root.join(".lake/packages");
     let dir = packages.join(name);
     if packages.is_symlink() || dir.is_symlink() {
@@ -123,12 +123,17 @@ pub(super) fn omega(root: &Path, revision: &str, invoke: Runner) -> Result<()> {
     if inspect_omega(root, revision, invoke)? {
         return Ok(());
     }
+    Err(omega_mismatch(root, revision))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn omega_mismatch(root: &Path, revision: &str) -> Box<dyn std::error::Error> {
     let reason = if root.join(".lake/packages").join(OMEGA).is_dir() {
         format!("Pinned Git dependency {OMEGA} is not checked out at {revision}")
     } else {
         format!("Missing pinned Git dependency {OMEGA} at {revision}")
     };
-    Err(format!("{reason}. Run make lean-report-prepare for the selected scope.").into())
+    format!("{reason}. Run make lean-report-prepare for the selected scope.").into()
 }
 
 // The Report launcher passes no --prebuilt. The inventory checks the resolved
@@ -157,11 +162,26 @@ pub(super) fn interface(root: &Path, revision: &str, invoke: Runner) -> Result<(
             .into());
         }
     }
-    let program = env::var("TRURETURING_INTERFACE_INVENTORY")
+    let program = inventory_program();
+    inventory(root, revision, &program, command(&program).arg(root))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn inventory_program() -> String {
+    env::var("TRURETURING_INTERFACE_INVENTORY")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "trureturing-interface-inventory".into());
-    let bytes = reg::output(root, &program, command(&program).arg(root))
+        .unwrap_or_else(|| "trureturing-interface-inventory".into())
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn inventory(
+    root: &Path,
+    revision: &str,
+    program: &str,
+    cmd: &mut Command,
+) -> Result<()> {
+    let bytes = reg::output(root, program, cmd)
         .map_err(|e| format!("Reg interface inventory failed: {e}"))?;
     let manifest: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Reg interface inventory failed: {e}"))?;

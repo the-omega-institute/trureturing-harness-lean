@@ -48,7 +48,7 @@ fn accept(regenerate: bool, count: usize, full: bool, sparse: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{run, targets};
+pub(crate) use native::{private, run, targets};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -69,7 +69,6 @@ mod native {
         },
         path::{Path, PathBuf},
     };
-    use tempfile::TempDir;
 
     pub(crate) fn targets(regenerate: bool, args: &[OsString]) -> bool {
         accept(
@@ -188,18 +187,31 @@ mod native {
         Ok(())
     }
 
-    fn workspace(root: &Path) -> Result<TempDir> {
+    pub(crate) fn private(root: &Path, view: &Path) -> Result<bool> {
+        if view.parent() != Some(root.join("tools").as_path())
+            || !view
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b".report-workspace-"))
+        {
+            return Ok(false);
+        }
+        let metadata = fs::symlink_metadata(view)?;
+        Ok(metadata.is_dir()
+            && metadata.permissions().mode() & 0o077 == 0
+            && view.canonicalize()? == view)
+    }
+
+    fn workspace(root: &Path, view: &Path) -> Result<()> {
         let tools = root.join("tools");
         let host = tools.join("lean-inspector-reg");
         if host.canonicalize()? != host {
             return Err("expected the report Lake workspace".into());
         }
-        let view = tempfile::Builder::new()
-            .prefix(".report-workspace-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&tools)?;
-        project(&host, view.path(), ".lake")?;
-        let cache = view.path().join(".lake");
+        if !private(root, view)? || fs::read_dir(view)?.next().is_some() {
+            return Err("expected an empty private Report workspace".into());
+        }
+        project(&host, view, ".lake")?;
+        let cache = view.join(".lake");
         fs::create_dir(&cache)?;
         let original = host.join(".lake");
         if observed(&original, fs::metadata(&original))?.is_some_and(|f| f.is_dir()) {
@@ -236,27 +248,27 @@ mod native {
                 protect(&saved, &slot, name)?;
             }
         }
-        Ok(view)
+        Ok(())
     }
 
-    pub(crate) fn run(root: &Path, invoke: impl FnOnce(&Path) -> Result<u8>) -> Result<u8> {
+    pub(crate) fn run(
+        root: &Path,
+        view: &Path,
+        invoke: impl FnOnce(&Path) -> Result<u8>,
+    ) -> Result<u8> {
         let log = env::var_os("STRATALINT_INSPECTOR_PHASES");
         let emit = |state| phase("native-prebuilt-workspace", log.as_deref(), state);
         emit(None);
-        let result = workspace(root).and_then(|view| {
+        let result = workspace(root, view).and_then(|()| {
             let status = match crate::interrupt::signal_exit() {
                 Some(code) => Ok(code),
-                None => invoke(view.path()),
+                None => invoke(view),
             };
             if matches!(status, Ok(code) if code != 0) {
                 eprintln!(concat!(
                     "For missing or stale Lake configurations, run make ",
                     "lean-report-prepare with the same LEAN_TARGETS or FULL_BUILD=1."
                 ));
-            }
-            let cleanup = view.close();
-            if matches!(status, Ok(0)) {
-                cleanup?;
             }
             status
         });
@@ -267,6 +279,34 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn run(root: &Path, invoke: impl FnOnce(&Path) -> Result<u8>) -> Result<u8> {
+            crate::lake::prebuilt::in_view(root, |view| super::run(root, view, invoke))
+        }
+
+        #[test]
+        fn callback_cannot_project_into_existing_or_linked_directories() -> Result<()> {
+            let fixture = tempfile::tempdir()?;
+            let root = fixture.path().canonicalize()?;
+            let tools = root.join("tools");
+            let host = tools.join("lean-inspector-reg");
+            fs::create_dir_all(&host)?;
+            fs::write(host.join("lake-manifest.json"), r#"{"packages":[]}"#)?;
+            crate::lake::prebuilt::in_view(&root, |view| {
+                let alias = tools.join(".report-workspace-alias");
+                symlink(view, &alias)?;
+                assert!(!private(&root, &alias)?);
+                assert!(!private(&root, &host)?);
+                fs::write(view.join("other"), "untouched")?;
+                assert!(workspace(&root, view).is_err());
+                assert_eq!(fs::read(view.join("other"))?, b"untouched");
+                assert_eq!(fs::read_dir(view)?.count(), 1);
+                Ok(247)
+            })
+            .map(|code| assert_eq!(code, 247))?;
+            assert_eq!(fs::read_dir(&tools)?.count(), 2);
+            Ok(())
+        }
 
         #[test]
         fn private_request_only_runs_the_selected_report_build() {

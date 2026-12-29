@@ -81,9 +81,8 @@ impl Admission {
         Ok(())
     }
 
-    pub(super) fn materialize(&self) -> Result<()> {
+    pub(super) fn omega_pin(&self) -> Result<Option<&str>> {
         use crate::lake::policy::{report_omega, OmegaSelection};
-        use dependencies::{interface, omega, run};
         let workspace = self.workspace.as_ref();
         let selected = workspace.and_then(|pins| pins.omega.as_deref());
         let pin = self.pins.omega_revision();
@@ -91,12 +90,24 @@ impl Admission {
         match report_omega(workspace.is_some(), selected.is_some(), pin.is_some()) {
             OmegaSelection::Overrides => {
                 self.pins.check_overrides(root)?;
-                omega(root, pin.expect("root revision"), run)?;
+                Ok(pin)
             }
-            OmegaSelection::Workspace => omega(root, selected.expect("workspace revision"), run)?,
-            OmegaSelection::Absent => (),
+            OmegaSelection::Workspace => Ok(selected),
+            OmegaSelection::Absent => Ok(None),
         }
-        if let Some(revision) = workspace.and_then(|pins| pins.interface.as_deref()) {
+    }
+
+    pub(super) fn materialize(&self) -> Result<()> {
+        use dependencies::{interface, omega, run};
+        let root = self.root();
+        if let Some(revision) = self.omega_pin()? {
+            omega(root, revision, run)?;
+        }
+        if let Some(revision) = self
+            .workspace
+            .as_ref()
+            .and_then(|pins| pins.interface.as_deref())
+        {
             interface(root, revision, run)?;
         }
         Ok(())

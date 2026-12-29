@@ -147,7 +147,7 @@ fn policy(phase: Phase, skip: bool) -> (bool, bool, bool) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{foreground, logged, supervise, Reader, Task};
+pub(crate) use native::{foreground, forward, logged, supervise, Reader, Relay, Task};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -277,20 +277,76 @@ mod native {
                 });
             }
         };
-        Ok(exit_status(supervise(child)?))
+        Ok(exit_status(supervise(child, None)?))
     }
 
-    pub(crate) fn supervise(mut child: Child) -> io::Result<ExitStatus> {
-        loop {
-            let pending = PENDING.swap(0, Ordering::Relaxed);
-            for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
-                if pending & flag != 0 {
+    pub(crate) fn forward(pid: u32, relay: Option<&File>) -> io::Result<()> {
+        let pending = PENDING.swap(0, Ordering::Relaxed);
+        for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
+            if pending & flag != 0 {
+                if let Some(mut file) = relay {
+                    file.write_all(&[flag])?;
+                } else {
                     // SAFETY: this is our own, still unreaped direct child.
                     unsafe {
-                        libc::kill(child.id() as libc::pid_t, signal);
+                        libc::kill(pid as libc::pid_t, signal);
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) struct Relay(File);
+
+    impl Relay {
+        pub(crate) fn open(path: &OsStr) -> io::Result<Self> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("expected a regular cancellation file"));
+            }
+            Ok(Self(file))
+        }
+
+        // Read only new requests. Keep polling after INT, including while
+        // waiting for a Lake process which chose to ignore it.
+        fn next(&mut self) -> io::Result<Option<i32>> {
+            let mut request = [0];
+            match self.0.read(&mut request)? {
+                0 => Ok(None),
+                _ => match request[0] {
+                    INT => Ok(Some(libc::SIGINT)),
+                    TERM => Ok(Some(libc::SIGTERM)),
+                    _ => Err(io::Error::other("invalid cancellation request")),
+                },
+            }
+        }
+
+        pub(crate) fn poll(&mut self) -> io::Result<()> {
+            if let Some(signal) = self.next()? {
+                notify(signal);
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) fn supervise(
+        mut child: Child,
+        mut relay: Option<&mut Relay>,
+    ) -> io::Result<ExitStatus> {
+        loop {
+            if let Some(channel) = &mut relay {
+                if let Err(error) = channel.poll() {
+                    // Do not release either lock with an uncollected child.
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(error);
+                }
+            }
+            forward(child.id(), None)?;
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
@@ -355,22 +411,36 @@ mod native {
                 None
             };
 
-            let mut cmd = child(self.driver, root, self.install, "dotnet");
+            let mut cmd = child(
+                self.driver,
+                root,
+                self.install,
+                if donor {
+                    OsStr::new("dotnet")
+                } else {
+                    self.driver.get_program()
+                },
+            );
             crate::reader_git::reader_git(&mut cmd, root, root, true)?;
             if !crate::ordinary::reader(self.producer.is_absolute(), self.producer.is_file()) {
                 return Err("candidate producer DLL is absent".into());
             }
-            cmd.env("FULL_BUILD", if full { "1" } else { "0" })
-                .arg(self.producer)
-                .arg("with-cache-reader");
-            if donor {
-                if let Some(path) =
-                    env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
-                {
-                    cmd.arg("--donor-repository").arg(path);
-                }
-            } else {
-                cmd.arg("--prebuilt");
+            cmd.env("FULL_BUILD", if full { "1" } else { "0" });
+            if !donor {
+                // Run admission with the exact Git adapter and installed Reg tools
+                // selected above. The callback can only build fixed Report targets.
+                cmd.env("GIT_NO_LAZY_FETCH", "1")
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .args(self.driver.get_args())
+                    .stdout(out.try_clone()?)
+                    .stderr(err.try_clone()?);
+                return wait(&mut cmd, err);
+            }
+            cmd.arg(self.producer).arg("with-cache-reader");
+            if let Some(path) =
+                env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
+            {
+                cmd.arg("--donor-repository").arg(path);
             }
             cmd.arg("--");
             match task {
@@ -440,9 +510,7 @@ mod native {
                         .arg(root.join("tools/lean-inspector/build_inputs.py"))
                         .args(["compile-scope-with-writer", "--targets", roots]);
                 }
-                Task::Prebuilt => {
-                    cmd.args(self.driver.get_args());
-                }
+                Task::Prebuilt => unreachable!("dispatched before managed readers"),
             }
             if let Some(build) = &guard {
                 inherit_guard(&mut cmd, build);
@@ -450,6 +518,25 @@ mod native {
             cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
             wait(&mut cmd, err)
         }
+    }
+
+    #[test]
+    fn budget_relay_handles_late_term_and_rejects_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut file = tempfile::NamedTempFile::new_in(dir.path())?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(file.path(), &link)?;
+        assert!(Relay::open(link.as_os_str()).is_err());
+        assert!(Relay::open(dir.path().as_os_str()).is_err());
+        let mut relay = Relay::open(file.path().as_os_str())?;
+        assert_eq!(relay.next()?, None);
+        file.write_all(&[INT])?;
+        assert_eq!(relay.next()?, Some(libc::SIGINT));
+        assert_eq!(relay.next()?, None);
+        file.write_all(&[TERM, 0])?;
+        assert_eq!(relay.next()?, Some(libc::SIGTERM));
+        assert!(relay.next().is_err());
+        Ok(())
     }
 
     #[test]

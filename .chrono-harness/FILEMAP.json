@@ -6434,6 +6434,14 @@
         {
           "kind": "compile",
           "to": "file:tools/compiled-judge-runtime/src/inspector_origin.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/layer.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/layer_build.rs"
         }
       ],
       "verification": {
@@ -9739,6 +9747,84 @@
       }
     },
     {
+      "path": "compiler-cache/src/layer.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/layer_build.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_bytes.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/unique_json.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/layer_build.rs",
+      "owner": "compiler-cache-publication",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/layer.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/progress.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_bytes.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/observer_io.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/src/progress.rs",
       "owner": "compiler-cache-publication",
       "surface": "product",
@@ -10576,6 +10662,76 @@
       }
     },
     {
+      "path": "compiler-cache/tests/fixtures/layer_commands.rs",
+      "owner": "compiler-cache-fixtures",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/package_commands.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/package_replays.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/tests/fixtures/layer_replay.rs",
+      "owner": "compiler-cache-fixtures",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/layer_commands.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/package_replays.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/tests/fixtures/package_commands.rs",
       "owner": "compiler-cache-fixtures",
       "surface": "test",
@@ -10596,6 +10752,10 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/layer_commands.rs"
         }
       ],
       "verification": {
@@ -10869,6 +11029,14 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/layer_commands.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/fixtures/layer_replay.rs"
         }
       ],
       "verification": {

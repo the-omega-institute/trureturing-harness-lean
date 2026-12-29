@@ -8,9 +8,11 @@ mod operation_budget;
 
 #[cfg(verus_keep_ghost)]
 #[verifier::external]
-fn publication_sources() -> [&'static [u8]; 4] {
+fn publication_sources() -> [&'static [u8]; 6] {
     [
         include_bytes!("catalog/replay.rs"),
+        include_bytes!("fixtures/layer_commands.rs"),
+        include_bytes!("fixtures/layer_replay.rs"),
         include_bytes!("fixtures/package_commands.rs"),
         include_bytes!("fixtures/pin_commands.rs"),
         include_bytes!("fixtures/report_follow.rs"),
@@ -20,6 +22,10 @@ fn publication_sources() -> [&'static [u8]; 4] {
 #[cfg(not(verus_keep_ghost))]
 #[path = "catalog/replay.rs"]
 mod catalog;
+
+#[cfg(not(verus_keep_ghost))]
+#[path = "fixtures/layer_replay.rs"]
+mod layer_replay;
 
 #[cfg_attr(verus_keep_ghost, verifier::external)]
 fn sparse_drivers() -> [(&'static str, &'static [u8]); 2] {
@@ -645,6 +651,15 @@ mod installed {
             &source,
             saved,
             &["already_published=true", &format!("cache_source={source}")],
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the installed compiler and staged replay commands"]
+    fn layer_action() {
+        layer_replay::run(
+            std::path::Path::new(&publication()),
+            std::path::Path::new(&env::var_os("REPLAY_COMMANDS").expect("set REPLAY_COMMANDS")),
         );
     }
 

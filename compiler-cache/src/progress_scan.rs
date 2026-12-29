@@ -61,8 +61,8 @@ pub(crate) mod runtime {
     fn walk(
         dir: &File,
         subdir: &str,
-        visit: &mut impl FnMut(&File, &str, &str, Version) -> Result<bool>,
-    ) -> Result<bool> {
+        visit: &mut impl FnMut(&File, &str, &str, Version) -> Result<()>,
+    ) -> Result<()> {
         for entry in Dir::read_from(dir)? {
             let entry = entry?;
             let name = entry.file_name().to_str()?;
@@ -82,22 +82,18 @@ pub(crate) mod runtime {
                     let Some(child) = directory(dir, Path::new(name))? else {
                         continue;
                     };
-                    if walk(&child, &format!("{subdir}{name}/"), visit)? {
-                        return Ok(true);
-                    }
+                    walk(&child, &format!("{subdir}{name}/"), visit)?;
                 }
                 FileType::RegularFile if name.ends_with(".trace") => {
-                    if visit(dir, subdir, name, version(&info)?)? {
-                        return Ok(true);
-                    }
+                    visit(dir, subdir, name, version(&info)?)?;
                 }
                 _ => {}
             }
         }
-        Ok(false)
+        Ok(())
     }
 
-    fn traces(build: &Path, mut visit: impl FnMut(Trace<'_>) -> Result<bool>) -> Result<()> {
+    fn traces(build: &Path, mut visit: impl FnMut(Trace<'_>) -> Result<()>) -> Result<()> {
         let Some(root) = directory(&File::open(".")?, build)? else {
             return Ok(());
         };
@@ -109,7 +105,7 @@ pub(crate) mod runtime {
                 let Some(dir) = directory(&package, Path::new(tree))? else {
                     continue;
                 };
-                if walk(&dir, "", &mut |parent, subdir, name, current| {
+                walk(&dir, "", &mut |parent, subdir, name, current| {
                     visit(Trace {
                         package: &package,
                         base,
@@ -119,9 +115,7 @@ pub(crate) mod runtime {
                         name,
                         current,
                     })
-                })? {
-                    return Ok(());
-                }
+                })?;
             }
         }
         Ok(())
@@ -131,7 +125,7 @@ pub(crate) mod runtime {
         let mut before = Map::new();
         traces(build, |trace| {
             before.insert(trace.path(trace.tree, trace.name), json!(trace.current));
-            Ok(false)
+            Ok(())
         })?;
         Ok(Value::Object(before))
     }
@@ -255,7 +249,7 @@ pub(crate) mod runtime {
         Ok(Some(times))
     }
 
-    pub(crate) fn select(build: &Path, before: &Value, probe: bool) -> Result<(u64, Vec<String>)> {
+    pub(crate) fn select(build: &Path, before: &Value) -> Result<(u64, Vec<String>)> {
         let before = before
             .as_object()
             .ok_or("invalid compiler progress baseline")?;
@@ -266,10 +260,10 @@ pub(crate) mod runtime {
             let previous =
                 Option::<Version>::deserialize(before.get(&path).unwrap_or(&Value::Null));
             if matches!(&previous, Ok(Some(old)) if *old == trace.current) {
-                return Ok(false);
+                return Ok(());
             }
             let Some(times) = group(&trace)? else {
-                return Ok(false);
+                return Ok(());
             };
             // Only a valid observation consumes the previous version.
             let newest = times.values().copied().max().unwrap_or(i64::MIN);
@@ -279,11 +273,11 @@ pub(crate) mod runtime {
                 newest,
                 trace.current.2,
             ) {
-                return Ok(false);
+                return Ok(());
             }
             groups += 1;
             paths.extend(times.into_keys());
-            Ok(probe)
+            Ok(())
         })?;
         Ok((groups, paths.into_iter().collect()))
     }
@@ -340,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_is_metadata_only_and_probe_stops_at_first_complete_group() {
+    fn mark_is_metadata_only_and_save_checks_every_changed_group() {
         let build = Build::new();
         assert_eq!(mark(&build.0.join("missing")).unwrap(), json!({}));
         let trace = "bin/lean-tool.trace";
@@ -353,7 +347,7 @@ mod tests {
         assert_eq!(before[trace][1], 10);
         assert_eq!(before[trace][2], 9_000_000_000i64);
         assert_eq!(
-            select(&build.0, &before, false).unwrap(),
+            select(&build.0, &before).unwrap(),
             (0, Vec::<String>::new())
         );
         build.product("bin/lean-tool");
@@ -361,14 +355,8 @@ mod tests {
         build.product("reg/ir/Main.c.o");
         build.trace("reg/ir/Main.c.o.trace", json!(HASH));
         before["reg/ir/Main.c.o.trace"] = json!("invalid version");
-        let (groups, paths) = select(&build.0, &before, true).unwrap();
-        assert_eq!(groups, 1);
-        assert_eq!(paths, ["bin/lean-tool", "bin/lean-tool.hash", trace]);
-        assert!(select(&build.0, &before, false).is_err());
-        assert_eq!(
-            select(&build.0, &mark(&build.0).unwrap(), true).unwrap().0,
-            0
-        );
+        assert!(select(&build.0, &before).is_err());
+        assert_eq!(select(&build.0, &mark(&build.0).unwrap()).unwrap().0, 0);
     }
 
     #[test]
@@ -406,9 +394,9 @@ mod tests {
         build.trace(&format!("{stem}.trace"), outputs);
         build.trace(&format!("{ir}.c.trace"), json!(HASH));
         expected.sort();
-        assert_eq!(select(&build.0, &json!({}), false).unwrap(), (2, expected));
+        assert_eq!(select(&build.0, &json!({})).unwrap(), (2, expected));
         build.write(&format!("{ir}.bc.hash"), HASH, 11);
-        assert_eq!(select(&build.0, &json!({}), false).unwrap().0, 1);
+        assert_eq!(select(&build.0, &json!({})).unwrap().0, 1);
     }
 
     #[test]
@@ -428,7 +416,7 @@ mod tests {
         build.trace(&trace, ordinary.clone());
         let mut before = json!({});
         before[&trace] = Value::Null;
-        assert_eq!(select(&build.0, &before, false).unwrap().0, 1);
+        assert_eq!(select(&build.0, &before).unwrap().0, 1);
         for (key, value) in [
             ("m", json!(true)),
             ("o", json!(format!("{HASH}.olean"))),
@@ -439,17 +427,17 @@ mod tests {
             let mut invalid = ordinary.clone();
             invalid[key] = value;
             build.trace(&trace, invalid);
-            assert_eq!(select(&build.0, &before, false).unwrap().0, 0, "{key}");
+            assert_eq!(select(&build.0, &before).unwrap().0, 0, "{key}");
         }
         let mut missing = ordinary.clone();
         missing.as_object_mut().unwrap().remove("c");
         build.trace(&trace, missing);
-        assert_eq!(select(&build.0, &before, false).unwrap().0, 0);
+        assert_eq!(select(&build.0, &before).unwrap().0, 0);
         build.trace(&trace, ordinary);
         let ir = build.0.join(base).join("ir/D5");
         fs::rename(&ir, build.0.join(base).join("saved")).unwrap();
         symlink("../saved", ir).unwrap();
-        assert_eq!(select(&build.0, &before, true).unwrap().0, 0);
+        assert_eq!(select(&build.0, &before).unwrap().0, 0);
     }
 
     #[test]
@@ -471,10 +459,7 @@ mod tests {
         let before = mark(&build.0).unwrap();
         assert_eq!(before.as_object().unwrap().len(), 4);
         let bad = json!({"bin/missing.trace":"not an observed group"});
-        assert_eq!(
-            select(&build.0, &bad, false).unwrap(),
-            (0, Vec::<String>::new())
-        );
+        assert_eq!(select(&build.0, &bad).unwrap(), (0, Vec::<String>::new()));
     }
 
     #[test]
@@ -483,7 +468,7 @@ mod tests {
         let trace = "lean-inspector/reg/bin/tool.trace";
         let product = "lean-inspector/reg/bin/tool";
         let hash = format!("{product}.hash");
-        let groups = || select(&build.0, &json!({}), false).unwrap().0;
+        let groups = || select(&build.0, &json!({})).unwrap().0;
         build.trace(trace, json!(HASH));
         build.write(product, "output", 10);
         assert_eq!(groups(), 0);

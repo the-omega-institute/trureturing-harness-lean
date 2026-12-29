@@ -148,9 +148,7 @@ fn writer_open_denied(permission_denied: bool, is_directory: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn access_denied(path: &Path) -> String {
-    format!("Access to the path '{}' is denied.", path.display())
-}
+pub(super) use super::guard::access_denied;
 
 #[cfg(not(verus_keep_ghost))]
 fn writer(lake: &Path, guards: &Path, pin: &str) -> std::result::Result<File, Failure> {
@@ -211,7 +209,10 @@ pub(super) fn acquire(
     if lake.is_symlink() {
         return Err(Failure::Symlink(pins.identity));
     }
-    let checkout = guard::checkout(root).map_err(|_| Failure::WriterBusy(pins.identity.clone()))?;
+    let checkout = guard::checkout(root).map_err(|failure| match failure {
+        guard::Failure::Busy(_contention) => Failure::WriterBusy(pins.identity.clone()),
+        guard::Failure::Failed(message) => Failure::Producer(message),
+    })?;
     let workspace = reg::check(root, config).map_err(|e| Failure::Workspace(e.to_string()))?;
     Ok(Admission {
         checkout,

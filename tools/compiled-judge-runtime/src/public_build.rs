@@ -470,8 +470,10 @@ mod native {
             return Err(format!("prepare Reg workspace: {status}").into());
         }
         let writer = writer(root)?;
-        let checkout = crate::guard::checkout(root)
-            .map_err(|e| format!("Lake output is busy or unavailable: {e}"))?;
+        let checkout = crate::guard::checkout(root).map_err(|failure| match failure {
+            crate::guard::Failure::Busy(e) => format!("Lake output is busy or unavailable: {e}"),
+            crate::guard::Failure::Failed(message) => message,
+        })?;
         let launch = |mut lake: Command| -> Result<u8> {
             if let Some(exit) = interrupt::signal_exit() {
                 return Ok(exit);

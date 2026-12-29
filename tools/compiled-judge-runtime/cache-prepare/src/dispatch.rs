@@ -162,7 +162,10 @@ mod native {
         ffi::{OsStr, OsString},
         fs::{self, File, OpenOptions, TryLockError},
         io::{self, Read, Seek, Write},
-        os::unix::{ffi::OsStringExt, fs::OpenOptionsExt},
+        os::unix::{
+            ffi::OsStringExt,
+            fs::{OpenOptionsExt, PermissionsExt},
+        },
         path::{Path, PathBuf},
         process::{Child, Command, ExitStatus},
         sync::atomic::{AtomicU8, Ordering},
@@ -483,7 +486,18 @@ mod native {
             };
 
             let mut cmd = child(self.driver, root, self.install, self.driver.get_program());
-            crate::reader_git::reader_git(&mut cmd, root, root, true)?;
+            // The child and its descendants use this exact package. Do not
+            // install a replacement at the worker's shared Git path.
+            let adapter = tempfile::Builder::new()
+                .prefix("lean-reader-bin-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let directory = adapter.path().canonicalize()?;
+            std::os::unix::fs::symlink(self.driver.get_program(), directory.join("git"))?;
+            crate::reader_git::reader_git(&mut cmd, root, &directory, true)?;
+            // A killed reader group cannot drop its private indexes. Keep
+            // them under the launcher's guard without redirecting TMPDIR.
+            cmd.env(crate::git::INDEX_ROOT, &directory);
             let _lake = selected_lake(&mut cmd, root)?;
             if !crate::ordinary::reader(self.producer.is_absolute(), self.producer.is_file()) {
                 return Err("candidate producer DLL is absent".into());

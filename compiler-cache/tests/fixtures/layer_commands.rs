@@ -19,7 +19,7 @@ fn var(key: &str) -> String {
 
 fn record(event: &str) {
     let mut file = fs::OpenOptions::new().append(true).open("events").unwrap();
-    writeln!(file, "{event}").unwrap();
+    file.write_all(format!("{event}\n").as_bytes()).unwrap();
 }
 
 fn seeds() -> Value {
@@ -120,7 +120,7 @@ fn transfer(from: &Path, to: &Path) {
 fn sdk(request: Value, case: &str) -> Value {
     let directory = Path::new(request["directory"].as_str().unwrap());
     assert!(directory.is_absolute());
-    if case == "products" {
+    if matches!(case, "products" | "duplicate") {
         let name = request["name"].as_str().unwrap();
         assert_eq!(directory, Path::new(&var("CURRENT_PRODUCT_DIR")).join(name));
         assert_eq!(
@@ -133,6 +133,7 @@ fn sdk(request: Value, case: &str) -> Value {
         }
         record(name);
         return match name {
+            "current-omega-product-11-0-1" if case == "duplicate" => json!({"id":70}),
             "current-omega-product-11-1-9" => json!({"error":"offline"}),
             "current-omega-product-11-10-1" => json!({"id":71}),
             "current-omega-product-11-2-0" => json!({"id":72}),
@@ -254,16 +255,33 @@ pub(super) fn run(name: &str, args: &[&str]) {
             record("node");
             let mut out = io::stdout().lock();
             let mut previous = None;
-            for line in io::stdin().lock().lines() {
-                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                if case != "products" {
+            for (seq, line) in (1u64..).zip(io::stdin().lock().lines()) {
+                let mut request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                assert_eq!(
+                    request.as_object_mut().unwrap().remove("seq"),
+                    Some(json!(seq))
+                );
+                if !matches!(case.as_str(), "products" | "duplicate") {
                     if let Some(ref path) = previous {
                         assert!(!Path::new(path).exists(), "previous transfer still staged");
                     }
                     previous = Some(request["directory"].as_str().unwrap().to_owned());
                 }
-                writeln!(out, "{}", sdk(request, &case)).unwrap();
-                out.flush().unwrap();
+                let mut reply = sdk(request, &case);
+                reply["seq"] = json!(if case == "wrong-seq" { seq + 1 } else { seq });
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                if case == "duplicate" && seq == 1 {
+                    bytes.extend_from_within(..);
+                }
+                if let Err(error) = out.write_all(&bytes).and_then(|_| out.flush()) {
+                    // The stale receipt can close the pipe before the second error is delivered.
+                    if case == "duplicate" && seq == 2 && error.kind() == io::ErrorKind::BrokenPipe
+                    {
+                        return;
+                    }
+                    panic!("cannot write SDK response {seq}: {error}");
+                }
             }
             record("eof");
         }

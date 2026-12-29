@@ -74,7 +74,7 @@ impl Replay {
         cmd
     }
 
-    fn check(&self, cmd: &mut Command, success: bool, expected: &str) -> String {
+    fn invoke(&self, cmd: &mut Command, success: bool) -> (String, String) {
         let path = self.0.join("events");
         fs::write(&path, "").unwrap();
         let out = output_until(cmd, Instant::now() + Duration::from_secs(30)).unwrap();
@@ -88,11 +88,16 @@ impl Replay {
         );
         assert!(success || !out.stderr.is_empty(), "{out:?}");
         let events = fs::read_to_string(path).unwrap();
-        assert_eq!(events, expected, "{out:?}");
         for entry in fs::read_dir(self.0.join("runner temp")).unwrap() {
             assert_eq!(entry.unwrap().file_name(), "lean-compile", "{out:?}");
         }
-        String::from_utf8(out.stdout).unwrap()
+        (String::from_utf8(out.stdout).unwrap(), events)
+    }
+
+    fn check(&self, cmd: &mut Command, success: bool, expected: &str) -> String {
+        let (stdout, events) = self.invoke(cmd, success);
+        assert_eq!(events, expected, "{stdout}");
+        stdout
     }
 
     fn reset_build(&self) {
@@ -160,6 +165,16 @@ fn checkpoint(f: &Replay, binary: &Path) {
         false,
         &download,
     );
+    assert!(!f.0.join(".lake/build/bin/tool-82").exists());
+
+    // Even a complete, matching archive cannot be restored on another request's receipt.
+    f.pages(json!([{"artifacts":[first,artifact(30,"2-10")]}]));
+    let (log, events) = f.invoke(&mut f.command(binary, "wrong-seq"), false);
+    assert_eq!(
+        events.strip_suffix("eof\n").unwrap_or(&events),
+        format!("{SETUP}node\ndownload 82\n")
+    );
+    assert!(!log.contains("LEAN_LAYER_PROGRESS restoring="));
     assert!(!f.0.join(".lake/build/bin/tool-82").exists());
 
     // Neither artifact ID nor page order agrees with numeric attempt and round.
@@ -239,6 +254,25 @@ fn products(f: &Replay, binary: &Path) {
     assert_eq!(
         fs::read_to_string(&output).unwrap(),
         format!("existing=yes\nprefix={prefix}\nbatches=[\"10-1\",\"2-0\"]\n")
+    );
+
+    // The first receipt is repeated before the second upload fails. Closing
+    // the broken session may race both the second request and the SDK's EOF.
+    let duplicate = f.0.join("duplicate");
+    fs::create_dir(&duplicate).unwrap();
+    stage(&duplicate, "0-1");
+    stage(&duplicate, "1-9");
+    fs::write(&output, "").unwrap();
+    let (_, events) = f.invoke(upload(&duplicate).env("LAYER_COMMANDS", "duplicate"), true);
+    let seen = events.strip_suffix("eof\n").unwrap_or(&events);
+    let first = format!("node\n{prefix}-0-1\n");
+    assert!(
+        seen == first || seen == format!("{first}{prefix}-1-9\n"),
+        "{events}"
+    );
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        format!("prefix={prefix}\nbatches=[\"0-1\"]\n")
     );
 
     // The first refusal consumes a slot. The 501st batch stays on the normal build.

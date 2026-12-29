@@ -269,7 +269,11 @@ names a numeric wave and batch. Each upload retains the manifest and compiler
 archive for one day. Only positive receipts enter the `batches` output.
 An unconfirmed batch stays on the normal Omega build path. The SDK receives
 one JSON request per line on stdin and returns one JSON response per line
-on stdout. It uses the job's artifact service and writes diagnostics to stderr.
+on stdout. Each request has a positive sequence number starting at one.
+The reply must echo that number before the publisher accepts an artifact ID
+or a digest result. A transfer has 900 seconds to complete. A broken stream
+ends the session and leaves any remaining products for the normal Omega
+build. The SDK uses the job's artifact service and writes diagnostics to stderr.
 
 Verus checks operation selection, numeric fields, stage admission, checkpoint
 order, result classification, timeout selection, upload count and receipt

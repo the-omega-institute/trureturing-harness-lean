@@ -73,9 +73,16 @@ fn downloaded(fields: usize, mismatch: Option<bool>) -> bool {
     fields == 1 && matches!(mismatch, Some(false))
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (requested != 0 && received == requested),
+))]
+fn acknowledged(requested: u64, received: u64) -> bool {
+    requested > 0 && requested == received
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Operation, confirmed, digits, downloaded, operation, upload_count};
+    use super::{Operation, acknowledged, confirmed, digits, downloaded, operation, upload_count};
     use crate::{layer_build, unique_json};
     use serde_json::{Value, json};
     use std::{
@@ -83,14 +90,75 @@ pub(crate) mod runtime {
         env,
         ffi::OsString,
         fs,
-        io::{BufRead, BufReader, Read, Write},
+        io::{self, BufRead, BufReader, Read, Write},
         path::{Path, PathBuf},
         process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio},
+        time::{Duration, Instant},
     };
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+    const TRANSFER_TIMEOUT: Duration = Duration::from_secs(900);
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+    // Both directions share one deadline, including fragmented replies.
+    fn transfer<T>(until: Instant, mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        loop {
+            if Instant::now() >= until {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "artifact transport timed out",
+                ));
+            }
+            match attempt() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
+    }
+
+    fn reply(output: &mut impl BufRead, until: Instant, seq: u64) -> Result<Value> {
+        const MAX: usize = 65536;
+        let mut line = Vec::new();
+        transfer(until, || {
+            let capacity = MAX + 1 - line.len();
+            output
+                .by_ref()
+                .take(capacity as u64)
+                .read_until(b'\n', &mut line)
+        })?;
+        if line.len() > MAX || line.last() != Some(&b'\n') {
+            return Err("missing, oversized or incomplete artifact response".into());
+        }
+        let mut answer = unique_json::decode(&line)?;
+        let received = answer
+            .as_object_mut()
+            .and_then(|o| o.remove("seq"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if !acknowledged(seq, received) {
+            return Err(format!("artifact response mismatch for request {seq}").into());
+        }
+        Ok(answer)
+    }
+
+    fn reap(child: &mut Child, until: Instant) {
+        while Instant::now() < until {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     struct Client {
+        seq: u64,
         child: Child,
         input: Option<ChildStdin>,
         output: BufReader<ChildStdout>,
@@ -103,59 +171,77 @@ pub(crate) mod runtime {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?;
-            Ok(Self {
+            let this = Self {
+                seq: 0,
                 input: child.stdin.take(),
                 output: BufReader::new(child.stdout.take().expect("piped SDK output")),
                 child,
-            })
+            };
+            use rustix::fs::{OFlags, fcntl_setfl};
+            fcntl_setfl(
+                this.input.as_ref().expect("piped SDK input"),
+                OFlags::NONBLOCK,
+            )?;
+            fcntl_setfl(this.output.get_ref(), OFlags::NONBLOCK)?;
+            Ok(this)
         }
 
-        fn request(&mut self, message: &Value) -> Result<Value> {
+        fn request(&mut self, mut message: Value) -> Result<Value> {
+            let until = Instant::now() + TRANSFER_TIMEOUT;
+            self.seq = self
+                .seq
+                .checked_add(1)
+                .ok_or("artifact sequence exhausted")?;
+            message["seq"] = json!(self.seq);
             let input = self.input.as_mut().ok_or("closed artifact transport")?;
-            let mut line = serde_json::to_vec(message)?;
+            let mut line = serde_json::to_vec(&message)?;
             line.push(b'\n');
-            input.write_all(&line)?;
-            input.flush()?;
-            line.clear();
-            const MAX: u64 = 65536;
-            let size = self
-                .output
-                .by_ref()
-                .take(MAX + 1)
-                .read_until(b'\n', &mut line)?;
-            if size as u64 > MAX || line.last() != Some(&b'\n') {
-                return Err("missing, oversized or incomplete artifact response".into());
+            let mut bytes = line.as_slice();
+            while !bytes.is_empty() {
+                let n = transfer(until, || input.write(bytes))?;
+                if n == 0 {
+                    return Err("closed artifact transport".into());
+                }
+                bytes = &bytes[n..];
             }
-            unique_json::decode(&line)
+            reply(&mut self.output, until, self.seq)
         }
     }
 
     impl Drop for Client {
         fn drop(&mut self) {
             drop(self.input.take());
-            let _ = self.child.wait();
+            reap(&mut self.child, Instant::now() + SHUTDOWN_TIMEOUT);
         }
+    }
+
+    enum Session {
+        Idle,
+        Open(Client),
+        Broken,
     }
 
     pub(crate) struct Adapter {
         node: PathBuf,
         script: PathBuf,
-        client: RefCell<Option<Client>>,
+        client: RefCell<Session>,
     }
 
     impl Adapter {
         fn request(&self, message: Value) -> Result<Value> {
             let mut slot = self.client.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(Client::start(&self.node, &self.script)?);
+            if matches!(*slot, Session::Idle) {
+                *slot = Session::Broken;
+                *slot = Session::Open(Client::start(&self.node, &self.script)?);
             }
-            let client = slot.as_mut().unwrap();
-            let response = client.request(&message);
+            let Session::Open(client) = &mut *slot else {
+                return Err("artifact transport is unavailable".into());
+            };
+            let response = client.request(message);
             if response.is_err() {
-                // A broken stream cannot acknowledge another batch. Do not
-                // repeat this request, even if the server already published it.
-                let _ = client.child.kill();
-                slot.take();
+                // No acknowledgment after loss of framing can be trusted.
+                // Valid SDK error replies still allow the next optional batch.
+                *slot = Session::Broken;
             }
             response
         }
@@ -275,7 +361,7 @@ pub(crate) mod runtime {
         let adapter = Adapter {
             node: node.to_owned(),
             script: script.to_owned(),
-            client: RefCell::new(None),
+            client: RefCell::new(Session::Idle),
         };
         let op = env::var_os("INPUT_OPERATION").unwrap_or_default();
         match operation(op.as_encoded_bytes()) {
@@ -302,6 +388,74 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn only_the_current_reply_may_confirm_a_request() {
+            let mut input = &b"{\"seq\":1,\"id\":3}\n{\"seq\":1,\"id\":3}\n"[..];
+            let until = Instant::now() + Duration::from_secs(10);
+            assert_eq!(reply(&mut input, until, 1).unwrap(), json!({"id":3}));
+            assert!(reply(&mut input, until, 2).is_err());
+            for bytes in [
+                r#"{"id":3}"#,
+                r#"{"seq":0}"#,
+                r#"{"seq":"2"}"#,
+                r#"{"seq":1,"seq":2}"#,
+            ] {
+                assert!(reply(&mut format!("{bytes}\n").as_bytes(), until, 2).is_err());
+            }
+            assert!(reply(&mut &b"{\"seq\":2}"[..], until, 2).is_err());
+            assert!(reply(&mut &[b' '; 65537][..], until, 2).is_err());
+        }
+
+        #[test]
+        fn stalled_upload_and_partial_reply_share_a_deadline() {
+            use rustix::fs::{OFlags, fcntl_setfl};
+            let (reader, mut writer) = io::pipe().unwrap();
+            fcntl_setfl(&reader, OFlags::NONBLOCK).unwrap();
+            fcntl_setfl(&writer, OFlags::NONBLOCK).unwrap();
+            writer.write_all(b"{\"seq\":1").unwrap();
+            let mut output = BufReader::new(reader);
+            let result =
+                reply(&mut output, Instant::now() + Duration::from_millis(25), 1).unwrap_err();
+            assert_eq!(
+                result.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::TimedOut
+            );
+            let block = [0; 4096];
+            while let Ok(n) = writer.write(&block) {
+                assert_ne!(n, 0);
+            }
+            assert_eq!(
+                transfer(Instant::now() + Duration::from_millis(25), || writer
+                    .write(&block))
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+
+        #[test]
+        fn sdk_wait_is_bounded_after_stdin_closes() {
+            const MOCK: &str = "LAYER_STALLED_SDK_TEST";
+            if env::var_os(MOCK).is_some() {
+                std::thread::sleep(Duration::from_secs(20));
+                return;
+            }
+            let mut child = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "layer::runtime::tests::sdk_wait_is_bounded_after_stdin_closes",
+                ])
+                .env_clear()
+                .env(MOCK, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            reap(&mut child, Instant::now() + Duration::from_millis(100));
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(child.try_wait().unwrap().unwrap().signal(), Some(9));
+        }
 
         #[test]
         fn only_live_operations_dispatch() {

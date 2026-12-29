@@ -317,7 +317,6 @@ fn check_utility(fields: &[UtilityField<'_>; 4]) -> Result<(), UtilityError> {
     Ok(())
 }
 
-#[cfg(not(verus_keep_ghost))]
 #[path = "inspector_json.rs"]
 mod json;
 #[cfg(not(verus_keep_ghost))]

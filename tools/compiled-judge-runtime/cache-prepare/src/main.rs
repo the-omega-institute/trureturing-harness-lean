@@ -18,7 +18,6 @@ mod lake;
 use lake::guard;
 #[path = "../../../../compiler-cache/src/inspector_prepare.rs"]
 mod inspector_prepare;
-#[cfg(not(verus_keep_ghost))]
 #[path = "../../src/inspector_json.rs"]
 mod inspector_rows;
 #[path = "../../src/interrupt.rs"]
@@ -354,12 +353,22 @@ mod native {
             }
             argv[0] = lake;
         }
-        crate::lake::scoped::run(&root, &argv, crate::dispatch::forward_group, || {
-            crate::sparse::matches_plan(&root, &plan, command)
-        })
+        crate::lake::scoped::run(
+            &root,
+            &argv,
+            crate::dispatch::forward_group,
+            || crate::sparse::matches_plan(&root, &plan, command),
+            |cmd, writer| {
+                if command[0] == "inputs" {
+                    use std::os::fd::AsRawFd;
+                    inherit_guard(cmd, writer);
+                    cmd.arg(writer.as_raw_fd().to_string());
+                }
+            },
+        )
     }
 
-    fn scoped_inputs(host: &OsStr) -> Result<u8> {
+    fn scoped_inputs(host: &OsStr, descriptor: &OsStr) -> Result<u8> {
         let root = env::current_dir()?;
         let exe = env::current_exe()?.canonicalize()?;
         let plan = env::var_os("LEAN_CACHE_SPARSE_PLAN").unwrap_or_default();
@@ -372,6 +381,12 @@ mod native {
         );
         let workspace = kind(&root.join("tools/lean-inspector-reg"))?.is_some_and(|k| k.is_dir());
         locked(&root, &exe, workspace, mode)?;
+        let home = env::home_dir().ok_or("missing writer guard directory")?;
+        let path = crate::guard::path(
+            &root.join(".lake"),
+            &home.join(".cache/stratalint-lean-cache-guards"),
+        );
+        let _writer = crate::scoped_inputs::inherited(&path, descriptor)?;
         if !crate::sparse::matches_plan(&root, &plan, &["inputs".into()])? {
             return Err("scoped inputs differ from the selected preparation plan".into());
         }
@@ -579,8 +594,8 @@ mod native {
         }
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
-            [op, host] if op == "scoped-inputs" => {
-                return scoped_inputs(host).unwrap_or_else(|e| {
+            [op, host, descriptor] if op == "scoped-inputs" => {
+                return scoped_inputs(host, descriptor).unwrap_or_else(|e| {
                     eprintln!("lean-inspector-native: {e}");
                     1
                 });

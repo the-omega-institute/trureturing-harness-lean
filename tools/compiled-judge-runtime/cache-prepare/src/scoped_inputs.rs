@@ -10,6 +10,69 @@ pub(crate) fn request(local: bool, plan: bool, same_root: bool, same_exe: bool) 
     local && plan && same_root && same_exe
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(same => ensures
+    same == (dev == expected_dev && inode == expected_inode),
+))]
+fn same_guard(dev: u64, inode: u64, expected_dev: u64, expected_inode: u64) -> bool {
+    dev == expected_dev && inode == expected_inode
+}
+
+// Contention alone cannot identify the writer. An independently opened
+// descriptor of the same file must still conflict with the admitted flock.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn inherited(
+    path: &std::path::Path,
+    descriptor: &std::ffi::OsStr,
+) -> crate::workspace::native::Result<std::fs::File> {
+    use std::{
+        fs, io,
+        os::{fd::FromRawFd, unix::fs::MetadataExt},
+    };
+    let fd = descriptor
+        .to_str()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|fd| *fd > 2)
+        .ok_or("expected a writer descriptor")?;
+    // SAFETY: fcntl validates the untrusted number and returns a new descriptor
+    // owned by this call. Never take ownership of the supplied number.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: only this File owns the successful duplicate.
+    let writer = unsafe { fs::File::from_raw_fd(copy) };
+    let actual = writer.metadata()?;
+    let expected = fs::symlink_metadata(path)?;
+    if !expected.is_file()
+        || !same_guard(actual.dev(), actual.ino(), expected.dev(), expected.ino())
+    {
+        return Err("wrong scoped writer descriptor".into());
+    }
+    writer.try_lock()?;
+    // SAFETY: do not pass the callback's inherited writer to Git.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(writer)
+}
+
+#[cfg(test)]
+#[test]
+fn unrelated_process_cannot_borrow_a_busy_guard() {
+    use std::{ffi::OsStr, fs::File, os::fd::AsRawFd};
+    let owner = tempfile::NamedTempFile::new().unwrap();
+    let path = owner.path();
+    let other = File::open(path).unwrap();
+    let separate = tempfile::tempfile().unwrap();
+    owner.as_file().try_lock().unwrap();
+    let verify = |file: &File| inherited(path, OsStr::new(&file.as_raw_fd().to_string()));
+    assert!(verify(&other).is_err());
+    assert!(verify(&separate).is_err());
+    assert!(inherited(path, OsStr::new("1")).is_err());
+    drop(verify(owner.as_file()).unwrap());
+    assert!(other.try_lock().is_err());
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn run(
     root: &std::path::Path,

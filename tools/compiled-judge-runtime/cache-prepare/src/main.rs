@@ -355,7 +355,7 @@ mod native {
         }
         let workspace = kind(&root.join("tools/lean-inspector-reg"))?.is_some_and(|k| k.is_dir());
         check_reader(&root, &exe, workspace, mode)?;
-        let argv = match manifest {
+        let mut argv = match manifest {
             Some((path, _)) => vec![
                 "lake".into(),
                 "--log-level=error".into(),
@@ -368,6 +368,8 @@ mod native {
             ],
             None => request.to_vec(),
         };
+        // Use the pinned executable for the actual write as well as for helpers.
+        argv[0] = crate::sparse::installed_lake(&root)?.into_os_string();
         crate::lake::scoped::full(&root, &argv, crate::dispatch::forward_group, || {
             if let Some((path, digest)) = manifest {
                 return crate::ordinary::verify_modules(path, digest);

@@ -81,6 +81,24 @@ pub(super) fn guarded(cmd: &mut Command, budget: Duration, control: Control<'_>)
     )?)
 }
 
+// The preparation utility emits JSON. Keep it out of the diagnostic stream,
+// using the same process group and output checks as a build command.
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn capture(
+    cmd: &mut Command,
+    budget: Duration,
+    control: Control<'_>,
+    output: &mut Vec<u8>,
+) -> Result<u8> {
+    Ok(execute(
+        cmd,
+        budget,
+        output,
+        &mut Console(io::stderr()),
+        control,
+    )?)
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn execute(
     cmd: &mut Command,

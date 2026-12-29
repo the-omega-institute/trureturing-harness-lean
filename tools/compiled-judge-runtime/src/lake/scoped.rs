@@ -1,4 +1,4 @@
-//! Both preparation writers charge only the selected command.
+//! Guard the preparation utility and both writers one command at a time.
 //! Directly own timeout's group so that a fast child cannot escape cleanup.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -125,26 +125,12 @@ fn execute(
     local: bool,
 ) -> Result<u8> {
     let (program, tail) = args.split_first().ok_or("missing scoped command")?;
-    let launch = |seconds: Option<f64>| {
-        let mut cmd = match seconds {
-            Some(time) => {
-                let mut timer = command("timeout");
-                timer
-                    .arg("--kill-after=5s")
-                    .arg(format!("{time}s"))
-                    .arg(program)
-                    .env("STRATALINT_CI_COMPUTE_ACTIVE", "1");
-                timer
-            }
-            None => command(program),
-        };
+    with_allowance(root, |seconds| {
+        let mut cmd = invocation(|name| command(name), program, seconds);
         if local {
             prebuilt::local(&mut cmd);
         }
-        cmd.current_dir(root)
-            .args(tail)
-            .env_remove(prebuilt::CANCEL)
-            .process_group(0);
+        cmd.current_dir(root).args(tail);
         command::guarded(
             &mut cmd,
             dependencies::fetch_budget(),
@@ -153,12 +139,63 @@ fn execute(
                 send,
             },
         )
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn invocation(
+    make: impl FnOnce(&OsStr) -> Command,
+    program: &OsStr,
+    seconds: Option<f64>,
+) -> Command {
+    let mut cmd = match seconds {
+        Some(time) => {
+            let mut timer = make(OsStr::new("timeout"));
+            timer
+                .arg("--kill-after=5s")
+                .arg(format!("{time}s"))
+                .arg(program)
+                .env("STRATALINT_CI_COMPUTE_ACTIVE", "1");
+            timer
+        }
+        None => make(program),
     };
+    cmd.env_remove(prebuilt::CANCEL).process_group(0);
+    cmd
+}
+
+// The parent holds the install lock, but has not acquired either build lock.
+// Reap even the utility's descendants before interpreting its one response.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn utility(
+    root: &Path,
+    make: impl FnOnce(&OsStr) -> Command,
+    producer: &Path,
+    send: fn(i32) -> io::Result<()>,
+    output: &mut Vec<u8>,
+) -> Result<u8> {
+    with_allowance(root, |seconds| {
+        let mut cmd = invocation(make, OsStr::new("dotnet"), seconds);
+        cmd.arg(producer).arg("lean-utility-input");
+        command::capture(
+            &mut cmd,
+            dependencies::fetch_budget(),
+            command::Control::Scoped {
+                timed: seconds.is_some(),
+                send,
+            },
+            output,
+        )
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn with_allowance(root: &Path, launch: impl FnOnce(Option<f64>) -> Result<u8>) -> Result<u8> {
     if !prebuilt::budgeted() {
         return launch(None);
     }
     let file = env::var_os("STRATALINT_CI_COMPUTE_BUDGET").ok_or("missing compute allowance")?;
-    charge(Path::new(&file), |time| launch(Some(time))).or_else(|e| {
+    charge(&root.join(file), |time| launch(Some(time))).or_else(|e| {
         eprintln!("CI_COMPUTE_ERROR {e}");
         Ok(2)
     })

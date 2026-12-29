@@ -226,14 +226,14 @@ use native::{manifest, programs};
 mod native {
     use super::*;
     use crate::dispatch::{logged, Reader, Task};
-    use crate::workspace::native::{command, exit_status, inherit_guard, Result};
+    use crate::workspace::native::{command, inherit_guard, Result};
     use std::collections::BTreeMap;
     use std::env;
     use std::ffi::OsStr;
     use std::fs::{self, File};
     use std::io::ErrorKind;
     use std::path::Path;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     const DEFAULTS: [&str; 4] = [
         "leanInspector/LeanInformationAudit",
@@ -386,17 +386,21 @@ mod native {
                 format!("missing prebuilt Lean producer DLL: {}", producer.display()).into(),
             );
         }
-        let output = child(driver, root, guard, "dotnet")
-            .arg(producer)
-            .arg("lean-utility-input")
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !advance(exit_status(output.status)) {
-            return Ok(exit_status(output.status));
+        let mut output = Vec::new();
+        let code = crate::dispatch::foreground(|| {
+            crate::lake::scoped::utility(
+                root,
+                |program| child(driver, root, guard, program),
+                producer,
+                crate::dispatch::forward_group,
+                &mut output,
+            )
+        })?;
+        if !advance(code) {
+            return Ok(code);
         }
         let path = logs.join("compile-modules.json");
-        let contents = match manifest(modules, &output.stdout) {
+        let contents = match manifest(modules, &output) {
             Ok(text) => text,
             Err(ManifestError::Json(error)) => return Err(error.into()),
             Err(ManifestError::Field(key)) => {
@@ -433,9 +437,13 @@ mod native {
         let plan = env::var_os("LEAN_CACHE_SPARSE_PLAN").unwrap_or_default();
         let normal = ordinary(full, plan.len())
             .ok_or("preparing the project cache requires FULL_BUILD=1")?;
+        // Children run in the host directory. Resolve a relative TMPDIR once
+        // in the caller, before creating a list that both processes validate.
+        let temp = env::temp_dir().canonicalize()?;
+        driver.env("TMPDIR", &temp);
         let logs = tempfile::Builder::new()
             .prefix("lean-programs.")
-            .tempdir()?;
+            .tempdir_in(&temp)?;
         let directory = logs.path().canonicalize()?;
         let work = root.join(
             env::var_os("STRATALINT_LEAN_BUILD_WORK_FILE")
@@ -446,7 +454,9 @@ mod native {
             _ => {}
         }
         let selection = crate::inventory::load_inputs(root, true)?;
-        let targets = if normal {
+        let (targets, lake) = if normal {
+            let lake = crate::sparse::installed_lake(root)?;
+            driver.env("LAKE_BIN", &lake);
             let code = compile(
                 root,
                 &directory,
@@ -458,24 +468,23 @@ mod native {
             if !advance(code) {
                 return Ok(code);
             }
-            vec![":moduleReports".to_owned()]
+            (vec![":moduleReports".to_owned()], lake)
         } else {
             match crate::sparse::prepare(
                 root, &directory, driver, guard, producer, &plan, regenerate,
             )? {
                 crate::sparse::Outcome::Finished(code) => return Ok(code),
-                crate::sparse::Outcome::Reports(targets) => targets,
+                crate::sparse::Outcome::Reports(targets) => {
+                    (targets, crate::sparse::installed_lake(root)?)
+                }
             }
         };
         let activity = directory.join("native-work.jsonl");
         let phases = directory.join("native-phases.jsonl");
         fs::write(&activity, "")?;
         fs::write(&phases, "")?;
-        let lake = env::var_os("LAKE_BIN")
-            .filter(|s| !s.is_empty())
-            .or_else(|| crate::sparse::which(root, "lake").map(Into::into))
-            .ok_or("an installed Lake toolchain is required (LAKE_BIN)")?;
         driver
+            .env("LAKE_BIN", &lake)
             .env("STRATALINT_INSPECTOR_ACTIVITY", activity)
             .env("STRATALINT_INSPECTOR_PHASES", phases)
             .arg(lake)

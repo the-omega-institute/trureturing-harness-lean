@@ -303,7 +303,16 @@ mod controls {
             }
         }
         if env::var_os("GITHUB_ACTIONS").is_some() {
-            println!("{{}}");
+            if env::var_os("CI_PINS").is_some() {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "omegamath": "b".repeat(40), "leanInspectorInterface": "c".repeat(40)
+                    })
+                );
+            } else {
+                println!("{{}}");
+            }
         }
         if env::var_os("CHECK_REPORT_STAGE").is_some() {
             let stage = staging.parent().unwrap();
@@ -580,6 +589,75 @@ mod controls {
         let args: Vec<_> = env::args().skip(1).collect();
         if name != "make" {
             assert_eq!(env::var_os(MARKER), None, "{name}");
+        }
+        if env::var_os("CI_PINS").is_some() {
+            let root = host();
+            let omega = root.join(".lake/packages/omegamath");
+            let record = |event: &str| {
+                let mut file = File::options()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("order"))
+                    .unwrap();
+                writeln!(file, "{event}").unwrap();
+            };
+            if name == "git" && env::current_dir().unwrap() == omega {
+                if args == ["rev-parse", "--verify", "HEAD"] {
+                    record("revision");
+                    println!("{}", "b".repeat(40));
+                } else {
+                    assert_eq!(
+                        args,
+                        [
+                            "--no-optional-locks",
+                            "status",
+                            "--porcelain=v1",
+                            "--untracked-files=normal"
+                        ]
+                    );
+                    record("clean");
+                }
+                return;
+            }
+            if name == "lake" || name == "trureturing-interface-inventory" {
+                assert!(env::var_os("TRURETURING_CI_GIT_STAGE").is_some());
+                assert!(matches!(
+                    File::open(&root).unwrap().try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                let mode = env::var("CI_PINS").unwrap();
+                if name == "trureturing-interface-inventory" {
+                    assert_eq!(args, [root.to_str().unwrap()]);
+                    record("inventory");
+                    if mode == "orphan" {
+                        Command::new(env::current_exe().unwrap())
+                            .env("CI_DELAYED", "1")
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                            .unwrap();
+                        // Simulate abrupt inventory loss with a surviving Lake process.
+                        process::exit(73);
+                    }
+                    let revision = if mode == "wrong" { "d" } else { "c" };
+                    println!("{}", serde_json::json!({"revision":revision.repeat(40)}));
+                    return;
+                }
+                if args == ["env", "lean", "--version"] {
+                    record("omega");
+                    if mode == "failed" {
+                        eprintln!("omega offline");
+                        process::exit(42);
+                    }
+                    fs::create_dir_all(omega.join(".git")).unwrap();
+                    return;
+                }
+                if args == ["-d", "Reg", "env", "true"] {
+                    record("interface");
+                    return;
+                }
+                record("fetch");
+            }
         }
         if name == "git" && env::var_os("TRURETURING_CI_GIT_STAGE").is_some() {
             let root = host();
@@ -1074,6 +1152,16 @@ mod controls {
                     env_assert("MATHLIB_NO_CACHE_ON_UPDATE", "1");
                     env_assert("CURL", "false");
                 }
+                if let Ok(stream) = env::var("SATURATE") {
+                    fs::write(root.join("filling"), "").unwrap();
+                    let bytes = vec![b'x'; 4 * 1024 * 1024];
+                    if stream == "stdout" {
+                        io::stdout().write_all(&bytes).unwrap();
+                    } else {
+                        io::stderr().write_all(&bytes).unwrap();
+                    }
+                    panic!("unexpected drain");
+                }
                 let mut log = File::options()
                     .create(true)
                     .append(true)
@@ -1446,6 +1534,74 @@ mod controls {
         assert!(!f.host.join("late").exists());
         assert!(!f.host.join("lake-finished").exists());
         assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
+        let order = f.host.join("order");
+        for (mode, code, expected, message) in [
+            ("failed", 2, "omega\n", "omega offline"),
+            (
+                "wrong",
+                2,
+                "omega\nrevision\nclean\ninterface\ninventory\n",
+                "different revision",
+            ),
+            (
+                "success",
+                27,
+                "revision\nclean\ninterface\ninventory\nfetch\n",
+                "error",
+            ),
+        ] {
+            let (_, second, _, err) = check(invoke().env("CI_PINS", mode).output().unwrap(), code);
+            assert_eq!(second["status"], "ready");
+            assert!(String::from_utf8_lossy(&err).contains(message), "{err:?}");
+            assert_eq!(fs::read_to_string(&order).unwrap(), expected);
+            fs::remove_file(&order).unwrap();
+        }
+        let wait = |child: &mut process::Child, marker: &Path| {
+            use std::time::{Duration, Instant};
+            let until = Instant::now() + Duration::from_secs(8);
+            while !marker.is_file() {
+                if child.try_wait().unwrap().is_some() || Instant::now() >= until {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("missing {marker:?}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let output = invoke().env("CI_PINS", "orphan").output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("inventory failed"));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let leaked = f.host.join("late").exists();
+        let mut stuck = Vec::new();
+        for stream in ["stdout", "stderr"] {
+            use std::time::{Duration, Instant};
+            let mut child = invoke()
+                .env("SATURATE", stream)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let marker = f.host.join("filling");
+            wait(&mut child, &marker);
+            fs::remove_file(marker).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(child.try_wait().unwrap().is_none());
+            // SAFETY: the test owns this unreaped launcher. Do not drain until it exits.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+            let until = Instant::now() + Duration::from_secs(2);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= until {
+                    stuck.push(stream);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(143));
+            File::open(&f.host).unwrap().try_lock().unwrap();
+            assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
+        }
         fs::write(products.join("One.olean"), "ready").unwrap();
         let ok = invoke().output().unwrap();
         assert!(ok.status.success(), "{ok:?}");
@@ -1460,7 +1616,20 @@ mod controls {
         assert!(denied.stdout.is_empty());
         assert!(fs::read(&receipt).unwrap().is_empty());
         drop(guard);
-        assert_eq!(fs::read_to_string(f.host.join("gets")).unwrap(), "sfsss");
+        assert_eq!(fs::read_to_string(f.host.join("gets")).unwrap(), "sfssss");
+        fs::rename(&lake, f.host.join("saved")).unwrap();
+        let missing = f.host.join("missing");
+        symlink(&missing, &lake).unwrap();
+        fs::write(&receipt, "stale").unwrap();
+        let denied = invoke().output().unwrap();
+        assert_eq!(denied.status.code(), Some(2));
+        assert!(!missing.exists());
+        let log = fs::read(&receipt).unwrap();
+        assert!(
+            !leaked && stuck.is_empty() && log.is_empty(),
+            "inventory late write={leaked}, blocked streams={stuck:?}, log={log:?}, {denied:?}"
+        );
+        assert_eq!(parse(&denied.stderr)["status"], "refused");
         assert!(!f.host.join(CACHE).exists());
         assert!(!f.host.join(".cache").exists());
         assert!(!f.host.join("tools").exists());

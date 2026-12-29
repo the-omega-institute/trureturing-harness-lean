@@ -207,7 +207,7 @@ impl admission::Admission {
         // The interface inventory itself runs a Lake script in Reg.
         let mut inventory = command(&program);
         self.protect(&mut inventory);
-        let bytes = reg::output(root, &program, inventory.arg(root))
+        let bytes = reg::output(root, &program, inventory.arg(root), self.reader.is_some())
             .map_err(|e| format!("Reg interface inventory failed: {e}"))?;
         let manifest: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("Reg interface inventory failed: {e}"))?;

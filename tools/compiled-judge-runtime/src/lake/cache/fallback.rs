@@ -56,11 +56,11 @@ mod native {
         }
 
         pub(in crate::lake::cache) fn open(root: &Path) -> Result<Self> {
-            let directory = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?)
-                .canonicalize()?;
+            let directory = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?);
             if !observation::outside_lake(root, &directory) {
                 return Err("runner log would touch .lake".into());
             }
+            let directory = directory.canonicalize()?;
             let path = directory.join("lean-compile-dependencies.log");
             let file = tempfile::NamedTempFile::new_in(&directory)?
                 .persist(&path)
@@ -103,7 +103,7 @@ mod native {
             Ok(false)
         };
         if let Err(e) = &receipt {
-            eprintln!("lean-compile-dependencies: {e}");
+            command::diagnostic(format_args!("lean-compile-dependencies: {e}"));
         }
         let second = match super::requests(preparation, receipt.is_ok(), receipt.unwrap_or(false)) {
             0 => None,

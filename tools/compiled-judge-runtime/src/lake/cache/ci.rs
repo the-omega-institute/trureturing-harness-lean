@@ -142,7 +142,6 @@ mod native {
     use archive::Attempt;
     use observation::Journal;
     use receipt::Receipt;
-    use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::time::SystemTime;
 
@@ -257,7 +256,7 @@ mod native {
         install_tool(&config, pin, tool)?;
         let owner = which(&config, pin, tool, "trureturing-reg-workspace")?;
         let mut prepare = reg_command(&owner, root, stage.path(), &config, &interfaces);
-        let owner = reg::output(root, "trureturing-reg-workspace", &mut prepare)?;
+        let owner = reg::output(root, "trureturing-reg-workspace", &mut prepare, true)?;
         let pins = pins::read_private(root, stage.path(), &interfaces)?;
         Ok(Private {
             pins,
@@ -559,21 +558,20 @@ mod native {
         };
         let bytes = match outcome {
             Outcome::Failed(line) => {
-                io::stderr().write_all(&line)?;
+                command::emit(io::stderr(), &line)?;
                 return Ok(2);
             }
             Outcome::Refused(line, why) => {
-                io::stdout().write_all(&line)?;
-                io::stderr().write_all(why.as_bytes())?;
+                command::emit(io::stdout(), &line)?;
+                command::emit(io::stderr(), why.as_bytes())?;
                 return Ok(2);
             }
             Outcome::Ready(line) => line,
         };
         let inputs = guard.materialize();
-        io::stdout().write_all(&bytes)?;
-        io::stdout().flush()?;
+        command::emit(io::stdout(), &bytes)?;
         if let Err(error) = inputs {
-            eprintln!("{error}");
+            command::diagnostic(format_args!("{error}"));
             return Ok(2);
         }
         let mut cmd = command("lake");
@@ -589,14 +587,14 @@ mod native {
             Ok(code) => Ok(code),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(2),
             Err(e) => {
-                eprintln!("{e}");
+                command::diagnostic(format_args!("{e}"));
                 Ok(2)
             }
         }
     }
 
     struct Prepared {
-        guard: Admission,
+        guard: Option<Admission>,
         line: Vec<u8>,
         owner: Vec<u8>,
         interfaces: Vec<(&'static str, PathBuf)>,
@@ -614,11 +612,11 @@ mod native {
                 let error = pins.err().expect("pin error");
                 let line = Failure::Pin(error.to_string()).render(root)?;
                 journal.receipt(&line, false);
-                io::stderr().write_all(&line)?;
+                command::emit(io::stderr(), &line)?;
                 return Ok(None);
             }
             AdmissionStep::NeedFull => {
-                eprintln!("ensure-cache requires explicit FULL_BUILD=1; use make lean LEAN_TARGETS for scoped builds");
+                command::diagnostic(format_args!("ensure-cache requires explicit FULL_BUILD=1; use make lean LEAN_TARGETS for scoped builds"));
                 return Ok(None);
             }
             AdmissionStep::Resolve => pins?,
@@ -630,7 +628,7 @@ mod native {
                 line.reason = Some(&reason);
                 let line = line.render()?;
                 journal.receipt(&line, false);
-                io::stderr().write_all(&line)?;
+                command::emit(io::stderr(), &line)?;
                 return Ok(None);
             }
         };
@@ -639,15 +637,16 @@ mod native {
             Err(failure) => {
                 let line = failure.render(root)?;
                 journal.receipt(&line, false);
-                io::stderr().write_all(&line)?;
+                command::emit(io::stderr(), &line)?;
                 return Ok(None);
             }
         };
         match prepare(&guard, &program, Some(journal))? {
             Outcome::Ready(line) => {
+                // Only prepare-dependencies continues under this admission.
+                let guard = authorized.then_some(guard);
                 journal.receipt(&line, true);
-                io::stdout().write_all(&line)?;
-                io::stdout().flush()?;
+                command::emit(io::stdout(), &line)?;
                 Ok(Some(Prepared {
                     guard,
                     line,
@@ -656,8 +655,9 @@ mod native {
                 }))
             }
             Outcome::Failed(line) => {
+                drop(guard);
                 journal.receipt(&line, false);
-                io::stderr().write_all(&line)?;
+                command::emit(io::stderr(), &line)?;
                 Ok(None)
             }
             Outcome::Refused(..) => unreachable!("only the full writer asks for consent"),
@@ -680,8 +680,9 @@ mod native {
             .as_mut()
             .map_or_else(Vec::new, |ready| std::mem::take(&mut ready.line));
         fallback::finish(&mut log, code, &line, |tmp| {
-            let mut ready = first.ok_or("missing prepared checkout")?;
-            fetch(&mut ready.guard, tmp, &ready.owner, ready.interfaces)
+            let ready = first.ok_or("missing prepared checkout")?;
+            let mut guard = ready.guard.ok_or("missing preparation guard")?;
+            fetch(&mut guard, tmp, &ready.owner, ready.interfaces)
         })
     }
 
@@ -696,13 +697,13 @@ mod native {
             let signal = scope.finish();
             let code = exit_code(result.as_ref().copied().unwrap_or(2), signal);
             if signal.is_some() {
-                eprintln!("LEAN_CACHE_INTERRUPTED exit={code}");
+                command::diagnostic(format_args!("LEAN_CACHE_INTERRUPTED exit={code}"));
                 return Ok(code);
             }
             result.map(|_| code)
         })();
         result.unwrap_or_else(|e| {
-            eprintln!("LEAN_PRODUCER_FAILED {e}");
+            command::diagnostic(format_args!("LEAN_PRODUCER_FAILED {e}"));
             2
         })
     }

@@ -37,7 +37,14 @@ pub(super) fn run(
         out.flush()?;
         let mut cmd = invocation(admission.root(), argv)?;
         admission.protect(&mut cmd);
-        execute(&mut cmd, budget, &mut out, &mut err, false)
+        execute(
+            &mut cmd,
+            budget,
+            &mut out,
+            &mut err,
+            false,
+            &AtomicBool::new(false),
+        )
     })();
     match result {
         Ok(code) => code,
@@ -68,13 +75,84 @@ fn invocation(root: &Path, argv: &[OsString]) -> io::Result<Command> {
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn fetch(cmd: &mut Command, budget: Duration) -> io::Result<u8> {
+    let stop = AtomicBool::new(false);
     execute(
         cmd,
         budget,
-        &mut Console(io::stdout()),
-        &mut Console(io::stderr()),
+        &mut Console(Forward(io::stdout(), &stop, None)),
+        &mut Console(Forward(io::stderr(), &stop, None)),
         true,
+        &stop,
     )
+}
+
+// Never set O_NONBLOCK on a descriptor shared with the invoking job. Serialize
+// the readiness check and the write in case stdout and stderr share a pipe.
+// The Linux and Darwin job pipes report write readiness at PIPE_BUF.
+// Stay within its portable lower bound, even for a partially full pipe.
+#[cfg(not(verus_keep_ghost))]
+struct Forward<'a, F>(F, &'a AtomicBool, Option<Instant>);
+
+#[cfg(not(verus_keep_ghost))]
+impl<F: std::os::fd::AsFd> Write for Forward<'_, F> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let mut fd = libc::pollfd {
+            fd: self.0.as_fd().as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            {
+                let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: the descriptor remains borrowed across both polls and write.
+                match unsafe { libc::poll(&mut fd, 1, 0) } {
+                    -1 => return Err(io::Error::last_os_error()),
+                    0 => (),
+                    _ => match rustix::io::write(&self.0, &bytes[..bytes.len().min(512)]) {
+                        Err(rustix::io::Errno::AGAIN) => (),
+                        result => return Ok(result?),
+                    },
+                }
+            }
+            if self.1.load(Ordering::Relaxed) || process::signal_exit().is_some() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if self.2.is_some_and(|end| Instant::now() >= end) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "receipt output timed out",
+                ));
+            }
+            // SAFETY: wait without the writer mutex. Recheck under it before writing.
+            if unsafe { libc::poll(&mut fd, 1, 20) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn emit(stream: impl std::os::fd::AsFd, bytes: &[u8]) -> io::Result<()> {
+    Forward(
+        stream,
+        &AtomicBool::new(false),
+        Some(Instant::now() + dependencies::fetch_budget()),
+    )
+    .write_all(bytes)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn diagnostic(message: std::fmt::Arguments<'_>) {
+    // Cleanup is complete or an error has already been selected. A saturated
+    // stderr must not prevent a timeout or signal from reaching the caller.
+    let _ = writeln!(
+        Forward(io::stderr(), &AtomicBool::new(true), None),
+        "{message}"
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -84,6 +162,7 @@ fn execute(
     out: &mut (impl Write + Send),
     err: &mut (impl Write + Send),
     grouped: bool,
+    stop: &AtomicBool,
 ) -> io::Result<u8> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "Report writer interrupted");
     if process::signal_exit().is_some() {
@@ -102,7 +181,6 @@ fn execute(
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let mut process = process::Validator::new(child, grouped);
-    let stop = AtomicBool::new(false);
     let counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
     let (tx, rx) = mpsc::channel();
 
@@ -111,10 +189,10 @@ fn execute(
     std::thread::scope(|scope| {
         let result = (|| {
             std::thread::Builder::new().spawn_scoped(scope, || {
-                let _ = tx.send((0, copy_pipe(stdout, out, &counts[0], &stop)));
+                let _ = tx.send((0, copy_pipe(stdout, out, &counts[0], stop)));
             })?;
             std::thread::Builder::new().spawn_scoped(scope, || {
-                let _ = tx.send((1, copy_pipe(stderr, err, &counts[1], &stop)));
+                let _ = tx.send((1, copy_pipe(stderr, err, &counts[1], stop)));
             })?;
             let mut pending = 2;
             let mut complete = [false; 2];
@@ -144,6 +222,9 @@ fn execute(
                     complete[pipe] = true;
                 }
             };
+            if grouped {
+                stop.store(true, Ordering::Relaxed);
+            }
             process.settle()?;
             // A descendant that outlived its parent can still hold a pipe.
             let cutoff = Instant::now() + Duration::from_secs(5);
@@ -279,7 +360,53 @@ fn grouped_writer_settles_on_timeout() {
     ])
     .env(CHILD, &late);
     let deadline = Duration::from_millis(250);
-    let e = execute(&mut cmd, deadline, &mut Vec::new(), &mut Vec::new(), true).unwrap_err();
+    let e = execute(
+        &mut cmd,
+        deadline,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        true,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     assert!(!late.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn writer_timeout_releases_an_unread_output_pipe() {
+    const CHILD: &str = "TEST_GROUPED_WRITER_FLOOD";
+    if env::var_os(CHILD).is_some() {
+        io::stdout()
+            .write_all(&vec![b'x'; 4 * 1024 * 1024])
+            .unwrap();
+        return;
+    }
+    let (input, output) = io::pipe().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "lake::command::writer_timeout_releases_an_unread_output_pipe",
+        ])
+        .env(CHILD, "1");
+        let stop = AtomicBool::new(false);
+        let result = execute(
+            &mut cmd,
+            Duration::from_millis(500),
+            &mut Forward(output, &stop, None),
+            &mut Vec::new(),
+            true,
+            &stop,
+        );
+        let _ = tx.send(result);
+    });
+    let result = rx.recv_timeout(Duration::from_secs(3));
+    drop(input);
+    worker.join().unwrap();
+    let error = result.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(!error.to_string().contains("stdout.bytes=0;"), "{error}");
 }

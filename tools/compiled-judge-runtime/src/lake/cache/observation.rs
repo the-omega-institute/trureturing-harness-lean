@@ -68,9 +68,12 @@ mod native {
             // another tree, even when that target has an unrelated name.
             let lake = root.join(".lake");
             return !lake.is_symlink()
-                || lake
-                    .canonicalize()
-                    .is_ok_and(|other| !target.starts_with(other));
+                || match lake.canonicalize() {
+                    Ok(other) => !target.starts_with(other),
+                    // An existing runner directory cannot be inside a missing
+                    // tree. Never create directories through a dangling alias.
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound && target.is_dir(),
+                };
         }
         false
     }

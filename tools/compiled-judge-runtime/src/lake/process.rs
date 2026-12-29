@@ -13,7 +13,7 @@ fn can_finish(drained: bool, failed: bool) -> bool {
 #[cfg(not(verus_keep_ghost))]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-pub(super) use crate::interrupt::{signal_exit, start};
+pub(super) use crate::interrupt::signal_exit;
 #[cfg(not(verus_keep_ghost))]
 use std::io::{Read, Write};
 #[cfg(not(verus_keep_ghost))]

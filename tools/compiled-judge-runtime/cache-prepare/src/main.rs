@@ -5,7 +5,6 @@ mod byte_match;
 mod dispatch;
 #[path = "../../src/lake/guard.rs"]
 mod guard;
-#[cfg(not(verus_keep_ghost))]
 #[path = "../../src/interrupt.rs"]
 mod interrupt;
 // Use the same registered paths as scoped Report preparation. Output checks

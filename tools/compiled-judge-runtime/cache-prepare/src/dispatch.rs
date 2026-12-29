@@ -152,7 +152,7 @@ pub(crate) use native::{logged, Reader, Task};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::*;
-    use crate::interrupt::{signal_exit, start};
+    use crate::interrupt::{record, signal_exit, start};
     use crate::ordinary::{build_pair, child};
     use crate::workspace::native::{exit_status, inherit_guard, Result};
     use std::{
@@ -163,6 +163,7 @@ mod native {
         os::unix::{ffi::OsStringExt, fs::OpenOptionsExt},
         path::{Path, PathBuf},
         process::Command,
+        sync::atomic::{AtomicU8, Ordering},
         thread,
         time::Duration,
     };
@@ -240,6 +241,21 @@ mod native {
         Ok(None)
     }
 
+    // Preserve the first interruption for the CLI, but continue to forward
+    // pending signals until the child is reaped. An ignored INT must never
+    // swallow a subsequent TERM. Only the waiter can safely use the PID.
+    static PENDING: AtomicU8 = AtomicU8::new(0);
+    const INT: u8 = 1;
+    const TERM: u8 = 2;
+
+    extern "C" fn notify(signal: libc::c_int) {
+        record(signal);
+        PENDING.fetch_or(
+            if signal == libc::SIGINT { INT } else { TERM },
+            Ordering::Relaxed,
+        );
+    }
+
     // Never replace the caller's fd 9 or the Command exec-error pipe. There
     // is no numbered-fd consumer. The last close releases the shared inode.
     fn wait(cmd: &mut Command, mut err: &File) -> Result<u8> {
@@ -262,14 +278,14 @@ mod native {
             }
         };
         loop {
-            if let Some(code) = signal_exit() {
-                // SAFETY: this is our own, still unreaped direct child. Keep
-                // the foreground group and both locks until the child exits.
-                unsafe {
-                    libc::kill(child.id() as libc::pid_t, i32::from(code) - 128);
+            let pending = PENDING.swap(0, Ordering::Relaxed);
+            for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
+                if pending & flag != 0 {
+                    // SAFETY: this is our own, still unreaped direct child.
+                    unsafe {
+                        libc::kill(child.id() as libc::pid_t, signal);
+                    }
                 }
-                child.wait()?;
-                return Ok(code);
             }
             if let Some(status) = child.try_wait()? {
                 return Ok(exit_status(status));
@@ -280,7 +296,8 @@ mod native {
 
     impl Reader<'_> {
         pub(crate) fn run(&self, task: Task<'_>, out: &File, mut err: &File) -> Result<u8> {
-            let interrupts = start()?;
+            PENDING.store(0, Ordering::Relaxed);
+            let interrupts = start(notify)?;
             let result = self.dispatch(task, out, err);
             if let Some(code) = interrupts.finish() {
                 return Ok(code);

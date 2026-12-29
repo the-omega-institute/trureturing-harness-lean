@@ -68,7 +68,7 @@ fn a_clean_child_exit_does_not_override_interruption() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{direct, io_message, launch, observed, phase, run};
+pub(crate) use native::{direct, io_message, launch, observed, phase, phase_to, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -137,6 +137,15 @@ mod native {
     }
 
     pub(crate) fn phase(name: &str, path: Option<&OsStr>, success: Option<bool>) {
+        phase_to(name, path, success, io::stderr());
+    }
+
+    pub(crate) fn phase_to(
+        name: &str,
+        path: Option<&OsStr>,
+        success: Option<bool>,
+        mut diagnostic: impl Write,
+    ) {
         // A child may handle TERM and return zero. The enclosing invocation
         // still reports cancellation and must not certify a successful phase.
         let success =
@@ -170,7 +179,7 @@ mod native {
         };
         if let Err(error) = emit() {
             let _ = writeln!(
-                io::stderr(),
+                diagnostic,
                 "LEAN_INSPECTOR_DIAGNOSTIC_UNAVAILABLE native phases: {}",
                 io_message(&error, path)
             );

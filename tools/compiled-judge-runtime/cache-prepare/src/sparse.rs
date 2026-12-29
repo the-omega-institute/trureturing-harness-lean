@@ -688,7 +688,7 @@ mod native {
 
     fn check_workspace(root: &Path, logs: &Path, mut cmd: Command) -> Result<u8> {
         use crate::dispatch::{foreground, supervise};
-        use crate::regenerate::{direct, io_message, phase, result_code};
+        use crate::regenerate::{direct, io_message, phase_to, result_code};
         use std::io::Write;
 
         const NAME: &str = "native-check-workspace-producer";
@@ -699,7 +699,7 @@ mod native {
         logged(logs, "producer-check", true, |out, mut err| {
             cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
             direct(&mut cmd)?;
-            phase(NAME, path.as_deref(), None);
+            phase_to(NAME, path.as_deref(), None, err);
             let result = foreground(|| {
                 if let Some(code) = crate::interrupt::signal_exit() {
                     return Ok(code);
@@ -723,7 +723,7 @@ mod native {
                 };
                 Ok(result_code(current))
             });
-            phase(NAME, path.as_deref(), Some(matches!(result, Ok(0))));
+            phase_to(NAME, path.as_deref(), Some(matches!(result, Ok(0))), err);
             result
         })
     }

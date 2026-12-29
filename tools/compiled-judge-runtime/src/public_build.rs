@@ -317,7 +317,8 @@ mod native {
             "timeout"
         };
         let mut lake = build_command("lake", root, false);
-        lake.args(["env", timer])
+        // Keep the timer and Lean in the Lake group that wait() stops.
+        lake.args(["env", timer, "--foreground"])
             .arg(budget)
             .arg("lean")
             .arg(path)

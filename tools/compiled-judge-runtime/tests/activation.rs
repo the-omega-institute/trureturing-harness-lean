@@ -418,12 +418,32 @@ mod controls {
                 }
             }
             "lake" => {
+                if env::var_os("PROBE_CANCEL").is_some() {
+                    use std::os::unix::process::CommandExt;
+                    // A default GNU timeout creates a new group. In foreground
+                    // mode both it and Lean stay in the Lake group.
+                    let mut timer = Command::new("probe-timer");
+                    if !args.iter().any(|a| a == "--foreground") {
+                        timer.process_group(0);
+                    }
+                    process::exit(timer.status().unwrap().code().unwrap());
+                }
                 let timer = if cfg!(target_os = "macos") {
                     "gtimeout"
                 } else {
                     "timeout"
                 };
-                assert_eq!(args, ["env", timer, "19", "lean", probe.to_str().unwrap()]);
+                assert_eq!(
+                    args,
+                    [
+                        "env",
+                        timer,
+                        "--foreground",
+                        "19",
+                        "lean",
+                        probe.to_str().unwrap()
+                    ]
+                );
                 assert!(checkout.try_lock().is_err());
                 env_assert("FULL_BUILD", "0");
                 for key in [
@@ -439,6 +459,7 @@ mod controls {
                 eprintln!("{}", env::var("DIAGNOSTIC").unwrap());
                 process::exit(env::var("LEAN_CODE").unwrap().parse().unwrap());
             }
+            "probe-timer" => wait_for_release(&root),
             _ => panic!("unexpected probe tool {name}"),
         }
     }
@@ -518,6 +539,32 @@ mod controls {
         flight.try_lock().unwrap();
         check(invoke().output().unwrap(), 2, "reason=flight-in-use");
         drop(flight);
+        symlink(env::current_exe().unwrap(), f.bin.join("probe-timer")).unwrap();
+        let mut run = invoke()
+            .env("PROBE_CANCEL", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !f.host.join("ready").exists() {
+            assert!(run.try_wait().unwrap().is_none());
+            assert!(start.elapsed() < std::time::Duration::from_secs(8));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: this test owns the live, unreaped probe.
+        assert_eq!(unsafe { libc::kill(run.id() as i32, libc::SIGTERM) }, 0);
+        check(
+            run.wait_with_output().unwrap(),
+            2,
+            "reason=probe-runner-failed",
+        );
+        fs::write(f.host.join("release-lake"), "").unwrap();
+        // The inherited descriptors close on exit. A surviving timer would
+        // resume the search and write a late result before dropping them.
+        File::open(&f.host).unwrap().lock().unwrap();
+        File::open(&probe).unwrap().lock().unwrap();
+        assert!(!f.host.join("lake-finished").exists(), "orphan timer");
         fs::remove_file(f.bin.join("lake")).unwrap();
         check(invoke().output().unwrap(), 2, "reason=probe-runner-failed");
     }

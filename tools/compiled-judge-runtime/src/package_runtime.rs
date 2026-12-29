@@ -661,10 +661,10 @@ mod native {
 
     const USAGE: &str = "usage: package-runtime [-h] issued_dir runtime_or_profiles output";
     const HELP: &str =
-        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, restore633/PLATFORM or profiles/PLATFORM.
+        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, restore633/PLATFORM, profiles/PLATFORM or preparation/PLATFORM.
 PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
 
-  issued_dir           directory containing pinned Lean and Scribe archives
+  issued_dir           directory containing pinned inputs for the selected issuer
   runtime_or_profiles  native launcher or, for profiles, original archive directory
   output               new archive or profile directory under an existing parent";
 

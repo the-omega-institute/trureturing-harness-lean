@@ -158,9 +158,6 @@ mod native {
     }
 
     fn clean(state: &Path) -> Result<()> {
-        if !state.exists() {
-            return Ok(());
-        }
         let entries = fs::read_dir(state).map_err(|e| io_message(&e, state.as_os_str()))?;
         for child in entries {
             let child = child.map_err(|e| io_message(&e, state.as_os_str()))?;
@@ -334,11 +331,30 @@ mod native {
             .ok_or("regenerate() missing 1 required positional argument: 'root'")?;
         let root = Path::new(root);
         let state = root.join(STATE);
-        if let Some(error) = super::refusal(argv.is_empty(), !argv.is_empty() && state.is_symlink())
-        {
+        // pathlib 3.12 treats these four errors as absent. In particular,
+        // a permission failure must be reported before invoking Lake.
+        let kind = if argv.is_empty() {
+            None
+        } else {
+            match fs::symlink_metadata(&state) {
+                Ok(meta) => Some(meta.file_type()),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOENT | libc::ENOTDIR | libc::EBADF | libc::ELOOP)
+                    ) =>
+                {
+                    None
+                }
+                Err(e) => return Err(io_message(&e, state.as_os_str()).into()),
+            }
+        };
+        if let Some(error) = super::refusal(argv.is_empty(), kind.is_some_and(|k| k.is_symlink())) {
             return Err(error.into());
         }
-        clean(&state)?;
+        if kind.is_some() {
+            clean(&state)?;
+        }
         invoke(root, argv)
     }
 
@@ -461,6 +477,66 @@ mod native {
             fs::write(&state, b"file")?;
             assert!(regenerate(&args, |_, _| panic!()).is_err());
             assert_eq!(fs::read(state)?, b"file");
+            Ok(())
+        }
+
+        #[test]
+        fn metadata_failure_is_not_an_empty_cache() -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir()?;
+            let state = root.path().join(STATE);
+            fs::create_dir_all(&state)?;
+            let report = state.join("report.zip");
+            fs::write(&report, b"prior")?;
+            let parent = state.parent().unwrap();
+            let original = fs::metadata(parent)?.permissions();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o600))?;
+            let inaccessible = fs::symlink_metadata(&state)
+                .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+            let args = [root.path().as_os_str().to_owned(), "reader".into()];
+            let mut called = false;
+            if inaccessible {
+                let result = regenerate(&args, |_, _| {
+                    called = true;
+                    Ok(())
+                });
+                fs::set_permissions(parent, original)?;
+                assert!(!called);
+                assert!(result.unwrap_err().to_string().contains("[Errno 13]"));
+                assert_eq!(fs::read(report)?, b"prior");
+            } else {
+                fs::set_permissions(parent, original)?;
+            }
+            // ENAMETOOLONG also exercises the error branch as root.
+            let long = root.path().join("x".repeat(512));
+            let args = [long.into_os_string(), "reader".into()];
+            assert!(regenerate(&args, |_, _| panic!()).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn absent_states_match_the_issued_pathlib_contract() -> Result<()> {
+            let other = tempfile::tempdir()?;
+            let build = other.path().join(".lake/build");
+            fs::create_dir_all(build.parent().unwrap())?;
+            let args = [other.path().as_os_str().to_owned(), "reader".into()];
+            for i in 0..3 {
+                match i {
+                    1 => fs::write(&build, b"preserved")?,
+                    2 => {
+                        fs::remove_file(&build)?;
+                        symlink("build", &build)?;
+                    }
+                    _ => {}
+                }
+                let mut called = false;
+                regenerate(&args, |_, _| {
+                    called = true;
+                    Ok(())
+                })?;
+                assert!(called);
+            }
+            assert_eq!(fs::read_link(build)?, Path::new("build"));
             Ok(())
         }
 

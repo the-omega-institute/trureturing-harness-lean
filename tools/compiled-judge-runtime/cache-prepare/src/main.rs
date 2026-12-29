@@ -2,6 +2,8 @@
 mod build_work;
 #[path = "../../src/byte_match.rs"]
 mod byte_match;
+#[path = "../../src/lake/guard.rs"]
+mod guard;
 mod regenerate;
 mod work_policy;
 // The worker and runtime also use archive admission and reader adapters.
@@ -36,6 +38,13 @@ fn prepare_request(host: bool, count: usize, regenerate: bool) -> bool {
     host && (count == 0 || count == 1 && regenerate)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (full && selected && workspace && reading && writing),
+))]
+fn admitted(full: bool, selected: bool, workspace: bool, reading: bool, writing: bool) -> bool {
+    full && selected && workspace && reading && writing
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::{
@@ -45,7 +54,7 @@ mod native {
     };
     use std::env;
     use std::ffi::{OsStr, OsString};
-    use std::fs;
+    use std::fs::{self, File, TryLockError};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -147,10 +156,74 @@ mod native {
         Ok(run_driver(&mut driver, "python3", &guard))
     }
 
+    // The prebuilt reader owns the writer and the launcher holds the install
+    // lock. Never create a lock file here or wait on the enclosing invocation.
+    // A conflicting flock alone does not identify its owner. Also bind the
+    // callback to the selected package, host and private prebuilt workspace.
+    fn guards(root: &Path, home: &Path) -> Result<(bool, bool)> {
+        let install = root.join("build/tools-releases/install.lock");
+        let lake = root.join(".lake");
+        let writer = crate::guard::path(&lake, &home.join(".cache/stratalint-lean-cache-guards"));
+        require_file(&install)?;
+        require_file(&writer)?;
+        let reading = matches!(
+            File::open(install)?.try_lock(),
+            Err(TryLockError::WouldBlock)
+        );
+        let writing = matches!(
+            File::open(writer)?.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        );
+        Ok((reading, writing))
+    }
+
+    fn callback(args: &[OsString]) -> Result<()> {
+        let [host, lake, level, flag, directory, build, target] = args else {
+            return Err("expected the prebuilt report build".into());
+        };
+        let root = env::current_dir()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let driver = env::var_os(REGENERATOR);
+        let view = Path::new(directory);
+        if Path::new(host) != root
+            || driver.as_deref() != Some(exe.as_os_str())
+            || lake.is_empty()
+            || level != "--log-level=error"
+            || flag != "-d"
+            || build != "build"
+            || target != ":moduleReports"
+        {
+            return Err("expected the cache preparation callback".into());
+        }
+        let selected = profile(exe.parent().unwrap())?;
+        let inputs = selected.inputs();
+        let installed = root.join(inputs);
+        require_file(&installed)?;
+        let bound = fs::read(installed)? == fs::read(exe.parent().unwrap().join(inputs))?;
+        let workspace = view.parent() == Some(root.join("tools").as_path())
+            && view
+                .file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b".report-workspace-"))
+            && kind(view)?.is_some_and(|k| k.is_dir());
+        let home = env::home_dir().ok_or("missing writer guard directory")?;
+        let (reading, writing) = guards(&root, &home)?;
+        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+        if !super::admitted(full, bound, workspace, reading, writing) {
+            return Err("expected a locked prebuilt report workspace".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn main(args: &[OsString]) -> u8 {
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
-            [op, rest @ ..] if op == "regenerate" => return crate::regenerate::run(rest),
+            [op, rest @ ..] if op == "regenerate" => {
+                if let Err(error) = callback(rest) {
+                    eprintln!("{NAME}: {error}");
+                    return 2;
+                }
+                return crate::regenerate::run(rest);
+            }
             [op, rest @ ..] if op == "record-build-work" => {
                 if let Err(error) = crate::build_work::record(rest) {
                     eprintln!("LEAN_BUILD_WORK_UNKNOWN {error}");
@@ -177,6 +250,46 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn callback_needs_the_install_reader_and_an_exclusive_cache_writer() -> Result<()> {
+            let host = tempfile::tempdir()?;
+            let root = host.path();
+            let (_, install) = shared_guard(root)?;
+            let locks = root.join(".cache/stratalint-lean-cache-guards");
+            fs::create_dir_all(&locks)?;
+            let path = crate::guard::path(&root.join(".lake"), &locks);
+            assert!(guards(root, root).is_err());
+            assert!(!path.exists());
+            let writer = File::create(path)?;
+            assert_eq!(guards(root, root)?, (false, false));
+            install.lock_shared()?;
+            writer.lock_shared()?;
+            assert_eq!(guards(root, root)?, (true, false));
+            writer.unlock()?;
+            writer.lock()?;
+            assert_eq!(guards(root, root)?, (true, true));
+            install.unlock()?;
+            assert_eq!(guards(root, root)?, (false, true));
+            Ok(())
+        }
+
+        #[test]
+        fn direct_regenerate_cannot_delete_or_run_a_command() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let state = root.path().join(".lake/build/lean-inspector");
+            fs::create_dir_all(&state)?;
+            let report = state.join("report.zip");
+            fs::write(&report, b"prior")?;
+            let args = [
+                "regenerate".into(),
+                root.path().as_os_str().to_owned(),
+                root.path().join("no-such-program").into_os_string(),
+            ];
+            assert_eq!(main(&args), 2);
+            assert_eq!(fs::read(report)?, b"prior");
+            Ok(())
+        }
 
         #[test]
         fn package_owns_the_choice_even_when_the_host_has_both_snapshots() -> Result<()> {

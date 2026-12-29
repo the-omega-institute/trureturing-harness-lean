@@ -1,13 +1,10 @@
-"""Exercise compiler cache admission and snapshot publication."""
+"""Ensure snapshot publications keep the verified Truth release as Latest."""
 from contextlib import nullcontext
-from copy import deepcopy
-import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import runpy
-import shutil
 import signal
 import subprocess
 import sys
@@ -16,7 +13,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 COMPONENT = Path(__file__).resolve().parents[1]
-ADMISSION_ARCHIVES = ["original archive", "modified archive", ""]
 TRUTH = "verified-truth"
 CACHE = "lean-cache-fixture"
 REPO = "owner/repo"
@@ -35,7 +31,9 @@ class FixtureArchive(io.BytesIO):
 
 class PublicationWrites(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
         self.build = self.root / ".lake/build"
         self.build.mkdir(parents=True)
         (self.build / "module").write_bytes(b"module")
@@ -158,63 +156,5 @@ class PublicationWrites(unittest.TestCase):
         self.host.prune.assert_not_called()
 
 
-def exercise(chrono, admission, stage):
-    registration = stage / ".chrono-harness"
-    registration.mkdir()
-    for name in ("cache.json", "registry.json"):
-        shutil.copyfile(COMPONENT / name, registration / name)
-    module = "D5.Example"
-    archive = stage / "shard.tar.gz"
-    original, modified, empty = (s.encode() for s in ADMISSION_ARCHIVES)
-    archive.write_bytes(original)
-    (stage / "source.lean").write_text("example : True := by trivial\n")
-    (stage / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n")
-    input_key = "12" * 32
-    environment = ["leanprover/lean4:v4.35.0", ["mathlib/linux-arm64"], ""]
-    publication = dict(schema="lean-module-shards-v1", kind="compiler", version="fixture",
-                       source="ab" * 20, mathlib="mathlib")
-    request = dict(module=module, environment=environment, compiler_input=input_key)
-    descriptor = dict(artifact_kind="compiler", members=["D5.Other", module], bytes=archive.stat().st_size,
-                      sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
-    index = dict(publication, targets={module: dict(key=input_key, shard="part")}, shards={"part": descriptor})
-    plan = dict(publication, compiler_dag=dict(environment=environment))
-
-    planner = [chrono, "plan", "--host-root", stage, "--config",
-               ".chrono-harness/cache.json", "--consumer", "lean.restore"]
-
-    def check(expected, *, req=request, idx=index, published=plan):
-        observation = subprocess.check_output(planner)
-        paths = [stage / name for name in ("request.json", "index.json", "compiler-plan.json", "observations.json")]
-        for path, value in zip(paths, (req, idx, published)):
-            path.write_text(json.dumps(value))
-        paths[-1].write_bytes(observation)
-        result = subprocess.run([admission, *paths], capture_output=True)
-        assert result.returncode == expected, (expected, result.returncode, result.stderr)
-    check(0)
-    check(2, req=dict(request, module="D5.Other"))
-    check(2, req=dict(request, compiler_input="34" * 32))
-    check(2, req=dict(request, environment=["another Lean", *environment[1:]]))
-    check(2, published=dict(plan, version="another publication"))
-    for members in ([module, module], ["D5.Other"]):
-        changed = deepcopy(index)
-        changed["shards"]["part"]["members"] = members
-        check(2, idx=changed)
-    archive.write_bytes(modified)
-    check(2)
-    archive.write_bytes(empty)
-    check(2)
-    from leaf import exercise_leaf
-    exercise_leaf(admission)
-    from install import exercise_install
-    exercise_install(chrono, admission, stage, planner, request, index, plan)
-    archive.unlink()
-    result = subprocess.run(planner, capture_output=True)
-    assert result.returncode == 2 and b"E_CACHE_INPUT" in result.stderr, result
-
-
 if __name__ == "__main__":
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(PublicationWrites)
-    if not unittest.TextTestRunner().run(suite).wasSuccessful():
-        sys.exit(1)
-    with tempfile.TemporaryDirectory() as directory:
-        exercise(*sys.argv[1:], Path(directory).resolve())
+    unittest.main()

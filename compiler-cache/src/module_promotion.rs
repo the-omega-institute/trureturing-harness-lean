@@ -4899,14 +4899,13 @@ pub mod runtime {
     }
 
     pub(crate) struct SavedPlan {
-        pub source: String,
         pub data: Vec<u8>,
         pub lanes: usize,
         pub shards: usize,
     }
 
     // Only a definitive absence may authorize a new checkout plan.
-    pub(crate) fn saved_compiler_plan() -> Result<Option<SavedPlan>> {
+    pub(crate) fn saved_compiler_plan() -> Result<(String, Option<SavedPlan>)> {
         crate::module_publication::runtime::admit_compiler_plan()?;
         if env::var("GITHUB_REPOSITORY")? != REPO {
             return Err("unexpected compiler repository".into());
@@ -4921,7 +4920,7 @@ pub mod runtime {
         verify_checkout(source)?;
         let tag = format!("lean-modules-{source}");
         let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
-            return Ok(None);
+            return Ok((source.to_owned(), None));
         };
         check_source(&release, &tag, source)?;
         let catalog = assets(&release)?;
@@ -4931,7 +4930,7 @@ pub mod runtime {
             asset.is_some_and(|a| a["state"] == "starter"),
             asset.and_then(|a| a["size"].as_u64()).unwrap_or(u64::MAX),
         ) {
-            return Ok(None);
+            return Ok((source.to_owned(), None));
         }
         let data = read_bytes(asset.ok_or("missing compiler plan")?)?;
         let plan: Value = serde_json::from_slice(&data)?;
@@ -4949,12 +4948,14 @@ pub mod runtime {
             .as_object()
             .ok_or("invalid saved shards")?
             .len();
-        Ok(Some(SavedPlan {
-            source: source.to_owned(),
-            data,
-            lanes,
-            shards,
-        }))
+        Ok((
+            source.to_owned(),
+            Some(SavedPlan {
+                data,
+                lanes,
+                shards,
+            }),
+        ))
     }
 
     pub(crate) fn compiler_outputs(lanes: usize) -> Result<()> {
@@ -4971,10 +4972,10 @@ pub mod runtime {
 
     fn replay() -> Result<ExitCode> {
         use std::io::Write;
-        let Some(saved) = saved_compiler_plan()? else {
+        let (source, Some(saved)) = saved_compiler_plan()? else {
             return Ok(ExitCode::from(3));
         };
-        verify_checkout(&saved.source)?;
+        verify_checkout(&source)?;
         std::io::stdout().lock().write_all(&saved.data)?;
         compiler_outputs(saved.lanes)?;
         Ok(ExitCode::SUCCESS)

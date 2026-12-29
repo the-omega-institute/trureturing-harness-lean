@@ -53,26 +53,31 @@ fn planner(kind: &[u8], report_checkout: bool) -> Planner {
     }
 }
 
-enum CompilerPlan<T, E> {
-    Saved(T),
-    Checkout,
+enum CompilerPlan<S, T, E> {
+    Saved(S, T),
+    Checkout(S),
     Unsupported,
     Failed(E),
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     match observed {
-        Err(error) => result == CompilerPlan::<T, E>::Failed(error),
-        Ok(Some(saved)) => result == CompilerPlan::<T, E>::Saved(saved),
-        Ok(None) => if supported { result is Checkout } else { result is Unsupported },
+        Err(error) => result == CompilerPlan::<S, T, E>::Failed(error),
+        Ok((source, Some(saved))) => result == CompilerPlan::<S, T, E>::Saved(source, saved),
+        Ok((source, None)) => if supported {
+            result == CompilerPlan::<S, T, E>::Checkout(source)
+        } else { result is Unsupported },
     },
 ))]
-fn compiler_plan<T, E>(observed: Result<Option<T>, E>, supported: bool) -> CompilerPlan<T, E> {
+fn compiler_plan<S, T, E>(
+    observed: Result<(S, Option<T>), E>,
+    supported: bool,
+) -> CompilerPlan<S, T, E> {
     match observed {
         Err(error) => CompilerPlan::Failed(error),
-        Ok(Some(saved)) => CompilerPlan::Saved(saved),
-        Ok(None) if supported => CompilerPlan::Checkout,
-        Ok(None) => CompilerPlan::Unsupported,
+        Ok((source, Some(saved))) => CompilerPlan::Saved(source, saved),
+        Ok((source, None)) if supported => CompilerPlan::Checkout(source),
+        Ok((_, None)) => CompilerPlan::Unsupported,
     }
 }
 
@@ -116,9 +121,15 @@ pub(crate) mod runtime {
         Ok(dir)
     }
 
-    fn checkout() -> Result<Value> {
+    fn checkout(missed: Option<String>) -> Result<Value> {
         let (capacity, workers) = crate::module_publication::runtime::compiler_limits()?;
-        let source = publication_source(false)?;
+        let source = match missed {
+            Some(source) => {
+                verify_checkout(&source)?;
+                source
+            }
+            None => publication_source(false)?,
+        };
         let dir = plan_directory()?;
         let (mathlib, version) =
             crate::module_page::runtime::mathlib()?.ok_or("missing mathlib manifest")?;
@@ -246,11 +257,11 @@ pub(crate) mod runtime {
             CompilerPlan::Unsupported => {
                 Err("compiler checkout planning unavailable after replay miss".into())
             }
-            CompilerPlan::Checkout => Ok(job()),
-            CompilerPlan::Saved(plan) => {
+            CompilerPlan::Checkout(source) => Ok(compiler_job(Some(source))),
+            CompilerPlan::Saved(source, plan) => {
                 let mut bytes = plan.data;
                 bytes.truncate(saved_end(&bytes));
-                publish(&plan_directory()?, &plan.source, plan.lanes, || Ok(bytes))?;
+                publish(&plan_directory()?, &source, plan.lanes, || Ok(bytes))?;
                 writeln!(
                     std::io::stdout().lock(),
                     "{{\"shards\":{},\"lanes\":{}}}",
@@ -270,7 +281,11 @@ pub(crate) mod runtime {
     }
 
     pub fn job() -> ExitCode {
-        match checkout() {
+        compiler_job(None)
+    }
+
+    fn compiler_job(missed: Option<String>) -> ExitCode {
+        match checkout(missed) {
             Ok(result) => {
                 println!("{result}");
                 ExitCode::SUCCESS

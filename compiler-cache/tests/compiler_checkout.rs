@@ -1492,7 +1492,22 @@ fn cold_plan_action(program: &str) {
         // After the first lookup, the ordinary fake Release serves metadata
         // and reads back the assets written by the real cold planner.
         let lookup = d.file("first-lookup", miss);
+        // Both Git readers now see a clean, valid B after the lookup for A.
+        let changed = run().env("MOVE_AFTER_MISS", "1").output().unwrap();
+        assert!(!lookup.exists());
+        assert_eq!(changed.status.code(), Some(1), "{miss}: {changed:?}");
+        let message = String::from_utf8_lossy(&changed.stderr);
+        assert!(
+            message.contains("compiler inputs differ from the checked-out commit"),
+            "{miss}: {message}"
+        );
+        assert!(changed.stdout.is_empty());
+        assert_eq!(read(&file), "old");
+        assert!(read(&outputs).is_empty() && read(&writes).is_empty());
+        fs::write(&lookup, miss).unwrap();
+        let start = std::time::Instant::now();
         let cold = run().output().unwrap();
+        let cold_us = start.elapsed().as_micros();
         assert!(cold.status.success(), "{miss}: {cold:?}");
         assert!(!lookup.exists());
         let saved = read(&d.0.join(PLAN));
@@ -1537,12 +1552,17 @@ fn cold_plan_action(program: &str) {
             let denied = run().env("GITHUB_OUTPUT", &d.0).output().unwrap();
             assert_eq!(denied.status.code(), Some(1), "{denied:?}");
         }
+        let start = std::time::Instant::now();
         let replay = run().output().unwrap();
+        let replay_us = start.elapsed().as_micros();
         assert!(replay.status.success(), "{replay:?}");
         assert_eq!(replay.stdout, b"{\"shards\":1,\"lanes\":1}\n");
         assert_eq!(read(&file), format!("{saved}\n"));
         assert_eq!(read(&outputs), format!("earlier=kept\n{matrix}"));
         assert_eq!(read(&writes), published);
+        println!(
+            "Compiler plan fixture miss={miss} shards={shards} lanes={lanes} checkout_us={cold_us} replay_us={replay_us}"
+        );
     }
 }
 
@@ -2734,6 +2754,11 @@ fn capture_report_workspace() {
 
 fn git(args: &[&str]) {
     let replay = fs::read_to_string("replay-case").ok();
+    let head = if env::var_os("MOVE_AFTER_MISS").is_some() && !Path::new("first-lookup").exists() {
+        "9876543210abcdef9876543210abcdef98765432"
+    } else {
+        SOURCE
+    };
     match args {
         ["rev-parse", "--show-prefix"] if Path::new("workspace-prefix").exists() => {
             send("workspace-prefix")
@@ -2772,12 +2797,12 @@ fn git(args: &[&str]) {
                 _ => panic!("unexpected ls-files {args:?}"),
             }
         }
-        ["rev-parse", "HEAD"] => println!("{SOURCE}"),
+        ["rev-parse", "HEAD"] => println!("{head}"),
         ["rev-parse", "--verify", "HEAD"] => {
             if replay.is_some() {
                 append("calls", "checkout");
             }
-            println!("{SOURCE}");
+            println!("{head}");
         }
         [
             "--no-optional-locks",
@@ -2792,7 +2817,7 @@ fn git(args: &[&str]) {
                 if replay.as_deref() == Some("moved") {
                     "other"
                 } else {
-                    SOURCE
+                    head
                 }
             );
         }

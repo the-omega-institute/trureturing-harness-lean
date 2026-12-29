@@ -218,7 +218,9 @@ fn advance(code: u8) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{binding, child, claim_rows, requested, run, selection, verify_modules};
+pub(crate) use native::{
+    binding, child, claim_rows, configured, requested, run, selection, verify_modules,
+};
 #[cfg(all(test, not(verus_keep_ghost)))]
 use native::{manifest, programs};
 
@@ -318,6 +320,12 @@ mod native {
         guard: &File,
         program: impl AsRef<std::ffi::OsStr>,
     ) -> Command {
+        let mut cmd = configured(driver, root, program);
+        inherit_guard(&mut cmd, guard);
+        cmd
+    }
+
+    pub(crate) fn configured(driver: &Command, root: &Path, program: impl AsRef<OsStr>) -> Command {
         let mut cmd = command(program);
         cmd.current_dir(root);
         for (key, value) in driver.get_envs() {
@@ -327,7 +335,6 @@ mod native {
                 cmd.env_remove(key);
             }
         }
-        inherit_guard(&mut cmd, guard);
         cmd
     }
 

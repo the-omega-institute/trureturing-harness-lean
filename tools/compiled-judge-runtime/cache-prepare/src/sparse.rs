@@ -338,7 +338,7 @@ pub(crate) use native::{
 mod native {
     use super::*;
     use crate::dispatch::{logged, Reader, Task};
-    use crate::ordinary::{child, reader, requested};
+    use crate::ordinary::{reader, requested};
     use crate::workspace::native::Result;
     use crate::{build_work::quoted, unique_json};
     use rustix::fs::{access, Access};
@@ -686,7 +686,7 @@ mod native {
             ]);
     }
 
-    fn check_workspace(root: &Path, logs: &Path, mut cmd: Command) -> Result<u8> {
+    fn check_workspace(root: &Path, logs: &Path, guard: &File, mut cmd: Command) -> Result<u8> {
         use crate::dispatch::{foreground, supervise};
         use crate::regenerate::{direct, io_message, phase_to, result_code};
         use std::io::Write;
@@ -698,7 +698,7 @@ mod native {
         query(root, &mut cmd);
         logged(logs, "producer-check", true, |out, mut err| {
             cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
-            direct(&mut cmd)?;
+            direct(&mut cmd, Some(guard))?;
             phase_to(NAME, path.as_deref(), None, err);
             let result = foreground(|| {
                 if let Some(code) = crate::interrupt::signal_exit() {
@@ -758,7 +758,12 @@ mod native {
                 );
             }
             if workspace_reader(root, producer)? {
-                let code = check_workspace(root, logs, child(driver, root, guard, "dotnet"))?;
+                let code = check_workspace(
+                    root,
+                    logs,
+                    guard,
+                    crate::ordinary::configured(driver, root, "dotnet"),
+                )?;
                 if code != 0 {
                     return Ok(Programs::Failed(code));
                 }
@@ -893,7 +898,7 @@ mod native {
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755))?;
             let mut cmd = Command::new(&tool);
             cmd.current_dir(root);
-            assert_eq!(check_workspace(root, root, cmd)?, 1);
+            assert_eq!(check_workspace(root, root, &tempfile::tempfile()?, cmd)?, 1);
             assert_eq!(fs::read(root.join("producer-check.exit.log"))?, b"1\n");
             Ok(())
         }

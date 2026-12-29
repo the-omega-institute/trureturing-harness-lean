@@ -304,7 +304,7 @@ mod native {
 
     // Last setup step for our inherited-environment commands. execve needs
     // the effective environment, including removals and the selected PATH.
-    pub(crate) fn direct(child: &mut Command) -> Result<()> {
+    pub(crate) fn direct(child: &mut Command, install: Option<&std::fs::File>) -> Result<()> {
         let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
         for (key, value) in child.get_envs() {
             if let Some(value) = value {
@@ -355,6 +355,18 @@ mod native {
                         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                     }
                 }
+                Ok(())
+            });
+        }
+        // Mark unrelated descriptors first. Only the producer query must
+        // retain the installation lock if its launcher dies during MSBuild.
+        if let Some(guard) = install {
+            crate::workspace::native::inherit_guard(child, guard);
+        }
+        // SAFETY: after fork, only signal, execve and errno operations run.
+        // The closure owns all the C strings and their pointer arrays.
+        unsafe {
+            child.pre_exec(move || {
                 libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
                 let mut first_error = None;
                 let mut last = io::Error::from_raw_os_error(libc::ENOENT);
@@ -389,7 +401,7 @@ mod native {
         if regenerate {
             child.env(REGENERATE, "1");
         }
-        direct(&mut child)?;
+        direct(&mut child, None)?;
         if let Some(channel) = &mut relay {
             channel.poll()?;
         }

@@ -43,7 +43,7 @@ pub(in crate::lake) struct Failure {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn publish(lake: &Path, revision: &str, overwrite: bool) -> Result<()> {
+fn publish(lake: &Path, revision: &str) -> Result<()> {
     fs::create_dir_all(lake)?;
     let mut staged = tempfile::Builder::new()
         .prefix(".stratalint-lean-cache-stamp.")
@@ -67,12 +67,7 @@ pub(super) fn publish(lake: &Path, revision: &str, overwrite: bool) -> Result<()
         },
     )?;
     staged.write_all(b"\n")?;
-    if overwrite {
-        staged.persist(lake.join(FILE))
-    } else {
-        staged.persist_noclobber(lake.join(FILE))
-    }
-    .map_err(|e| e.error)?;
+    staged.persist(lake.join(FILE)).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -113,7 +108,7 @@ fn produce(
         return Err((Directory, message.into()));
     }
     let result = inventory(lake);
-    publish(lake, revision, true).map_err(|e| {
+    publish(lake, revision).map_err(|e| {
         (
             Publication,
             format!("cache producer stamp publication failed: {e}"),
@@ -124,28 +119,14 @@ fn produce(
 
 #[cfg(not(verus_keep_ghost))]
 impl Admission {
-    pub(in crate::lake) fn reproduce(
+    pub(super) fn fetch_dependencies(
         &self,
-        program: &str,
+        existing: bool,
     ) -> std::result::Result<Inventory, Failure> {
-        self.fetch_with(true, || {
+        self.fetch_with(existing, || {
             dependencies::run(
                 self.root(),
-                program,
-                &["exe", "cache", "get"],
-                dependencies::fetch_budget(),
-            )
-        })
-    }
-
-    pub(in crate::lake) fn fetch_new(
-        &self,
-        program: &str,
-    ) -> std::result::Result<Inventory, Failure> {
-        self.fetch_with(false, || {
-            dependencies::run(
-                self.root(),
-                program,
+                "lake",
                 &["exe", "cache", "get"],
                 dependencies::fetch_budget(),
             )

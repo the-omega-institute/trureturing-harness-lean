@@ -4,7 +4,6 @@ mod archive;
 mod cache;
 mod command;
 mod dependencies;
-mod donor;
 mod guard;
 mod pins;
 mod policy;
@@ -51,8 +50,7 @@ pub(super) fn dispatch(args: &[OsString], host: &str, reader: &str, producer: &s
     ) {
         return None;
     }
-    let (donor, command) = request?;
-    Some(writer::shard(&root, donor, command))
+    Some(writer::shard(&root, request?))
 }
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn launch_message(cmd: &Command, error: &io::Error) -> String {

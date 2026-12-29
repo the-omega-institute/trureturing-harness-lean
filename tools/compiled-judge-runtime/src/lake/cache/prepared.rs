@@ -32,22 +32,19 @@ pub(in crate::lake) struct Prepared {
     pub(in crate::lake) inventory: (Option<usize>, Vec<String>),
     pub(in crate::lake) archive: Attempt,
     pub(in crate::lake) project: Warmth,
-    pub(super) donor: Option<PathBuf>,
-    pub(super) trace: clonefile::Trace,
-    pub(super) additive: bool,
-    pub(super) linked_donor: bool,
+    linked: bool,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Prepared {
     pub(in crate::lake) fn from_fetch(
         admission: &Admission,
-        program: &str,
         existing: bool,
         mut project: Warmth,
-        stamp_miss: Option<&'static str>,
-        mut reason: Option<String>,
+        linked: bool,
     ) -> Result<Self> {
+        let stamp_miss = existing.then_some("missing");
+        let mut reason = existing.then(|| "cache producer stamp is absent".to_owned());
         let lake = admission.root().join(".lake");
         let mut archive = Attempt::not_attempted();
         let append = |reason: &mut Option<String>, message: &str| {
@@ -58,22 +55,16 @@ impl Prepared {
                 *reason = Some(message.to_owned());
             }
         };
-        let outcome = if existing {
-            admission.reproduce(program)
-        } else {
-            append(
-                &mut reason,
-                "refusing to clone .lake and running lake exe cache get",
-            );
-            admission.fetch_new(program)
-        };
+        let outcome = admission.fetch_dependencies(existing);
         let (status, method, inventory) = match outcome {
             Ok(inventory) => {
                 if existing {
                     append(&mut reason, "ran the current-pin producer in place; the pin-identity stamp was published after the producer completed");
                 } else {
                     append(&mut reason, "used lake exe cache get");
-                    archive = Self::after_install(admission, &mut project)?;
+                    if !linked {
+                        archive = Self::after_install(admission, &mut project)?;
+                    }
                 }
                 ("fetched", "cache-get", inventory)
             }
@@ -87,10 +78,7 @@ impl Prepared {
                     inventory: (None, vec![]),
                     archive,
                     project,
-                    donor: None,
-                    trace: Default::default(),
-                    additive: false,
-                    linked_donor: false,
+                    linked,
                 });
             }
             Err(error) => {
@@ -121,14 +109,11 @@ impl Prepared {
             inventory,
             archive,
             project,
-            donor: None,
-            trace: Default::default(),
-            additive: false,
-            linked_donor: false,
+            linked,
         })
     }
 
-    pub(super) fn after_install(admission: &Admission, project: &mut Warmth) -> Result<Attempt> {
+    fn after_install(admission: &Admission, project: &mut Warmth) -> Result<Attempt> {
         let archive = match project {
             Warmth::Cold => archive::fetch(admission, false)?,
             Warmth::Warm => Attempt::skipped("project olean state is warm"),
@@ -140,9 +125,14 @@ impl Prepared {
         Ok(archive)
     }
 
-    pub(in crate::lake) fn matching(admission: &Admission, mut project: Warmth) -> Result<Self> {
+    pub(in crate::lake) fn matching(
+        admission: &Admission,
+        mut project: Warmth,
+        linked: bool,
+    ) -> Result<Self> {
         let lake = admission.owned_lake()?;
         let archive = match project {
+            Warmth::Cold if linked => Attempt::not_attempted(),
             Warmth::Cold => match inspect(&lake.join("build")) {
                 Ok(None) => archive::fetch(admission, false)?,
                 Ok(Some(_)) => Attempt::skipped("content root already exists"),
@@ -154,10 +144,10 @@ impl Prepared {
         if matches!(archive.outcome, ArchiveOutcome::Unpacked) {
             project = Warmth::probe(&lake.join("build/lib/lean"));
         }
-        Ok(Self::present(lake, project, archive))
+        Ok(Self::present(lake, project, archive, linked))
     }
 
-    pub(in crate::lake) fn present(lake: &Path, project: Warmth, archive: Attempt) -> Self {
+    fn present(lake: &Path, project: Warmth, archive: Attempt, linked: bool) -> Self {
         Self {
             status: "present",
             method: "none",
@@ -166,10 +156,7 @@ impl Prepared {
             inventory: inventory(lake),
             archive,
             project,
-            donor: None,
-            trace: Default::default(),
-            additive: false,
-            linked_donor: false,
+            linked,
         }
     }
 
@@ -180,10 +167,6 @@ impl Prepared {
             Some(&admission.pins.identity),
         );
         receipt.method = self.method;
-        receipt.donor = self.donor.as_deref();
-        receipt.clonefile_attempts = self.trace.attempts;
-        receipt.clonefile_errnos = &self.trace.errnos;
-        receipt.clonefile_cleanup_error = self.trace.cleanup.as_deref();
         receipt.stamp_miss = self.stamp_miss;
         receipt.reason = self.reason.as_deref();
         receipt.mathlib_missing_olean_files = self.inventory.0;
@@ -203,7 +186,7 @@ impl Prepared {
                 Ok(state) => {
                     return writer::execute(admission, argv, state, self.receipt(admission))
                 }
-                Err(e) => self.observation_failure(admission, e.to_string()),
+                Err(e) => self.observation_failure(e.to_string()),
             }
         }
         let line = self.receipt(admission).render()?;
@@ -211,34 +194,19 @@ impl Prepared {
         Ok(2)
     }
 
-    fn observation_failure(&mut self, admission: &Admission, reason: String) {
+    fn observation_failure(&mut self, reason: String) {
         self.status = "failed";
         self.method = "none";
         self.inventory = (None, vec![]);
-        if let Some(main) = self.donor.as_deref().filter(|_| self.linked_donor) {
-            self.reason = Some(provision::linked_failure(
-                admission.root(),
-                main,
-                Some(reason),
-                false,
-            ));
-            self.trace = Default::default();
-            return;
-        }
         self.archive = Attempt::not_attempted();
         self.reason = Some(reason);
-        self.donor = None;
     }
 
     fn observe(&mut self, admission: &Admission) -> Result<State> {
         let lake = admission.owned_lake()?;
-        if self.additive {
-            return Ok(State::inspect(lake));
-        }
         let probe_mathlib = || Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean"));
         let mut mathlib = (self.status == "present").then(probe_mathlib);
-        let linked = worktrees::locate(admission.root())?.linked;
-        if linked {
+        if self.linked {
             self.archive = Attempt::skipped("linked worktree: release archive disabled");
         } else if check_archive_age(&mathlib, &self.project, self.archive.outcome) {
             match archive::expired(admission.root(), std::time::SystemTime::now()) {

@@ -1,15 +1,5 @@
 //! Start the shard writer under the physical cache lock. A prebuilt member
 //! list still goes through full admission.
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
-
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok <==> (nonempty && !reserved),
-))]
-fn valid_donor(nonempty: bool, reserved: bool) -> bool {
-    nonempty && !reserved
-}
-
 #[cfg(not(verus_keep_ghost))]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
@@ -65,28 +55,19 @@ pub(super) fn execute(
     ))
 }
 
-// The worker writes prebuilt into members.json. The launcher still sends
-// a regular reader command, optionally with its explicit donor repository.
+// Issued launchers can still insert a source argument. Consume it here
+// without resolving the path or handing this shard back to the managed reader.
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn shard_reader(args: &[OsString]) -> Option<(Option<&Path>, &[OsString])> {
+pub(super) fn shard_reader(args: &[OsString]) -> Option<&[OsString]> {
     let [_, verb, rest @ ..] = args else {
         return None;
     };
     if verb != "with-cache-reader" {
         return None;
     }
-    let (donor, command) = match rest {
-        [sep, command @ ..] if sep == "--" => (None, command),
-        [key, value, sep, command @ ..] if key == "--donor-repository" && sep == "--" => {
-            let text = value.to_str()?;
-            if !valid_donor(
-                !text.trim().is_empty(),
-                matches!(text, "--path" | "--donor-repository" | "--"),
-            ) {
-                return None;
-            }
-            (Some(Path::new(value)), command)
-        }
+    let command = match rest {
+        [sep, command @ ..] if sep == "--" => command,
+        [key, _, sep, command @ ..] if key == "--donor-repository" && sep == "--" => command,
         _ => return None,
     };
     let (_, prefix) = command.split_last()?;
@@ -99,14 +80,14 @@ pub(super) fn shard_reader(args: &[OsString]) -> Option<(Option<&Path>, &[OsStri
             "run",
             "leanInspector/shardModuleReports",
         ])
-    .then_some((donor, command))
+    .then_some(command)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn shard(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> u8 {
+pub(super) fn shard(root: &Path, argv: &[OsString]) -> u8 {
     let result = (|| -> Result<u8> {
         let signals = crate::interrupt::start(crate::interrupt::record)?;
-        let status = run(root, donor, argv);
+        let status = run(root, argv);
         let interrupted = signals.finish();
         if let Some(code) = interrupted {
             eprintln!("LEAN_CACHE_INTERRUPTED exit={code}");
@@ -120,12 +101,9 @@ pub(super) fn shard(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> u8 
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn run(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> Result<u8> {
-    let donor = donor.map(std::path::absolute).transpose()?;
+fn run(root: &Path, argv: &[OsString]) -> Result<u8> {
     match admission::enter(root) {
-        Ok(admission) => {
-            cache::prepare(&admission, "lake", donor.as_deref())?.finish(&admission, argv)
-        }
+        Ok(admission) => cache::prepare(&admission)?.finish(&admission, argv),
         Err(failure) => failure.render(root).and_then(|message| {
             io::stderr().write_all(&message)?;
             Ok(2)

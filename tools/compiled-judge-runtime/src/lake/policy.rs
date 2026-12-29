@@ -36,52 +36,6 @@ pub fn dependency_seconds(seconds: i32) -> u64 {
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub enum ExistingStamp {
-    Match,
-    Missing,
-    Corrupt,
-    Mismatch,
-}
-
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub enum ExistingCache {
-    Present,
-    ArchiveIfClear,
-    LinkedCold,
-    LinkedBuild,
-    LinkedReplace,
-    MainReplace,
-    DonorIfClear,
-    Reproduce,
-}
-
-// Only for an existing .lake directory. A matching non-cold checkout
-// returns before any worktree enumeration.
-#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
-    (route == ExistingCache::Present) <==> (stamp == ExistingStamp::Match && !cold),
-    (route == ExistingCache::ArchiveIfClear) <==> (stamp == ExistingStamp::Match && cold && !linked),
-    (route == ExistingCache::LinkedCold) <==> (stamp == ExistingStamp::Match && cold && linked),
-    (route == ExistingCache::LinkedBuild) <==> (stamp == ExistingStamp::Missing && linked),
-    (route == ExistingCache::LinkedReplace) <==> (linked && (stamp == ExistingStamp::Corrupt || stamp == ExistingStamp::Mismatch)),
-    (route == ExistingCache::MainReplace) <==> (!linked && stamp == ExistingStamp::Mismatch),
-    (route == ExistingCache::DonorIfClear) <==> (!linked && stamp == ExistingStamp::Missing && cold),
-    (route == ExistingCache::Reproduce) <==> (!linked && (stamp == ExistingStamp::Corrupt || (stamp == ExistingStamp::Missing && !cold))),
-))]
-pub fn existing_cache(stamp: ExistingStamp, cold: bool, linked: bool) -> ExistingCache {
-    match stamp {
-        ExistingStamp::Match if !cold => ExistingCache::Present,
-        ExistingStamp::Match if linked => ExistingCache::LinkedCold,
-        ExistingStamp::Match => ExistingCache::ArchiveIfClear,
-        ExistingStamp::Missing if linked => ExistingCache::LinkedBuild,
-        ExistingStamp::Missing if cold => ExistingCache::DonorIfClear,
-        ExistingStamp::Missing => ExistingCache::Reproduce,
-        ExistingStamp::Mismatch if !linked => ExistingCache::MainReplace,
-        ExistingStamp::Corrupt if !linked => ExistingCache::Reproduce,
-        _ => ExistingCache::LinkedReplace,
-    }
-}
-
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub enum CacheProbe {
     Refuse,
     Consent,
@@ -154,41 +108,6 @@ pub fn archive_consistent(outcome: ArchiveOutcome, success: bool) -> bool {
         ArchiveOutcome::Skipped | ArchiveOutcome::Unpacked => success,
         ArchiveOutcome::Miss | ArchiveOutcome::Rejected => !success,
         ArchiveOutcome::Failed => true,
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum CopyRoute {
-    Fresh,
-    Replace,
-    MissingBuild,
-    LinkedCold,
-}
-
-pub enum DonorAction {
-    Unavailable,
-    ReseedRequired,
-    RestoreBuild,
-    Clone,
-    Replace,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
-    (action == DonorAction::Unavailable) <==> !available,
-    (action == DonorAction::Replace) <==> (available && route == CopyRoute::Replace),
-    (action == DonorAction::Clone) <==> (available && route == CopyRoute::Fresh),
-    (action == DonorAction::RestoreBuild) <==> (available && route == CopyRoute::MissingBuild),
-    (action == DonorAction::ReseedRequired) <==> (available && route == CopyRoute::LinkedCold),
-))]
-pub fn donor_action(route: CopyRoute, available: bool) -> DonorAction {
-    if !available {
-        return DonorAction::Unavailable;
-    }
-    match route {
-        CopyRoute::LinkedCold => DonorAction::ReseedRequired,
-        CopyRoute::MissingBuild => DonorAction::RestoreBuild,
-        CopyRoute::Fresh => DonorAction::Clone,
-        CopyRoute::Replace => DonorAction::Replace,
     }
 }
 

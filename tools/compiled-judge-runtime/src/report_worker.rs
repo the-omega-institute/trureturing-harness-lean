@@ -349,6 +349,7 @@ mod native {
             .env(PRODUCER_DLL, &dll)
             .env(READER_DLL, &dll)
             .env(READER_HOST, root)
+            .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY")
             .env_remove(WORKER_STAGE)
             .env_remove(WORKER_PYTHON);
         // The private shims pin the original Git and .NET executables for

@@ -109,6 +109,16 @@ Run `trureturing-compiled-judge-runtime --host-root HOST build [TARGET ...]` in 
 
 Named targets and empty target lists follow the original Make admission rules. A full build requires `FULL_BUILD=1`. The launcher uses the bundled managed cache reader by default and honors a nonempty `STRATALINT_LEAN_PRODUCER_DLL` override.
 
+## Report shard inputs
+
+Both Report lanes use the selected checkout. The worker drops the donor
+environment setting. A source argument from an issued launcher is consumed
+without opening the path. Missing inputs use the pinned Mathlib producer.
+A mismatched or unreadable producer stamp stops the shard and leaves the
+directory intact. Only an unlinked checkout can restore the Release archive.
+The receipt retains empty source and copy fields. Cold compilation still
+requires consent.
+
 ## Ensure the compiler cache
 
 Use `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST ensure-cache` for the public cache ensure command. The runtime activates the original launcher and maintenance observer, selects the managed cache reader and forwards the native receipt. A caller may supply a donor or a reader and set `LEAN_CACHE_RESTORE_DEPENDENCIES=1` for a linked checkout. The compile layer uses `fetch-mathlib` to run the original guarded `lake exe cache get` when the receipt identifies missing dependency oleans.

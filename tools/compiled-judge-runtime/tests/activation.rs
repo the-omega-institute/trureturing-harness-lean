@@ -684,6 +684,17 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
     fn mock_lake(args: &[String]) {
         let root = host();
         assert_eq!(env::current_dir().unwrap(), root);
+        assert!(env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").is_none());
+        if args == ["exe", "cache", "get"] {
+            let lake = root.join(".lake");
+            fs::create_dir_all(&lake).unwrap();
+            fs::write(lake.join("fetched"), "own checkout").unwrap();
+            if env::var_os("FETCH_FAIL").is_some() {
+                eprintln!("dependency unavailable");
+                process::exit(42);
+            }
+            return;
+        }
         assert_eq!(args, &SHARD[1..]);
         assert_eq!(
             fs::read_to_string(&args[5]).unwrap(),
@@ -716,13 +727,14 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         cmd.arg(env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap())
             .arg("with-cache-reader");
         if final_lane {
-            cmd.args(["--donor-repository", "donor with spaces"]);
+            cmd.arg("--donor-repository")
+                .arg(env::var_os("SOURCE_ARG").unwrap_or_else(|| "donor with spaces".into()));
         }
         cmd.arg("--").args(SHARD);
         // Every non-shard invocation must reach the original process unchanged.
         if env::var_os("CHECK_FORWARDING").is_some() {
             for case in [
-                "scope", "root", "dll", "producer", "prebuilt", "arity", "verb", "donor", "target",
+                "scope", "root", "dll", "producer", "prebuilt", "arity", "verb", "target",
             ] {
                 let mut original = Command::new("dotnet");
                 original.env("FORWARDED", case);
@@ -743,9 +755,6 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                     "prebuilt" => args.insert(2, "--prebuilt".into()),
                     "arity" => args.push("extra".into()),
                     "verb" => args[1] = "another".into(),
-                    "donor" => {
-                        args.splice(2..2, ["--donor-repository".into(), "--path".into()]);
-                    }
                     "target" => args[8] = "leanInspector/reportScope".into(),
                     _ => unreachable!(),
                 }
@@ -784,6 +793,7 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 .env("HOME", root)
                 .env("LAKE_EXIT", "0")
                 .env("TEST_WRITER", "1")
+                .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "forbidden")
                 .env_remove(CONFIG);
             call
         };
@@ -927,50 +937,105 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
                 .unwrap();
         }
 
-        // A matching warm cache never consults the explicit donor. Start
-        // again without a target so the final lane must enumerate that donor.
-        let donor = root.join("donor with spaces");
-        for space in ["", "Reg", "tools/lean-inspector-reg"] {
-            fs::create_dir_all(donor.join(space)).unwrap();
-            for name in ["lakefile.toml", "lake-manifest.json"] {
-                let path = Path::new(space).join(name);
-                fs::copy(root.join(&path), donor.join(&path)).unwrap();
+        // Neither a mismatched nor a corrupt stamp grants permission to
+        // replace a working checkout. Both lanes recover on the original pin.
+        let identity = lake.join(".stratalint-lean-cache-stamp.json");
+        let mut wrong = stamp.clone();
+        wrong["mathlib_revision"] = json!("b".repeat(40));
+        for (bad, reason) in [(wrong.to_string(), "mismatch"), ("{".into(), "corrupt")] {
+            fs::write(&identity, &bad).unwrap();
+            for lane in [WORK, FINAL] {
+                Fixture::assert_run(launch(lane).output().unwrap(), 2, reason);
+                assert_eq!(fs::read(&old).unwrap(), b"original");
+                assert_eq!(fs::read_to_string(&identity).unwrap(), bad);
             }
         }
-        fs::copy(root.join("lean-toolchain"), donor.join("lean-toolchain")).unwrap();
-        fs::rename(&lake, donor.join(".lake")).unwrap();
-        symlink(env::current_exe().unwrap(), f.bin.join("lsof")).unwrap();
-        let seeded = launch(FINAL).env("TMPDIR", root).output().unwrap();
-        if cfg!(target_os = "macos") {
-            Fixture::assert_run(seeded.clone(), 0, "lake diagnostic");
-            assert!(String::from_utf8(seeded.stdout)
-                .unwrap()
-                .contains(r#""status":"seeded""#));
-            assert_eq!(fs::read(&old).unwrap(), b"original");
-        } else {
-            Fixture::assert_run(seeded, 2, "clonefile(2) requires macOS");
-            assert!(!lake.exists());
-        }
-        assert_eq!(
-            fs::read(donor.join(".lake/build/lib/lean/A.zip")).unwrap(),
-            b"original"
+        fs::write(&identity, stamp.to_string()).unwrap();
+        Fixture::assert_run(invoke(), 0, "lake diagnostic");
+        // The issued final lane can still supply a source argument. A
+        // reserved-looking value must not send the shard back to dotnet.
+        Fixture::assert_run(
+            launch(FINAL).env("SOURCE_ARG", "--path").output().unwrap(),
+            0,
+            "lake diagnostic",
         );
+        let other = root.join("donor with spaces");
+        fs::create_dir_all(&other).unwrap();
+        fs::rename(&lake, other.join(".lake")).unwrap();
+        let marker = root.join(".git");
+        let invoked = root.join("archive-invoked");
+        let script = root.join("tools/scripts/worktree/lean-cache-publish.sh");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, ": > archive-invoked\nexit 1\n").unwrap();
+        for (lane, linked) in [(WORK, false), (FINAL, false), (WORK, true), (FINAL, true)] {
+            assert!(!invoked.exists());
+            if linked {
+                fs::write(&marker, "gitdir: .private").unwrap();
+            }
+            let failed = launch(lane).env("FETCH_FAIL", "1").output().unwrap();
+            Fixture::assert_run(failed.clone(), 2, "COLD_BUILD_REFUSED");
+            assert!(String::from_utf8_lossy(&failed.stdout).contains("dependency unavailable"));
+            assert!(!lake.exists());
+            let recovered = launch(lane)
+                .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
+                .output()
+                .unwrap();
+            Fixture::assert_run(recovered.clone(), 0, "lake diagnostic");
+            let line = recovered.stdout.split(|b| *b == b'\n').next().unwrap();
+            let receipt: serde_json::Value =
+                serde_json::from_slice(line.strip_prefix(b"LEAN_CACHE ").unwrap()).unwrap();
+            assert_eq!(receipt["status"], "fetched");
+            assert_eq!(receipt["method"], "cache-get");
+            assert_eq!(receipt["clonefile_attempts"], 0);
+            assert_eq!(receipt["donor"], serde_json::Value::Null);
+            assert_eq!(receipt["cold_build_consent"], true);
+            assert_eq!(invoked.exists(), !linked);
+            if linked {
+                assert_eq!(
+                    receipt["archive_skip_reason"],
+                    "linked worktree: release archive disabled"
+                );
+            } else {
+                fs::remove_file(&invoked).unwrap();
+            }
+            assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
+            assert!(!old.exists());
+            assert_eq!(
+                fs::read(other.join(".lake/build/lib/lean/A.zip")).unwrap(),
+                b"original"
+            );
+            assert!(!writer_lock(&other).exists());
+            assert!(!root.join("unexpected-git").exists());
+            Fixture::assert_run(launch(lane).output().unwrap(), 2, "COLD_BUILD_REFUSED");
+            assert_eq!(invoked.exists(), !linked);
+            if !linked {
+                fs::remove_file(&invoked).unwrap();
+            }
+            fs::remove_dir_all(&lake).unwrap();
+        }
         guard.try_lock().unwrap();
     }
 
     fn mock_report_child(name: &str, args: &[String]) {
-        if env::var_os("TEST_WRITER").is_some() {
-            if name == "git" {
-                let donor = host().join("donor with spaces");
-                assert_eq!(env::current_dir().unwrap(), donor);
-                assert_eq!(args, ["worktree", "list", "--porcelain", "-z"]);
-                print!("worktree {}\0\0", donor.display());
-                return;
+        if env::var_os("TEST_WRITER").is_some() && name == "git" {
+            let root = host();
+            assert_eq!(env::current_dir().unwrap(), root);
+            match args
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["rev-parse", "--absolute-git-dir"] => {
+                    println!("{}", root.join(".private").display())
+                }
+                ["rev-parse", "--git-common-dir"] => println!("{}", root.join(".common").display()),
+                _ => {
+                    fs::write(root.join("unexpected-git"), "unexpected invocation").unwrap();
+                    panic!("unexpected git command: {args:?}");
+                }
             }
-            if name == "lsof" {
-                assert_eq!(args, ["-Fpcn", "-a", "-d", "cwd"]);
-                return;
-            }
+            return;
         }
         if name == "dotnet" && env::var_os("FORWARDED").is_some() {
             println!("{}", serde_json::to_string(args).unwrap());

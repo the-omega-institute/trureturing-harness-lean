@@ -29,7 +29,7 @@ pub(super) enum Failure {
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
-struct Guard(File);
+pub(super) struct Guard(pub(super) File);
 
 #[cfg(not(verus_keep_ghost))]
 impl Drop for Guard {

@@ -44,7 +44,7 @@ impl Drop for Guard {
 #[derive(Debug)]
 pub(super) struct Admission {
     checkout: File,
-    writer: File,
+    writer: Option<File>,
     installation: Option<Guard>,
     lake: PathBuf,
     pub(super) pins: pins::Snapshot,
@@ -57,7 +57,9 @@ impl Admission {
     // file descriptions and let the last writer's close release them.
     pub(super) fn protect(&self, cmd: &mut Command) {
         inherit_guard(cmd, &self.checkout);
-        inherit_guard(cmd, &self.writer);
+        if let Some(writer) = &self.writer {
+            inherit_guard(cmd, writer);
+        }
         if let Some(installation) = &self.installation {
             inherit_guard(cmd, &installation.0);
         }
@@ -209,18 +211,45 @@ pub(super) fn acquire(
     if lake.is_symlink() {
         return Err(Failure::Symlink(pins.identity));
     }
-    let checkout = guard::checkout(root).map_err(|failure| match failure {
-        guard::Failure::Busy(_contention) => Failure::WriterBusy(pins.identity.clone()),
-        guard::Failure::Failed(message) => Failure::Producer(message),
-    })?;
+    let checkout = checkout(root, &pins)?;
     let workspace = reg::check(root, config).map_err(|e| Failure::Workspace(e.to_string()))?;
     Ok(Admission {
         checkout,
-        writer,
+        writer: Some(writer),
         installation,
         lake,
         pins,
         workspace,
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn checkout(root: &Path, pins: &pins::Snapshot) -> std::result::Result<File, Failure> {
+    guard::checkout(root).map_err(|failure| match failure {
+        guard::Failure::Busy(_contention) => Failure::WriterBusy(pins.identity.clone()),
+        guard::Failure::Failed(message) => Failure::Producer(message),
+    })
+}
+
+// Actions owns only this checkout. Its private input directory is never
+// installed in the checkout's tools tree.
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn actions(
+    root: &Path,
+    pins: pins::Snapshot,
+) -> std::result::Result<Admission, Failure> {
+    let checkout = checkout(root, &pins)?;
+    let lake = root.join(".lake");
+    if lake.is_symlink() {
+        return Err(Failure::Symlink(pins.identity));
+    }
+    Ok(Admission {
+        checkout,
+        writer: None,
+        installation: None,
+        lake,
+        pins,
+        workspace: None,
     })
 }
 

@@ -133,7 +133,13 @@ requires consent.
 
 ## Ensure the compiler cache
 
-Use `FULL_BUILD=1 trureturing-compiled-judge-runtime --host-root HOST ensure-cache` for the Actions dependency check. The runtime activates the original launcher and maintenance observer, selects the managed cache reader and forwards the native receipt. A caller may supply a donor or a reader and set `LEAN_CACHE_RESTORE_DEPENDENCIES=1` for a linked checkout. The compile layer uses `fetch-mathlib` to run the original guarded `lake exe cache get` when the receipt identifies missing dependency oleans.
+The four Actions callers still use the issued managed preparation and guarded Mathlib fallback until the independent package and host switch are verified. Keep their pins available for rollback.
+
+The native Actions preparation command is `trureturing-report-worker --host-root HOST ensure-cache`. It requires `GITHUB_ACTIONS=true` and `FULL_BUILD=1`. It reads the live root, Reg and the three private Inspector manifest and Lake file pairs. A checkout directory descriptor serializes producers. No installation, home lock, donor, Report shard or full project build is involved.
+
+A matching stamp retains the existing outputs. Missing or corrupt stamps allow in-place repair. A different Mathlib partition or platform requires checking Omega before replacing the stale directory. The command counts missing Mathlib outputs and emits one `LEAN_CACHE` line on stdout for successful or degraded preparation. The caller may skip the separate fetch only when the receipt confirms warm Mathlib and zero missing outputs. Errors go to stderr with exit 2. INT and TERM take precedence with exits 130 and 143. The optional `lean-cache-ensure.jsonl` maintenance log is independent of the verdict.
+
+Verus checks the production decisions for admission, repair, failure, cleanup, archive selection, observation and exit. Native tests cover path and file identity, process groups, signal delivery, JSON and filesystem effects. The directory lock coordinates participating writers. It cannot serialize arbitrary external filesystem changes.
 
 For explicit Mathlib module roots, run
 `trureturing-compiled-judge-runtime --host-root HOST fetch-mathlib-roots ROOT ...`.

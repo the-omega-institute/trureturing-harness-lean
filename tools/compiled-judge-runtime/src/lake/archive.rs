@@ -36,6 +36,15 @@ fn valid_budget(raw: Option<&OsStr>) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(super) fn budget_failure() -> Option<Attempt> {
+    (!valid_budget(env::var_os(TIMEOUT).as_deref())).then(|| {
+        Attempt::failed(format!(
+            "archive fetch did not run: {TIMEOUT} must be 1..21600"
+        ))
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn fetch(admission: &admission::Admission, refresh_stale: bool) -> Result<Attempt> {
     admission.owned_lake()?;
     let root = admission.root();
@@ -47,10 +56,8 @@ pub(super) fn fetch(admission: &admission::Admission, refresh_stale: bool) -> Re
         )));
     }
     // The script owns local computation limits. Transfers have no outer deadline.
-    if !valid_budget(env::var_os(TIMEOUT).as_deref()) {
-        return Ok(Attempt::failed(format!(
-            "archive fetch did not run: {TIMEOUT} must be 1..21600"
-        )));
+    if let Some(failure) = budget_failure() {
+        return Ok(failure);
     }
     let mut cmd = Command::new("/bin/bash");
     cmd.current_dir(root)

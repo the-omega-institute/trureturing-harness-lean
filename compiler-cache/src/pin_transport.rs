@@ -1,4 +1,4 @@
-//! Read GitHub observations and the protected first-parent range for a compiler pin.
+//! Read GitHub observations and protected first-parent ranges for compiler pins and Reports.
 use crate::publication_policy::equal_bytes;
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
@@ -80,6 +80,41 @@ fn has_next(link: &[u8]) -> bool {
     false
 }
 
+enum History<'a> {
+    Empty,
+    Full,
+    Compare(&'a str),
+    Reject,
+}
+
+// Compiler pins request their own comparison (None). Report supplies either
+// a comparison or JSON null, and only distinct endpoints need a comparison.
+#[cfg_attr(verus_keep_ghost, verus_spec(plan => ensures
+    (plan is Empty) == (marker is Some && marker->Some_0.spec_bytes() == tip.spec_bytes()
+        && supplied != Some(true)),
+    (plan is Full) == (marker is None && supplied != Some(true)),
+    (plan is Compare) == (marker is Some && marker->Some_0.spec_bytes() != tip.spec_bytes()
+        && supplied != Some(false)),
+    plan is Compare ==> marker is Some && plan == History::Compare(marker->Some_0),
+    (plan is Reject) == (supplied is Some && supplied->Some_0 !=
+        (marker is Some && marker->Some_0.spec_bytes() != tip.spec_bytes())),
+))]
+fn history_plan<'a>(tip: &str, marker: Option<&'a str>, supplied: Option<bool>) -> History<'a> {
+    if let Some(stop) = marker {
+        if !equal_bytes(tip.as_bytes(), stop.as_bytes()) {
+            return match supplied {
+                Some(false) => History::Reject,
+                _ => History::Compare(stop),
+            };
+        }
+    }
+    match (marker, supplied) {
+        (_, Some(true)) => History::Reject,
+        (Some(_), _) => History::Empty,
+        (None, _) => History::Full,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(depth => ensures
     (depth is Some) == (base@ == marker@ && 0 < ahead < u64::MAX),
     depth is Some ==> depth->Some_0 == ahead + 1,
@@ -134,25 +169,32 @@ fn history_prefix<'a>(
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Reply, fetch_depth, has_next, history_prefix, pin_wait, reply};
+    use super::{
+        History, Reply, fetch_depth, has_next, history_plan, history_prefix, pin_wait, reply,
+    };
     use crate::{
         catalog_rate::runtime::retry_delay,
         catalog_transport::runtime::{Response, parse},
         compiler_pin::runtime::{PinResult, Reads},
         module_promotion::runtime::Scratch,
         operation_budget::output_until,
-        publication_policy::{commit_id, equal_bytes},
+        publication_policy::commit_id,
     };
     use serde_json::Value;
     use std::{
         collections::BTreeMap,
-        fs,
+        env, fs,
         path::{Path, PathBuf},
         process::{Command, Output},
         time::{Duration, Instant},
     };
 
-    type Runner = dyn Fn(&mut Command, u64) -> PinResult<Output> + Send + Sync;
+    type Runner = dyn Fn(&mut Command, u64, Option<Instant>) -> PinResult<Output> + Send + Sync;
+
+    fn command_deadline(now: Instant, seconds: u64, deadline: Option<Instant>) -> Instant {
+        let cap = now + Duration::from_secs(seconds);
+        deadline.map_or(cap, |end| end.min(cap))
+    }
 
     pub(crate) struct Github {
         repository: String,
@@ -232,8 +274,8 @@ pub(crate) mod runtime {
                 repository: repository.to_owned(),
                 server_url: server_url.to_owned(),
                 temp: temp.to_owned(),
-                run: Box::new(|command, seconds| {
-                    output_until(command, Instant::now() + Duration::from_secs(seconds))
+                run: Box::new(|command, seconds, deadline| {
+                    output_until(command, command_deadline(Instant::now(), seconds, deadline))
                 }),
                 sleep: std::thread::sleep,
             }
@@ -265,6 +307,7 @@ pub(crate) mod runtime {
                     ".resources.core | select(.remaining == 0) | .reset",
                 ]),
                 30,
+                None,
             )?;
             if output.status.success() {
                 let reset = String::from_utf8_lossy(&output.stdout);
@@ -285,7 +328,7 @@ pub(crate) mod runtime {
                         return Err("source pin download requires an empty directory".into());
                     }
                 }
-                let output = (self.run)(command, 120)?;
+                let output = (self.run)(command, 120, None)?;
                 let message = String::from_utf8_lossy(&output.stderr);
                 let success = output.status.success();
                 let mut result = response(
@@ -371,10 +414,16 @@ pub(crate) mod runtime {
             Ok(Some((serde_json::from_slice(&result.body)?, more)))
         }
 
-        fn git(&self, command: &mut Command, seconds: u64) -> PinResult<Vec<u8>> {
+        fn git(
+            &self,
+            command: &mut Command,
+            seconds: u64,
+            deadline: Option<Instant>,
+        ) -> PinResult<Vec<u8>> {
             let output = (self.run)(
                 command.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE"),
                 seconds,
+                deadline,
             )?;
             if !output.status.success() {
                 return Err(format!(
@@ -444,33 +493,84 @@ pub(crate) mod runtime {
         }
 
         fn history(&self, tip: &str, marker: Option<&str>) -> PinResult<Vec<String>> {
+            self.first_parents(tip, marker, None)
+        }
+    }
+
+    pub(crate) fn report_history(
+        tip: &str,
+        marker: Option<&str>,
+        comparison: &Value,
+        remaining: Duration,
+    ) -> PinResult<Vec<String>> {
+        let deadline = Instant::now()
+            .checked_add(remaining)
+            .ok_or("invalid Report history time budget")?;
+        let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?);
+        if !temp.is_absolute() {
+            return Err("expected an absolute RUNNER_TEMP for Report history".into());
+        }
+        let repository = env::var("GITHUB_REPOSITORY").map_err(|_| "missing GITHUB_REPOSITORY")?;
+        let server = env::var("GITHUB_SERVER_URL").map_err(|_| "missing GITHUB_SERVER_URL")?;
+        if repository.is_empty() || server.is_empty() {
+            return Err("missing GitHub repository or server for Report history".into());
+        }
+        Github::new(&repository, &server, &temp).first_parents(
+            tip,
+            marker,
+            Some((comparison, deadline)),
+        )
+    }
+
+    impl Github {
+        fn first_parents(
+            &self,
+            tip: &str,
+            marker: Option<&str>,
+            report: Option<(&Value, Instant)>,
+        ) -> PinResult<Vec<String>> {
             if !commit_id(tip.as_bytes()) || marker.is_some_and(|s| !commit_id(s.as_bytes())) {
                 return Err("invalid protected dev revision".into());
             }
-            let depth = if let Some(stop) = marker {
-                if equal_bytes(tip.as_bytes(), stop.as_bytes()) {
-                    return Ok(Vec::new());
+            let supplied = report.map(|(row, _)| !row.is_null());
+            let depth = match history_plan(tip, marker, supplied) {
+                History::Reject => {
+                    return Err("unexpected or missing Report history comparison".into());
                 }
-                let comparison = self.api(&format!("compare/{stop}...{tip}?per_page=1"))?;
-                let base = comparison["merge_base_commit"]["sha"]
-                    .as_str()
-                    .ok_or("missing merge base")?;
-                let ahead = comparison["ahead_by"]
-                    .as_u64()
-                    .ok_or("invalid comparison depth")?;
-                Some(
-                    fetch_depth(base.as_bytes(), stop.as_bytes(), ahead)
-                        .ok_or("invalid protected dev comparison")?,
-                )
-            } else {
-                None
+                History::Empty => return Ok(Vec::new()),
+                History::Full => None,
+                History::Compare(stop) => {
+                    let fetched;
+                    let comparison = match report {
+                        Some((row, _)) => row,
+                        None => {
+                            fetched = self.api(&format!("compare/{stop}...{tip}?per_page=1"))?;
+                            &fetched
+                        }
+                    };
+                    let base = comparison["merge_base_commit"]["sha"]
+                        .as_str()
+                        .ok_or("missing merge base")?;
+                    let ahead = comparison["ahead_by"]
+                        .as_u64()
+                        .ok_or("invalid comparison depth")?;
+                    Some(
+                        fetch_depth(base.as_bytes(), stop.as_bytes(), ahead)
+                            .ok_or("invalid protected dev comparison")?,
+                    )
+                }
             };
+            let deadline = report.map(|(_, end)| end);
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err("Report history deadline exhausted".into());
+            }
             let history = Scratch::named(&self.temp, "compiler-pin-first-parents")?;
             self.git(
                 Command::new("git")
                     .args(["init", "--bare", "--quiet"])
                     .arg(&history.0),
                 30,
+                deadline,
             )?;
             let mut fetch = Command::new("git");
             fetch.arg("-C").arg(&history.0).args([
@@ -485,7 +585,7 @@ pub(crate) mod runtime {
             fetch
                 .arg(format!("{}/{}.git", self.server_url, self.repository))
                 .arg(tip);
-            self.git(&mut fetch, 300)?;
+            self.git(&mut fetch, 300, deadline)?;
             let bytes = self.git(
                 Command::new("git").arg("-C").arg(&history.0).args([
                     "rev-list",
@@ -493,6 +593,7 @@ pub(crate) mod runtime {
                     tip,
                 ]),
                 60,
+                deadline,
             )?;
             let rows: Vec<_> = std::str::from_utf8(&bytes)?
                 .lines()
@@ -500,7 +601,7 @@ pub(crate) mod runtime {
                 .collect();
             let range = history_prefix(&rows, tip.as_bytes(), marker.map(str::as_bytes))
                 .ok_or("missing tip or marker in protected dev first-parent history")?;
-            range
+            let selected = range
                 .iter()
                 .map(|row| {
                     if !commit_id(row) {
@@ -508,7 +609,11 @@ pub(crate) mod runtime {
                     }
                     Ok(std::str::from_utf8(row)?.to_owned())
                 })
-                .collect()
+                .collect::<PinResult<Vec<_>>>()?;
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err("Report history deadline exhausted".into());
+            }
+            Ok(selected)
         }
     }
 
@@ -538,8 +643,17 @@ pub(crate) mod runtime {
             temp: &Path,
             execute: impl Fn(&str, Vec<&str>, u64) -> PinResult<Output> + Send + Sync + 'static,
         ) -> Github {
+            mock_until(temp, None, execute)
+        }
+
+        fn mock_until(
+            temp: &Path,
+            expected: Option<Instant>,
+            execute: impl Fn(&str, Vec<&str>, u64) -> PinResult<Output> + Send + Sync + 'static,
+        ) -> Github {
             let mut client = Github::new("owner/repo", "https://github.com", temp);
-            client.run = Box::new(move |cmd, seconds| {
+            client.run = Box::new(move |cmd, seconds, deadline| {
+                assert_eq!(deadline, expected);
                 execute(
                     cmd.get_program().to_str().unwrap(),
                     cmd.get_args().map(|v| v.to_str().unwrap()).collect(),
@@ -755,19 +869,71 @@ pub(crate) mod runtime {
 
         #[test]
         fn reject_invalid_comparisons_before_git() {
+            let end = Instant::now() + Duration::from_secs(30);
+            let report = mock(Path::new("."), |_, _, _| panic!("unexpected history read"));
             for (base, ahead) in [
                 (TIP, json!(3)),
                 (STOP, json!(false)),
+                (STOP, json!("3")),
+                (STOP, json!(3.0)),
+                (STOP, json!(-1)),
                 (STOP, json!(0)),
                 (STOP, json!(u64::MAX)),
             ] {
+                let body = json!({"ahead_by":ahead,"merge_base_commit":{"sha":base}});
+                assert!(
+                    report
+                        .first_parents(TIP, Some(STOP), Some((&body, end)))
+                        .is_err()
+                );
                 let client = mock(Path::new("."), move |program, _, _| {
                     assert_eq!(program, "gh");
-                    let body = json!({"ahead_by":ahead,"merge_base_commit":{"sha":base}});
                     Ok(output(0, format!("HTTP/2 200\n\n{body}"), ""))
                 });
                 assert!(client.history(TIP, Some(STOP)).is_err());
             }
+        }
+
+        #[test]
+        fn report_requires_a_comparison_only_for_distinct_endpoints() -> PinResult<()> {
+            let client = mock(Path::new("."), |_, _, _| panic!("unexpected history read"));
+            let end = Instant::now() + Duration::from_secs(30);
+            let row = json!({"ahead_by":3,"merge_base_commit":{"sha":STOP}});
+            let read = |tip: &str, marker: Option<&str>, value: &Value| {
+                client.first_parents(tip, marker, Some((value, end)))
+            };
+            assert!(read(TIP, Some(TIP), &Value::Null)?.is_empty());
+            assert!(read(TIP, Some(TIP), &row).is_err());
+            assert!(read(TIP, None, &row).is_err());
+            assert!(read(TIP, Some(STOP), &Value::Null).is_err());
+            assert!(read(TIP, Some(STOP), &json!({"ahead_by":3})).is_err());
+            assert!(read(TIP, Some("bad"), &row).is_err());
+            assert!(read("bad", Some("bad"), &Value::Null).is_err());
+            assert!(client.history("bad", Some(STOP)).is_err());
+            assert!(client.history(TIP, Some("bad")).is_err());
+            assert!(client.history(TIP, Some(TIP))?.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn report_git_caps_share_one_deadline_without_rounding() {
+            let start = Instant::now();
+            let end = start + Duration::from_millis(45_250);
+            assert_eq!(
+                command_deadline(start, 30, Some(end)),
+                start + Duration::from_secs(30)
+            );
+            for (elapsed, cap) in [(5, 300), (45, 60)] {
+                let now = start + Duration::from_secs(elapsed);
+                assert_eq!(command_deadline(now, cap, Some(end)), end);
+            }
+            assert_eq!(
+                command_deadline(start, 300, None),
+                start + Duration::from_secs(300)
+            );
+            let client = mock(Path::new("."), |_, _, _| panic!("expired history read"));
+            let result = client.first_parents(TIP, None, Some((&Value::Null, start)));
+            assert!(result.unwrap_err().to_string().contains("deadline"));
         }
 
         #[test]
@@ -777,12 +943,18 @@ pub(crate) mod runtime {
                 .0
                 .join(format!("compiler-pin-first-parents-{}", std::process::id()));
             let root = history.clone();
-            let run = move |rows: &'static str, bounded: bool| {
+            let run = move |rows: &'static str, marker: Option<&str>, deadline: Option<Instant>| {
                 let path = root.clone();
-                mock(root.parent().unwrap(), move |program, args, seconds| {
+                let bounded = marker.is_some();
+                let temp = root.parent().unwrap();
+                let step = Mutex::new(if bounded && deadline.is_none() { 0 } else { 1 });
+                let client = mock_until(temp, deadline, move |program, args, seconds| {
                     let folder = path.to_str().unwrap();
-                    match (program, args.as_slice(), seconds) {
-                        ("gh", ["api", "--include", url], 120) if bounded => {
+                    let mut step = step.lock().unwrap();
+                    *step += 1;
+                    match (*step, program, args.as_slice(), seconds) {
+                        (1, "gh", ["api", "--include", url], 120) => {
+                            assert!(!path.exists());
                             assert_eq!(
                                 *url,
                                 format!("repos/owner/repo/compare/{STOP}...{TIP}?per_page=1")
@@ -796,10 +968,12 @@ pub(crate) mod runtime {
                                 "",
                             ))
                         }
-                        ("git", ["init", "--bare", "--quiet", d], 30) if *d == folder => {
+                        (2, "git", ["init", "--bare", "--quiet", d], 30) if *d == folder => {
+                            fs::write(path.join("HEAD"), b"ref: refs/heads/dev\n")?;
                             Ok(output(0, "", ""))
                         }
                         (
+                            3,
                             "git",
                             [
                                 "-C",
@@ -820,9 +994,12 @@ pub(crate) mod runtime {
                             if rows == "fail-fetch" {
                                 return Ok(output(1, "", "fetch failed"));
                             }
+                            if rows == "timeout" {
+                                return Err("Release operation deadline exhausted".into());
+                            }
                             Ok(output(0, "", ""))
                         }
-                        ("git", ["-C", d, "rev-list", "--first-parent", TIP], 60)
+                        (4, "git", ["-C", d, "rev-list", "--first-parent", TIP], 60)
                             if *d == folder =>
                         {
                             Ok(output(
@@ -833,18 +1010,35 @@ pub(crate) mod runtime {
                         }
                         _ => panic!("unexpected {program} {args:?} {seconds}"),
                     }
-                })
+                });
+                match deadline {
+                    None => client.history(TIP, marker),
+                    Some(end) => {
+                        let row = if bounded {
+                            json!({"ahead_by":3,"merge_base_commit":{"sha":STOP}})
+                        } else {
+                            Value::Null
+                        };
+                        client.first_parents(TIP, marker, Some((&row, end)))
+                    }
+                }
             };
-            assert!(run("T\nM\n", true).history(TIP, Some(STOP)).is_err());
-            assert!(!history.exists());
-            assert!(run("M\nS\n", true).history(TIP, Some(STOP)).is_err());
-            assert!(run("T\nbad\nS\n", true).history(TIP, Some(STOP)).is_err());
-            assert!(run("fail-fetch", true).history(TIP, Some(STOP)).is_err());
-            assert!(!history.exists());
-            assert_eq!(run("T\nM\nS\n", true).history(TIP, Some(STOP))?, [TIP, MID]);
-            assert_eq!(run("T\nM\n", false).history(TIP, None)?, [TIP, MID]);
-            assert!(run("", false).history(TIP, Some(TIP))?.is_empty());
-            assert!(!history.exists());
+            for deadline in [None, Some(Instant::now() + Duration::from_secs(30))] {
+                for rows in [
+                    "",
+                    "T\nM\n",
+                    "M\nS\n",
+                    "T\nbad\nS\n",
+                    "fail-fetch",
+                    "timeout",
+                ] {
+                    assert!(run(rows, Some(STOP), deadline).is_err());
+                    assert!(!history.exists());
+                }
+                assert_eq!(run("T\nM\nS\n", Some(STOP), deadline)?, [TIP, MID]);
+                assert_eq!(run("T\nM\n", None, deadline)?, [TIP, MID]);
+                assert!(!history.exists());
+            }
             Ok(())
         }
     }

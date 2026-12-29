@@ -174,6 +174,12 @@ pub fn run(name: &str, args: &[&str]) {
     }));
     assert_eq!(io::read_to_string(io::stdin()).unwrap(), "");
     let case = env::var("PIN_CASE").unwrap();
+    if case.starts_with("history-") {
+        assert_eq!(
+            name, "git",
+            "Report history must use the supplied comparison"
+        );
+    }
     let exact = case.starts_with("compiler-") || case.starts_with("report-");
     let temp = env::var_os("RUNNER_TEMP").unwrap();
     let scratch = |dir: &str| {
@@ -232,7 +238,12 @@ pub fn run(name: &str, args: &[&str]) {
                 process::exit(1);
             }
         }
-        ("git", ["init", "--bare", "--quiet", dir]) => scratch(dir),
+        ("git", ["init", "--bare", "--quiet", dir]) => {
+            scratch(dir);
+            if case.starts_with("history-") {
+                record("init");
+            }
+        }
         ("git", ["-C", dir, "fetch", opts @ .., url, tip]) => {
             scratch(dir);
             assert_eq!(*url, format!("https://github.com/{REPO}.git"));
@@ -242,18 +253,48 @@ pub fn run(name: &str, args: &[&str]) {
                 env::var("REPORT_PIN_CASE").as_deref(),
                 Ok("pending" | "stale")
             ) && !Path::new("first-walk").exists();
-            if unbounded {
+            if case.starts_with("history-") {
+                record("fetch");
+                if case != "history-all" {
+                    expected.push("--depth=4");
+                }
+            } else if unbounded {
                 fs::File::create_new("first-walk").unwrap();
             } else if exact || Path::new("first-walk").exists() {
                 expected.push("--depth=4");
             }
             assert_eq!(*opts, expected);
+            if case == "history-failed" {
+                process::exit(128);
+            }
+            if case == "history-timeout" {
+                std::thread::sleep(std::time::Duration::from_secs(6));
+            }
             fs::File::create_new(Path::new(dir).join("fetched")).unwrap();
         }
         ("git", ["-C", dir, "rev-list", "--first-parent", tip]) => {
             scratch(dir);
             assert_eq!(*tip, commit(4));
             assert!(Path::new(dir).join("fetched").is_file());
+            if case.starts_with("history-") {
+                record("history");
+                for index in match case.as_str() {
+                    "history-side" => &[4, 3, 2][..],
+                    "history-wrong-tip" => &[3, 2, 1],
+                    "history-malformed" => &[4, 0, 1],
+                    _ => &[4, 3, 2, 1],
+                } {
+                    println!(
+                        "{}",
+                        if *index == 0 {
+                            "bad".into()
+                        } else {
+                            commit(*index)
+                        }
+                    );
+                }
+                return;
+            }
             let second = Path::new("first-walk").exists();
             if exact {
                 record("history");

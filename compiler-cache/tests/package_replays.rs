@@ -275,6 +275,121 @@ mod installed {
         }
     }
 
+    fn report_history() {
+        use serde_json::{Value, json};
+        use std::time::{Duration, Instant};
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|s| s.repeat(40));
+        let compared = json!({"merge_base_commit":{"sha":a},"ahead_by":3});
+        let dir = Drivers::stage("report-history", &[("output", b"unchanged")]);
+        let cmd = dir.pin_command();
+        let walk = |case: &str,
+                    ms: &str,
+                    marker: Option<&str>,
+                    input: &Value,
+                    log: &str,
+                    expected: Option<Value>| {
+            let input_path = dir.0.join("comparison");
+            fs::write(&input_path, input.to_string()).unwrap();
+            fs::write(dir.0.join("reads"), "").unwrap();
+            let start = Instant::now();
+            let out = Command::new(cmd.get_program())
+                .current_dir(&dir.0)
+                .env_clear()
+                .envs(cmd.get_envs().map(|(k, v)| (k, v.unwrap())))
+                .env("PIN_CASE", case)
+                .args(["report-history", &d, ms])
+                .args(marker)
+                .stdin(fs::File::open(input_path).unwrap())
+                .output()
+                .unwrap();
+            if case == "history-timeout" {
+                // Distinguish cancellation from waiting for the six-second fetch to finish.
+                let elapsed = start.elapsed();
+                assert!(elapsed < Duration::from_secs(5), "{case}: {elapsed:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr)
+                        .contains("Release operation deadline exhausted"),
+                    "{case}: {out:?}"
+                );
+            }
+            assert!(!dir.0.join("unexpected").exists(), "{case}: {out:?}");
+            assert_eq!(
+                fs::read_to_string(dir.0.join("reads")).unwrap().trim(),
+                log,
+                "{case}"
+            );
+            assert!(
+                fs::read_dir(dir.0.join("runner temp"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+            assert_eq!(fs::read(dir.0.join("output")).unwrap(), b"unchanged");
+            if let Some(wanted) = expected {
+                assert!(out.status.success(), "{case}: {out:?}");
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+                    wanted
+                );
+            } else {
+                assert_eq!(out.status.code(), Some(1), "{case}: {out:?}");
+                assert!(out.stdout.is_empty() && !out.stderr.is_empty());
+            }
+        };
+        let all = "init fetch history";
+        walk(
+            "history-equal",
+            "10000",
+            Some(&d),
+            &Value::Null,
+            "",
+            Some(json!([])),
+        );
+        walk(
+            "history-all",
+            "10000",
+            None,
+            &Value::Null,
+            all,
+            Some(json!([d, c, b, a])),
+        );
+        walk("history-bound", "0", Some(&a), &compared, "", None);
+        for bad in [
+            json!({"merge_base_commit":{"sha":b},"ahead_by":3}),
+            json!({"merge_base_commit":{"sha":a},"ahead_by":true}),
+            Value::Null,
+        ] {
+            walk("history-bound", "10000", Some(&a), &bad, "", None);
+        }
+        for case in ["history-side", "history-wrong-tip", "history-malformed"] {
+            walk(case, "10000", Some(&a), &compared, all, None);
+        }
+        walk(
+            "history-failed",
+            "10000",
+            Some(&a),
+            &compared,
+            "init fetch",
+            None,
+        );
+        walk(
+            "history-timeout",
+            "1500",
+            Some(&a),
+            &compared,
+            "init fetch",
+            None,
+        );
+        walk(
+            "history-bound",
+            "10000",
+            Some(&a),
+            &compared,
+            all,
+            Some(json!([d, c, b])),
+        );
+    }
+
     fn recorded_compiler_pin() {
         use serde_json::{Value, json};
         let repo = "the-omega-institute/trureturing";
@@ -357,6 +472,7 @@ mod installed {
         use serde_json::{Value, json};
         use std::time::{Duration, Instant};
 
+        report_history();
         recorded_compiler_pin();
         let reader = PathBuf::from(env::var_os("REPLAY_COMMANDS").unwrap())
             .canonicalize()

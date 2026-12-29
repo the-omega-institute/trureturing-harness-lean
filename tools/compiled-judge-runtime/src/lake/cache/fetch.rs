@@ -1,4 +1,4 @@
-//! RunCacheGet has two ownership modes. Only a fresh checkout is disposable.
+//! Fetch the selected dependencies without replacing or deleting checkout data.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -74,17 +74,6 @@ fn publish(lake: &Path, revision: &str) -> Result<()> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn cleanup(lake: &Path) -> io::Result<()> {
-    if lake.is_symlink() || lake.is_file() {
-        fs::remove_file(lake)
-    } else if lake.is_dir() {
-        fs::remove_dir_all(lake)
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
 fn produce(
     lake: &Path,
     revision: &str,
@@ -154,16 +143,18 @@ impl Admission {
             });
         }
         produce(lake, &self.pins.mathlib, invoke).map_err(|(stage, reason)| {
-            let clean = existing || cleanup(lake).is_ok();
+            // A producer can create a directory even on failure. A competing
+            // stamp or failed publication is never permission to use or erase it.
+            let own_directory = match lake.symlink_metadata() {
+                Ok(meta) => meta.is_dir(),
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            };
+            let stamp_absent = own_directory
+                && matches!(lake.join(FILE).symlink_metadata(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound);
             Failure {
                 reason,
-                safe_to_continue: may_build_after_fetch(
-                    stage,
-                    existing,
-                    clean,
-                    lake.is_file(),
-                    lake.is_symlink(),
-                ),
+                safe_to_continue: may_build_after_fetch(stage, own_directory, stamp_absent),
             }
         })
     }

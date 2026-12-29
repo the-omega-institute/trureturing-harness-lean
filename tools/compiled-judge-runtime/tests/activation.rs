@@ -689,12 +689,23 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             let lake = root.join(".lake");
             fs::create_dir_all(&lake).unwrap();
             fs::write(lake.join("fetched"), "own checkout").unwrap();
+            if let Some(conflict) = env::var_os("CONFLICT_STAMP") {
+                fs::write(
+                    lake.join(".stratalint-lean-cache-stamp.json"),
+                    conflict.as_encoded_bytes(),
+                )
+                .unwrap();
+            }
             if env::var_os("FETCH_FAIL").is_some() {
                 eprintln!("dependency unavailable");
                 process::exit(42);
             }
             return;
         }
+        assert!(
+            env::var_os("CONFLICT_STAMP").is_none(),
+            "shard ran under a foreign stamp"
+        );
         assert_eq!(args, &SHARD[1..]);
         assert_eq!(
             fs::read_to_string(&args[5]).unwrap(),
@@ -959,11 +970,9 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         let foreign = root.join("foreign-stamp");
         for kind in ["dangling", "symlink", "fifo"] {
             if kind == "fifo" {
-                assert!(Command::new("mkfifo")
-                    .arg(&identity)
-                    .status()
-                    .unwrap()
-                    .success());
+                let name = std::ffi::CString::new(identity.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: name is a live NUL-terminated path in the private test tree.
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
             } else {
                 if kind == "symlink" {
                     fs::write(&foreign, stamp.to_string()).unwrap();
@@ -1000,19 +1009,58 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
         fs::create_dir_all(&other).unwrap();
         fs::rename(&lake, other.join(".lake")).unwrap();
         let marker = root.join(".git");
-        let invoked = root.join("archive-invoked");
-        let script = root.join("tools/scripts/worktree/lean-cache-publish.sh");
-        fs::create_dir_all(script.parent().unwrap()).unwrap();
-        fs::write(&script, ": > archive-invoked\nexit 1\n").unwrap();
+        for lane in [WORK, FINAL] {
+            for existing in [false, true] {
+                for failed_fetch in [false, true] {
+                    if existing {
+                        fs::create_dir_all(&products).unwrap();
+                        fs::write(products.join("A.olean"), "warm").unwrap();
+                    }
+                    let mut child = launch(lane);
+                    child
+                        .env("CONFLICT_STAMP", wrong.to_string())
+                        .env("STRATALINT_ACCEPT_COLD_BUILD", "1");
+                    if failed_fetch {
+                        child.env("FETCH_FAIL", "1");
+                    }
+                    let conflict = child.output().unwrap();
+                    let reason = if failed_fetch {
+                        "dependency unavailable"
+                    } else {
+                        "stamp publication failed"
+                    };
+                    Fixture::assert_run(conflict, 2, reason);
+                    assert_eq!(fs::read_to_string(&identity).unwrap(), wrong.to_string());
+                    Fixture::assert_run(launch(lane).output().unwrap(), 2, "mismatch");
+                    fs::remove_file(&identity).unwrap();
+                    Fixture::assert_run(
+                        launch(lane)
+                            .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
+                            .output()
+                            .unwrap(),
+                        0,
+                        "lake diagnostic",
+                    );
+                    fs::remove_dir_all(&lake).unwrap();
+                }
+            }
+        }
         for (lane, linked) in [(WORK, false), (FINAL, false), (WORK, true), (FINAL, true)] {
-            assert!(!invoked.exists());
             if linked {
                 fs::write(&marker, "gitdir: .private").unwrap();
             }
             let failed = launch(lane).env("FETCH_FAIL", "1").output().unwrap();
             Fixture::assert_run(failed.clone(), 2, "COLD_BUILD_REFUSED");
             assert!(String::from_utf8_lossy(&failed.stdout).contains("dependency unavailable"));
-            assert!(!lake.exists());
+            assert!(!identity.exists());
+            assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
+            // Leave the failed producer's partial directory untouched and
+            // start the archive check with an empty checkout.
+            fs::rename(
+                &lake,
+                root.join(format!("partial-{}-{linked}", lane == FINAL)),
+            )
+            .unwrap();
             let recovered = launch(lane)
                 .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
                 .output()
@@ -1026,14 +1074,16 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             assert_eq!(receipt["clonefile_attempts"], 0);
             assert_eq!(receipt["donor"], serde_json::Value::Null);
             assert_eq!(receipt["cold_build_consent"], true);
-            assert_eq!(invoked.exists(), !linked);
             if linked {
                 assert_eq!(
                     receipt["archive_skip_reason"],
                     "linked worktree: release archive disabled"
                 );
             } else {
-                fs::remove_file(&invoked).unwrap();
+                assert!(receipt["archive_reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("archive fetcher is absent"));
             }
             assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
             assert!(!old.exists());
@@ -1043,11 +1093,14 @@ exec "$TRURETURING_LAKE_BUILD_PLAN" "$PWD" -- "$@"
             );
             assert!(!writer_lock(root, &other).exists());
             assert!(!root.join("unexpected-git").exists());
-            Fixture::assert_run(launch(lane).output().unwrap(), 2, "COLD_BUILD_REFUSED");
-            assert_eq!(invoked.exists(), !linked);
-            if !linked {
-                fs::remove_file(&invoked).unwrap();
-            }
+            let matched = launch(lane).output().unwrap();
+            Fixture::assert_run(matched.clone(), 2, "COLD_BUILD_REFUSED");
+            let expected = if linked {
+                "linked worktree: release archive disabled"
+            } else {
+                "archive fetcher is absent"
+            };
+            assert!(String::from_utf8_lossy(&matched.stdout).contains(expected));
             fs::remove_dir_all(&lake).unwrap();
         }
         guard.try_lock().unwrap();

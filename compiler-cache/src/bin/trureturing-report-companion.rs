@@ -63,6 +63,8 @@ mod report_shard_verify;
 mod unique_json;
 #[path = "../utility_inputs.rs"]
 mod utility_inputs;
+#[path = "../utility_snapshot.rs"]
+mod utility_snapshot;
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 

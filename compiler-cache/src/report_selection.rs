@@ -41,6 +41,8 @@ fn skip_link(batch: bool, glob: bool, link: bool, directory: bool) -> bool {
 pub mod runtime {
     use super::*;
     use crate::report_glob::matches_glob;
+    use crate::utility_snapshot::runtime::DIRECTORY;
+    pub(crate) use crate::utility_snapshot::runtime::directory;
     use rustix::{
         fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
         io::Errno,
@@ -56,11 +58,6 @@ pub mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     const MANIFEST: &str = "lean-report-inputs.json";
     const LOADER: &str = "tools/scripts/report/lean-report-selection.py";
-    const DIRECTORY: OFlags = OFlags::RDONLY
-        .union(OFlags::DIRECTORY)
-        .union(OFlags::NOFOLLOW)
-        .union(OFlags::CLOEXEC);
-
     // A derived struct accepts JSON arrays in field order. Require a map
     // before delegating to the derived visitor so unknown and duplicate
     // fields, including escaped spellings, remain errors at every depth.
@@ -140,18 +137,6 @@ pub mod runtime {
         dependency_sources: Option<Paths>,
         #[serde(default, deserialize_with = "present")]
         report_execution: Option<Execution>,
-    }
-
-    pub(crate) fn directory(root: &File, prefix: &str) -> Result<Option<File>> {
-        let mut dir = root.try_clone()?;
-        for part in prefix.split('/').filter(|s| !s.is_empty()) {
-            match fs::openat(&dir, part, DIRECTORY, Mode::empty()) {
-                Ok(fd) => dir = File::from(fd),
-                Err(Errno::NOENT) => return Ok(None),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(Some(dir))
     }
 
     fn file_type(dir: &File, name: &str) -> Result<Option<FileType>> {

@@ -196,13 +196,13 @@ pub(super) fn invocation(
 pub(crate) fn utility(
     root: &Path,
     make: impl FnOnce(&OsStr) -> Command,
-    producer: &Path,
+    executable: &OsStr,
     send: fn(i32) -> io::Result<()>,
     output: &mut Vec<u8>,
 ) -> Result<u8> {
     let result = with_allowance(root, |seconds| {
-        let mut cmd = invocation(make, OsStr::new("dotnet"), seconds);
-        cmd.arg(producer).arg("lean-utility-input");
+        let mut cmd = invocation(make, executable, seconds);
+        cmd.arg("ordinary-inputs").arg(root);
         command::capture(
             &mut cmd,
             dependencies::fetch_budget(),

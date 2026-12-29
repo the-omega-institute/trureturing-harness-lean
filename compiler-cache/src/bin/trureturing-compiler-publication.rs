@@ -49,6 +49,8 @@ mod utility_inputs;
 #[path = "../lean_imports.rs"]
 mod lean_imports;
 
+#[path = "../utility_snapshot.rs"]
+mod utility_snapshot;
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 

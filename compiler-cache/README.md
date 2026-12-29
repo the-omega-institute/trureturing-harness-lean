@@ -152,6 +152,23 @@ timing and Actions output writes are tested separately.
 
 ## Module publication requests
 
+Run `trureturing-compiler-publication module-plan-action` from the selected
+source with the controller's publisher, `LEAN_MODULE_ACTIONS_CACHE=1` and
+an absolute `RUNNER_TEMP`. Set `INPUT_KIND=compiler` to read the saved
+compiler plan first. Only an absent release, absent plan or empty starter
+permits cold planning on a supported checkout. A failed lookup or invalid
+plan stops the action. Replay preserves the saved bytes except for replacing
+terminal CR and LF bytes with one LF. Set `INPUT_KIND=report` and
+`LEAN_REPORT_PLAN_CHECKOUT=true` for Report checkout planning. Both routes
+write `module-plan.json` and append the matrix and work signal to
+`GITHUB_OUTPUT` when supplied. The compiler prints shard and lane counts.
+Report planning leaves stdout empty.
+
+The production Verus root checks the route, replay precedence and newline
+boundary. The installed publisher tests cover checkout identity, release
+reads, decoding, writes, rejection and recovery. Historical source actions
+can continue to use the individual commands below.
+
 The [module Action](https://github.com/the-omega-institute/trureturing/blob/136bdc9db7bfd05ec3a2038ae5a19054cc48646d/.github/actions/lean-cache-shards/run.mjs#L800) supplies its existing environment and working directory to `trureturing-compiler-publication module-request OPERATION`. Supported operations are `module-plan`, `module-stage`, `module-promote` and `restore-published`. A successful request returns a JSON object. Pass its `args` array unchanged to the module executor with `LEAN_MODULE_ACTIONS_CACHE=1`. A null array means the selected target file was empty and no executor is needed. A failed request stops the action.
 
 Use `module-result OPERATION STATUS` with the same environment and the executor's exit code. Forward output directly except for compiler promotion, which sends stdout through this command on stdin. Only an unversioned restore can continue after exit 3. The compiler promotion summary uses the final JSON record and the exact requested version. The [host migration](https://github.com/the-omega-institute/trureturing/issues/43701) also needs the independent executor, archive transport and host pin.

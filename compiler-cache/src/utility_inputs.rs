@@ -18,16 +18,16 @@ fn obligation(refutes: bool, claim: bool, result: bool) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (forall|j:int| 0 <= j < digits@.len() ==>
-        ('0' as u8) <= (#[trigger] digits@[j]) <= ('9' as u8))
+        48 <= (#[trigger] digits@[j]) <= 57)
 ))]
 fn digits_only(digits: &[u8]) -> bool {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i<=digits.len(),forall|j:int|0<=j<i==>('0' as u8)<=(#[trigger] digits@[j])<=('9' as u8),
+        invariant i<=digits.len(),forall|j:int|0<=j<i==>48<=(#[trigger] digits@[j])<=57,
         decreases digits.len()-i
     ))]
     while i < digits.len() {
-        if digits[i] < ('0' as u8) || digits[i] > ('9' as u8) {
+        if digits[i] < 48 || digits[i] > 57 {
             return false;
         }
         i += 1;
@@ -39,13 +39,13 @@ fn digits_only(digits: &[u8]) -> bool {
 pub mod runtime {
     use super::*;
     use crate::publication_policy::lowercase_hex;
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::{
         collections::{BTreeMap, BTreeSet},
         error::Error,
     };
-    use unicode_general_category::{GeneralCategory, get_general_category};
+    use unicode_general_category::GeneralCategory;
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
     fn header(text: &str) -> Option<&str> {
@@ -81,7 +81,7 @@ pub mod runtime {
         use GeneralCategory::*;
         c.len_utf16() == 1
             && matches!(
-                get_general_category(c),
+                unicode_general_category::get_general_category(c),
                 UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter
             )
     }
@@ -213,7 +213,10 @@ pub mod runtime {
     pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
         let mut scopes = BTreeMap::new();
         let mut utilities = BTreeMap::new();
-        for (path, text) in &files {
+        // The first absent claim follows the producer's ordinal path order.
+        let mut rows: Vec<_> = files.iter().collect();
+        rows.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        for (path, text) in rows {
             if !(path == "Trureturing.lean" || path.starts_with("D5/") && path.ends_with(".lean")) {
                 continue;
             }
@@ -231,11 +234,11 @@ pub mod runtime {
                 .get(&source)
                 .ok_or_else(|| format!("missing claim source: {source}"))?;
             let digest = format!("sha256:{:x}", Sha256::digest(bytes.as_bytes()));
-            utilities.insert(path,json!({"modulePath":path,"claimGid":claim.value,
+            utilities.insert(path,serde_json::json!({"modulePath":path,"claimGid":claim.value,
                 "claimModule":claim.module(),"claimSelector":claim.selector,
                 "claimSourcePath":source,"claimSourceSha256":digest,
                 "resultGid":result.value,"resultModule":result.module(),"resultSelector":result.selector}));
         }
-        Ok(json!({"scope_inputs":scopes,"utilities":utilities}))
+        Ok(serde_json::json!({"scope_inputs":scopes,"utilities":utilities}))
     }
 }

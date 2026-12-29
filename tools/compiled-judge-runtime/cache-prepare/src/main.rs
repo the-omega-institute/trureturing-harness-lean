@@ -3,6 +3,8 @@ mod build_work;
 #[path = "../../src/byte_match.rs"]
 mod byte_match;
 mod dispatch;
+#[path = "../../../../compiler-cache/src/git_inventory.rs"]
+mod git_inventory;
 mod interface;
 // The full shard writer is only dispatched by the Report worker.
 #[cfg_attr(
@@ -26,12 +28,25 @@ mod interrupt;
 #[path = "../../../report-prepare/src/inventory.rs"]
 mod inventory;
 mod ordinary;
+#[path = "../../../../compiler-cache/src/lowercase_hex.rs"]
+mod publication_policy;
 #[path = "../../src/reader_git.rs"]
 mod reader_git;
 mod regenerate;
 mod sparse;
 #[path = "../../../../compiler-cache/src/unique_json.rs"]
 mod unique_json;
+#[cfg_attr(
+    not(verus_keep_ghost),
+    expect(
+        dead_code,
+        reason = "no scoped reference closure in ordinary preparation"
+    )
+)]
+#[path = "../../../../compiler-cache/src/utility_inputs.rs"]
+mod utility_inputs;
+#[path = "../../../../compiler-cache/src/utility_snapshot.rs"]
+mod utility_snapshot;
 mod view;
 mod work_policy;
 // The worker and runtime also use archive admission and reader adapters.
@@ -331,6 +346,29 @@ mod native {
         })
     }
 
+    // This read runs before either writer, inside the parent's timed group.
+    fn ordinary_inputs(host: &OsStr) -> Result<u8> {
+        let root = env::current_dir()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let selected =
+            Path::new(host) == root && env::var_os(VIEW).as_deref() == Some(exe.as_os_str());
+        let plan = env::var_os("LEAN_CACHE_SPARSE_PLAN").unwrap_or_default();
+        let mode = selected && crate::ordinary::ordinary(full_build(), plan.len()) == Some(true);
+        let workspace = kind(&root.join("tools/lean-inspector-reg"))?.is_some_and(|k| k.is_dir());
+        check_reader(&root, &exe, workspace, mode)?;
+        // Git receives the same group signal. Keep its owner alive to reap
+        // it, including during timeout's grace period. An interrupted read
+        // has priority over both a partial snapshot and an error from Git.
+        let signals = crate::interrupt::start(crate::interrupt::record)?;
+        let files = crate::utility_snapshot::runtime::capture(false);
+        if let Some(code) = signals.finish() {
+            return Ok(code);
+        }
+        let rows = crate::ordinary::claim_rows(files?)?;
+        serde_json::to_writer(std::io::stdout().lock(), &rows)?;
+        Ok(0)
+    }
+
     fn ordinary(args: &[OsString]) -> Result<u8> {
         let [host, request @ ..] = args else {
             return Err("expected a full preparation request".into());
@@ -497,6 +535,12 @@ mod native {
         }
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
+            [op, host] if op == "ordinary-inputs" => {
+                return ordinary_inputs(host).unwrap_or_else(|error| {
+                    eprintln!("LEAN_UTILITY_INPUT_INVALID {error}");
+                    2
+                });
+            }
             [op, rest @ ..]
                 if op == "prebuilt-reader" || op == "scoped-reader" || op == "full-reader" =>
             {

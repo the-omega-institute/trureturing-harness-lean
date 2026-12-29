@@ -202,7 +202,7 @@ pub(crate) fn reader(producer_is_absolute: bool, producer_is_file: bool) -> bool
     (r == Some(true)) <==> full && plan_len == 0,
     (r == Some(false)) <==> full && plan_len > 0,
 ))]
-fn ordinary(full: bool, plan_len: usize) -> Option<bool> {
+pub(crate) fn ordinary(full: bool, plan_len: usize) -> Option<bool> {
     if full {
         Some(plan_len == 0)
     } else {
@@ -218,7 +218,7 @@ fn advance(code: u8) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{binding, child, requested, run, verify_modules};
+pub(crate) use native::{binding, child, claim_rows, requested, run, verify_modules};
 #[cfg(all(test, not(verus_keep_ghost)))]
 use native::{manifest, programs};
 
@@ -256,6 +256,18 @@ mod native {
         Ok(targets(names, (discover, inspect, workspace))
             .into_iter()
             .collect())
+    }
+
+    // A full utility read must validate even unregistered claims before
+    // manifest() selects the paths registered for compilation.
+    pub(crate) fn claim_rows(files: BTreeMap<String, String>) -> Result<Vec<serde_json::Value>> {
+        let mut document = crate::utility_inputs::runtime::read(files)?;
+        let serde_json::Value::Object(utilities) = document["utilities"].take() else {
+            return Err("invalid utility input document".into());
+        };
+        let mut rows: Vec<_> = utilities.into_iter().collect();
+        rows.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 
     // The issued driver handled JSON decoding errors (2), but missing
@@ -391,7 +403,7 @@ mod native {
             crate::lake::scoped::utility(
                 root,
                 |program| child(driver, root, guard, program),
-                producer,
+                driver.get_program(),
                 crate::dispatch::forward_group,
                 &mut output,
             )
@@ -656,6 +668,58 @@ mod tests {
         for bad in ["{}", "[false]", r#"["bad/9"]"#, "null", ""] {
             assert!(programs(Some(bad)).is_err());
         }
+    }
+
+    fn header(claim: &str) -> String {
+        format!(
+            "/- GID: D5/S0/Proof/One\n   generality: I\n   mirror-B: none\n   mirror-E: none\n   anchors: []\n   utility: kind=checker; basis=refutes=task:D5-T0123; result=D5/S0/Proof/One.result; claim=D5/S0/Proof/{claim}.α\n   digest: test -/\n"
+        )
+    }
+
+    #[test]
+    fn full_snapshot_yields_one_ordered_document_before_registered_selection() {
+        use std::collections::BTreeMap;
+        let files = BTreeMap::from([
+            ("D5/\u{e000}.lean".into(), header("Unused")),
+            ("D5/\u{10000}.lean".into(), header("Unused")),
+            ("D5/S0/Proof/One.lean".into(), header("Goal")),
+            ("D5/S0/Proof/Two.lean".into(), header("Goal")),
+            ("D5/S0/Proof/Bad.lean".into(), header("bad-name")),
+            ("D5/S0/Proof/Goal.lean".into(), "abc".into()),
+            ("D5/S0/Proof/Unused.lean".into(), "".into()),
+            ("Reg/Other.lean".into(), header("Absent")),
+        ]);
+        let rows = claim_rows(files).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["modulePath"], "D5/S0/Proof/One.lean");
+        assert_eq!(
+            rows[0]["claimSourceSha256"],
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(rows[0]["claimSelector"], "α");
+        assert_eq!(rows[2]["modulePath"], "D5/\u{10000}.lean");
+        assert_eq!(rows[3]["modulePath"], "D5/\u{e000}.lean");
+        let registered = BTreeMap::from([
+            ("D5.S0.Proof.One".into(), "D5/S0/Proof/One.lean".into()),
+            ("D5.S0.Proof.Two".into(), "D5/S0/Proof/Two.lean".into()),
+        ]);
+        let document = serde_json::to_vec(&rows).unwrap();
+        assert_eq!(
+            manifest(&registered, &document).unwrap(),
+            r#"["D5.S0.Proof.Goal", "D5.S0.Proof.One", "D5.S0.Proof.Two", "LeanInformationAudit.TemplateEnrollment"]"#
+        );
+    }
+
+    #[test]
+    fn missing_claim_fails_in_ordinal_order_even_before_path_filtering() {
+        let files = std::collections::BTreeMap::from([
+            ("D5/\u{e000}.lean".into(), header("Second")),
+            ("D5/\u{10000}.lean".into(), header("First")),
+        ]);
+        assert_eq!(
+            claim_rows(files).unwrap_err().to_string(),
+            "missing claim source: D5/S0/Proof/First.lean"
+        );
     }
 
     #[test]

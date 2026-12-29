@@ -37,32 +37,9 @@ pub(crate) fn joined(value: &[u8], front: &[u8], back: &[u8]) -> bool {
         && equal_bytes(&value[boundary..value.len()], back)
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
-    value@.len() == width && forall|j: int| 0 <= j < value@.len() ==>
-        (('0' as u8) <= (#[trigger] value@[j]) <= ('9' as u8) || ('a' as u8) <= value@[j] <= ('f' as u8))
-)))]
-pub fn lowercase_hex(value: &[u8], width: usize) -> bool {
-    if value.len() != width {
-        return false;
-    }
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant value.len() == width, i <= value.len(),
-            forall|j: int| 0 <= j < i ==>
-                (('0' as u8) <= (#[trigger] value@[j]) <= ('9' as u8) || ('a' as u8) <= value@[j] <= ('f' as u8)),
-        decreases value.len() - i,
-    ))]
-    while i < value.len() {
-        let byte = value[i];
-        if !(('0' as u8) <= byte && byte <= ('9' as u8)
-            || ('a' as u8) <= byte && byte <= ('f' as u8))
-        {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+#[path = "lowercase_hex.rs"]
+mod hex;
+pub use hex::lowercase_hex;
 
 #[cfg(verus_keep_ghost)]
 verus! {

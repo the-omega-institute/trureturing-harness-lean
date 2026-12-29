@@ -182,7 +182,7 @@ mod native {
                 .iter()
                 .any(|g| matches!(g.workspace, IMPL | DOWNSTREAM)),
         };
-        if files != crate::lake_inputs::manifest()
+        if files != crate::lake_inputs::manifest(false)
             && (files != RUNTIME_FILES || matches!(task, Task::Read(_)))
         {
             return Err("package source manifest differs from the runtime executable".into());

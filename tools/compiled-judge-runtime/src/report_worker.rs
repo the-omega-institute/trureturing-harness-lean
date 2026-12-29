@@ -2,6 +2,8 @@
 
 mod interrupt;
 mod lake;
+#[path = "lake/inputs.rs"]
+mod lake_inputs;
 #[path = "../../shared/maintenance.rs"]
 mod maintenance;
 mod reader_git;

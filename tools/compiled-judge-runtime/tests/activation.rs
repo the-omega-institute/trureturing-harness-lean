@@ -181,7 +181,11 @@ mod controls {
         }
 
         fn runtime(&self) -> Command {
-            let mut command = Command::new(self.package.join(RUNTIME));
+            self.launcher(&self.package.join(RUNTIME))
+        }
+
+        fn launcher(&self, program: &Path) -> Command {
+            let mut command = Command::new(program);
             command
                 .env_clear()
                 .env("PATH", &self.bin)
@@ -1427,9 +1431,32 @@ mod controls {
     }
 
     fn ci_dependencies() {
-        let f = Fixture::report();
+        let mut f = Fixture::report();
         fs::remove_dir_all(f.package.join("managed")).unwrap();
         lake_manifests(&f.host, &f.package);
+        // The shipped worker must run where it was extracted. Match only
+        // the mock host Git pins to its input. Do not rewrite issued files.
+        let program = if let Some(dir) = env::var_os("DEPENDENCIES_TEST_PAYLOAD") {
+            f.package = PathBuf::from(dir).canonicalize().unwrap();
+            let manifest = f
+                .package
+                .join("tools/lean-inspector-reg/lake-manifest.json");
+            let source: serde_json::Value =
+                serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+            let packages: Vec<_> = source["packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["type"] == "git")
+                .collect();
+            let root = serde_json::json!({"packagesDir":".lake/packages","packages":packages});
+            fs::write(f.host.join("lake-manifest.json"), root.to_string()).unwrap();
+            assert!(!f.package.join("managed").exists());
+            assert!(!f.package.join("tools/scripts").exists());
+            f.package.join("trureturing-report-worker")
+        } else {
+            f.package.join(RUNTIME)
+        };
         let conf = f.host.join(".config/mise/conf.d");
         fs::create_dir_all(&conf).unwrap();
         fs::write(conf.join("reg-interface.toml"), "pin").unwrap();
@@ -1439,8 +1466,8 @@ mod controls {
         let receipt = temp.join("lean-compile-dependencies.log");
         let index = f.host.join("index");
         fs::write(&index, "original").unwrap();
-        let invoke = || {
-            let mut cmd = f.runtime();
+        let launch = |exe: &Path| {
+            let mut cmd = f.launcher(exe);
             cmd.args(["prepare-dependencies", "FULL_BUILD=1"])
                 .env("GITHUB_ACTIONS", "true")
                 .env("HOME", &f.host)
@@ -1466,6 +1493,16 @@ mod controls {
             let second = parse(&rest[..end]);
             (first, second, rest[end + 1..].to_vec(), result.stderr)
         };
+        // A missing packaged input must not cause a fallback to a host install.
+        let incomplete = f.host.parent().unwrap().join("incomplete");
+        fs::create_dir(&incomplete).unwrap();
+        let broken = incomplete.join(program.file_name().unwrap());
+        fs::copy(&program, &broken).unwrap();
+        let denied = launch(&broken).output().unwrap();
+        assert_eq!(denied.status.code(), Some(2), "{denied:?}");
+        assert_eq!(parse(&denied.stderr)["status"], "failed");
+        assert!(!f.host.join(".lake").exists());
+        let invoke = || launch(&program);
         // Empty checkout. One provision, then the scoped fallback with its own output.
         let (first, second, out, err) = check(invoke().output().unwrap(), 27);
         assert_eq!(first["status"], "fetched");

@@ -339,7 +339,6 @@ mod native {
     use crate::workspace::native::{exit_status, Result, CACHE_LAUNCHER};
     use crate::{build_work::quoted, unique_json};
     use rustix::fs::{access, Access};
-    use serde::Deserialize;
     use serde_json::Value;
     use std::{
         collections::BTreeMap,
@@ -368,42 +367,102 @@ mod native {
         Reports(Vec<String>),
     }
 
+    // Copy identity fields verbatim in meaning, even for a malformed
+    // predecessor. Validation of the identity belongs to the caller.
+    fn identity(value: &Value) -> String {
+        match value {
+            Value::String(text) => quoted(text.as_ref()),
+            Value::Array(items) => format!(
+                "[{}]",
+                items.iter().map(identity).collect::<Vec<_>>().join(", ")
+            ),
+            Value::Object(fields) => format!(
+                "{{{}}}",
+                fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", quoted(k.as_ref()), identity(v)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            _ => value.to_string(),
+        }
+    }
+
     fn refuse(plan: &Value, root: &Path, reason: &str) -> Result<Outcome> {
         let Some(path) = env::var_os("LEAN_CACHE_SPARSE_FALLBACK_FILE") else {
             eprintln!("missing LEAN_CACHE_SPARSE_FALLBACK_FILE");
             return Ok(Outcome::Finished(1));
         };
-        let (Some(commit), Some(base)) = (
-            plan["target_commit"].as_str(),
-            plan["base_manifest_sha256"].as_str(),
-        ) else {
+        let (Some(commit), Some(base)) =
+            (plan.get("target_commit"), plan.get("base_manifest_sha256"))
+        else {
             eprintln!("missing sparse plan identity");
             return Ok(Outcome::Finished(1));
         };
         let content = format!(
             "{{\"target_commit\": {}, \"base_manifest_sha256\": {}, \"reason\": {}}}",
-            quoted(commit.as_ref()),
-            quoted(base.as_ref()),
+            identity(commit),
+            identity(base),
             quoted(reason.as_ref())
         );
         fs::write(root.join(path), content)?;
         Err(reason.to_string().into())
     }
 
-    #[derive(Deserialize)]
-    struct Target {
-        name: String,
-        root: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct Package {
-        name: String,
-        #[serde(rename = "defaultTargets")]
-        defaults: BTreeSet<String>,
-        #[serde(default)]
-        lean_lib: Vec<Target>,
-        #[serde(default)]
-        lean_exe: Vec<Target>,
+    // Separate invalid TOML (exit 2) from valid TOML missing a package
+    // field (exit 1). Visit fields in the order used by both profiles.
+    fn package(
+        text: &str,
+        exe: &mut BTreeMap<String, String>,
+        aliases: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let config: toml::Table = toml::from_str(text)?;
+        let package = config
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .ok_or(FieldError("name"))?;
+        let section = |key: &'static str| -> Result<&[toml::Value]> {
+            match config.get(key) {
+                None => Ok(&[]),
+                Some(toml::Value::Array(items)) => Ok(items),
+                _ => Err(FieldError(key).into()),
+            }
+        };
+        for item in section("lean_exe")? {
+            let name = item
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .ok_or(FieldError("name"))?;
+            let root = match item.get("root") {
+                Some(v) => v.as_str().ok_or(FieldError("root"))?,
+                None => name,
+            };
+            exe.insert(format!("{package}/{name}"), root.into());
+        }
+        let defaults: BTreeSet<_> = match config.get("defaultTargets") {
+            Some(toml::Value::Array(items))
+                if !items.iter().any(|item| item.is_array() || item.is_table()) =>
+            {
+                items
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(String::from)
+                    .collect()
+            }
+            Some(toml::Value::Table(keys)) => keys.keys().cloned().collect(),
+            Some(toml::Value::String(s)) => s.chars().map(|c| c.to_string()).collect(),
+            _ => return Err(FieldError("defaultTargets").into()),
+        };
+        for item in section("lean_lib")? {
+            let name = item
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .ok_or(FieldError("name"))?;
+            if defaults.contains(name) {
+                aliases.insert(format!("{package}/{name}"));
+            }
+        }
+        Ok(())
     }
 
     fn programs(
@@ -417,16 +476,11 @@ mod native {
             "tools/lean-inspector-interface",
             "Reg",
         ] {
-            let p: Package =
-                toml::from_str(&fs::read_to_string(root.join(d).join("lakefile.toml"))?)?;
-            for t in p.lean_exe {
-                exe.insert(format!("{}/{}", p.name, t.name), t.root.unwrap_or(t.name));
-            }
-            for t in p.lean_lib {
-                if p.defaults.contains(&t.name) {
-                    aliases.insert(format!("{}/{}", p.name, t.name));
-                }
-            }
+            package(
+                &fs::read_to_string(root.join(d).join("lakefile.toml"))?,
+                &mut exe,
+                &mut aliases,
+            )?;
         }
         for (name, module) in &exe {
             if let Some((package, _)) = name.split_once('/') {
@@ -721,6 +775,31 @@ mod native {
     mod tests {
         use super::*;
         use serde_json::json;
+
+        #[test]
+        fn package_fields_follow_syntax_and_preserve_first_failure() -> Result<()> {
+            let mut exe = BTreeMap::new();
+            let mut aliases = BTreeSet::new();
+            let mut parse = |text| package(text, &mut exe, &mut aliases);
+            assert!(parse("name='demo'\ndefaultTargets=[")
+                .unwrap_err()
+                .is::<toml::de::Error>());
+            for (text, field) in [
+                ("defaultTargets=[]", "name"),
+                ("name='demo'", "defaultTargets"),
+                ("name='demo'\ndefaultTargets=[[]]", "defaultTargets"),
+                ("name='demo'\n[[lean_exe]]", "name"),
+                ("name='demo'\n[[lean_lib]]", "defaultTargets"),
+                ("name='demo'\ndefaultTargets=[]\n[[lean_lib]]", "name"),
+            ] {
+                let error = parse(text).unwrap_err();
+                assert_eq!(error.downcast_ref::<FieldError>().unwrap().0, field);
+            }
+            parse("name='demo'\ndefaultTargets=['L']\n[[lean_lib]]\nname='L'\n[[lean_exe]]\nname='Tool'")?;
+            assert!(aliases.contains("demo/L"));
+            assert_eq!(exe["demo/Tool"], "Tool");
+            Ok(())
+        }
 
         #[test]
         fn plan_sets_accept_iterables_but_stop_at_the_first_bad_field() -> Result<()> {

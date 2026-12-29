@@ -1,4 +1,4 @@
-# Lean compiler module restore
+# Lean compiler and Report publication
 
 ## Staging the candidate index
 
@@ -175,31 +175,12 @@ Use `module-result OPERATION STATUS` with the same environment and the executor'
 
 Verus checks the production predicates in `src/module_publication.rs` for publisher eligibility, capacity in bytes, compiler worker bounds, PR seed selection, restore inputs, optional misses and promotion outcomes. Trusted inputs include Actions workflow identity, environment decoding, parsed numbers and JSON fields, filesystem reads, the executor's status and its output. Request admission alone cannot authenticate a published archive. Run `cargo test --locked --test publication` for CLI examples and rejection cases.
 
-For a single requested module in a promoted compiler publication, the adapter checks the current Lean toolchain, dependency partitions, compiler flags, transitive compiler input, named target, shard membership, archive length and SHA-256 before installing its compiler products. The host supplies Lake module inputs. For ordinary root-package modules the standalone adapter checks the physical shard membership, assembly provenance, trace and sidecars. Chrono Cache authenticates and unpacks the archive, then installs the requested file group with conflict protection. The host handles backend variants and native plugin outputs.
-
-Build with the toolchain selected in this directory and use Python 3.12 or newer. The Rust binaries and Verus share the production policies in `src/policy.rs`, `src/publication_policy.rs`, `src/report_policy.rs` and the Lean header predicate in `src/leaf.rs`. The compiler input covers the module graph, sources, package configuration and dependency pins. Chrono Cache v0.1.11-alpha.10 reads the staged files under the declared cache policy. Its release source is `d7493aea72ce06d67e7b0d22e4dc4a00ad31d07a`. The workflow pins the Linux x86-64, Linux arm64 and macOS arm64 assets by SHA-256.
-
-```sh
-cd compiler-cache
-cargo build --release --locked
-bin="${CARGO_TARGET_DIR:-$PWD/target}/release"
-python3 restore.py --repository "$TRURETURING" --version "$PUBLISHED_TAG" \
-  --module "$LEAN_MODULE" --destination "$PRIVATE_BUILD" \
-  --chrono-cache "$CHRONO_CACHE" --admission "$bin/trureturing-compiler-cache"
-```
-
-Supply absolute paths to both executables. The adapter locates the publication reader beside the resolved `--admission` executable. The compatibility layout uses the host bundle installed with `make install-tools`. Use a destination exclusively owned by the caller. The native install stages files in a private directory inside the destination so Chrono can hard-link them even when the destination is a separate mount. The host retains its writer lock when invoking this adapter within an existing restore. A successful standalone restore prints the module and exits 0. Rejected metadata, unavailable assets, local conflicts and child process errors exit 2.
-
-The production Rust function `allow_restore` justifies granting permission only when both module identities, serialized environments and transitive keys match, the requested member occurs exactly once in the shard, the positive byte counts match and the 64-byte digest readings agree. The Rust entry reads typed publication records, checks their shared identity and validates the planner's consumer and staged archive path. Trusted inputs include the host's release promotion and immutable asset transport, Lean/Lake facts, the host's transitive key and installation routines, Serde, SHA-256, Chrono file observations, the private staging filesystem and the compiled executables.
-
-Run `mise run harness-check` from the repository root. The registered proofs cover compiler admission, publication, the Report companion and Report admission. The compiler admission binary covers both archive admission and the ordinary Lean header predicate. The packaging workflow builds and tests each platform with the released planner. The CLI fixtures cover mismatched toolchains, keys and publications, absent and repeated members, equal-length archive corruption, empty files and missing files. The host can revert its component pin independently and run the existing compiler restore.
-
-The platform archive installs the independent restore adapter, its Python
-dependencies and the Lake observation helper beside the three executables.
-The release checks compare all four inputs with their sources and check the
-contents of the installed bin directory. Use the explicit destination above
-for an isolated restore. CI restores selected targets with
-`restore-published-compiler` and passes its Report runtime explicitly.
+Run `mise run harness-check` from the repository root. The registered
+proofs cover the publisher and the Report companion. The platform archive
+installs `trureturing-compiler-publication` in `bin` with its pinned
+publication inputs under `lib/publication`. CI restores selected targets
+with `restore-published-compiler` and passes its Report runtime explicitly.
+The Report worker uses the separate companion package.
 
 The protected verification job can call `trureturing-compiler-publication select-sparse-verification [--previous-commit-only]` from the checked-out host with its pinned tools installed. Set `LEAN_CACHE_RELEASE_SPARSE_ONLY=1` and use the job's verification namespace and GitHub identity. The Rust selector examines candidates in publication order and decides whether to inspect, skip or accept each volume. Its Verus predicates check the physical schema, exact namespace and the strict-ancestor option before inspection, then require authenticated producer ancestry and matching Lake inputs to accept the candidate. The embedded observation driver uses the pinned host's shared install lock, protected publisher identity checks, Release manifest validation, Lake observation and existing result writer. It writes the selected tag, producer and digest to the existing GitHub outputs. The host can revert the single sparse verification step to its pinned `select-base` command.
 

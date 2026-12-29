@@ -4731,8 +4731,7 @@ pub mod runtime {
 
     pub(crate) fn verify_checkout(source: &str) -> Result<()> {
         let root = std::path::Path::new(".");
-        let status =
-            crate::input_status(root, crate::git).map_err(|_| "cannot inspect compiler inputs")?;
+        let status = crate::input_status(root).map_err(|_| "cannot inspect compiler inputs")?;
         let head = crate::git(root, &["rev-parse", "--verify", "HEAD"], &[])
             .map_err(|_| "cannot resolve compiler checkout")?;
         if !crate::publication_policy::clean_checkout(

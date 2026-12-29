@@ -3,6 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
 use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
+// Both archive readers execute the same Lake hash reader. Its output is external.
+#[cfg_attr(verus_keep_ghost, verifier::external)]
+pub(crate) fn artifact_hash_reader() -> &'static [u8] {
+    include_bytes!("../ModuleArtifactHashes.lean")
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid == (!unsafe_path && regular),
 ))]
@@ -417,8 +423,7 @@ pub(crate) mod runtime {
     fn verify_lake(root: &Path, hashes: &[(PathBuf, String)], traces: &[PathBuf]) -> Result<()> {
         let dir = Scratch::named(&std::env::temp_dir(), &uuid::Uuid::new_v4().to_string())?;
         let reader = std::path::absolute(dir.0.join("ModuleArtifactHashes.lean"))?;
-        fs::write(&reader, include_bytes!("../ModuleArtifactHashes.lean"))
-            .map_err(|e| FileError::at(e, &reader))?;
+        fs::write(&reader, super::artifact_hash_reader()).map_err(|e| FileError::at(e, &reader))?;
         let files: Vec<_> = hashes.iter().map(|(path, _)| path).collect();
         let request = json!({"files":files, "traces":traces, "localTraces":[]});
         let mut child = Command::new("lean")

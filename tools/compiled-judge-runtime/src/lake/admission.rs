@@ -43,6 +43,7 @@ impl Drop for Guard {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug)]
 pub(super) struct Admission {
+    _checkout: Guard,
     _writer: Guard,
     _installation: Option<Guard>,
     lake: PathBuf,
@@ -199,8 +200,10 @@ pub(super) fn acquire(
     if lake.is_symlink() {
         return Err(Failure::Symlink(pins.identity));
     }
+    let checkout = guard::checkout(root).map_err(|_| Failure::WriterBusy(pins.identity.clone()))?;
     let workspace = reg::check(root, config).map_err(|e| Failure::Workspace(e.to_string()))?;
     Ok(Admission {
+        _checkout: Guard(checkout),
         _writer: writer,
         _installation: installation,
         lake,
@@ -410,6 +413,10 @@ mod tests {
         let install = lock_file(&root.join("build/tools-releases/install.lock"))?;
         assert!(install.try_lock().is_err());
         assert_eq!(attempt().unwrap_err(), Failure::WriterBusy(pin.clone()));
+        assert_eq!(
+            acquire(&root, &config, &root.join("another-home")).unwrap_err(),
+            Failure::WriterBusy(pin.clone())
+        );
         drop(admitted);
         install.try_lock()?;
         install.unlock()?;

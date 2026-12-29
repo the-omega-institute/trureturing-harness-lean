@@ -622,12 +622,14 @@ mod controls {
                     }
                 }
                 if group == "root" && env::var_os("CHECK_WRITER").is_some() {
+                    let other = tempfile::tempdir().unwrap();
                     let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
                     let output = Command::new(package.join(RUNTIME))
                         .arg("--host-root")
                         .arg(host())
                         .arg("build")
                         .args(TEST_TARGETS)
+                        .env("HOME", other.path())
                         .env_remove("CHECK_WRITER")
                         .output()
                         .unwrap();
@@ -995,20 +997,22 @@ mod controls {
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "pin").unwrap();
         symlink(env::current_exe().unwrap(), build.bin.join("lake")).unwrap();
-        let mut public = build
-            .runtime()
-            .current_dir(root.parent().unwrap())
-            .env("FAKE_HOST", root)
-            .env("HOME", root)
-            .env("WAIT_FOR_STOP", "1")
-            .arg("build")
-            .args(TEST_TARGETS)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        wait_for_root(&mut public);
-        Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
-        cancel(&mut public, libc::SIGINT);
+        for home in [root, &build.host] {
+            let mut public = build
+                .runtime()
+                .current_dir(root.parent().unwrap())
+                .env("FAKE_HOST", root)
+                .env("HOME", home)
+                .env("WAIT_FOR_STOP", "1")
+                .arg("build")
+                .args(TEST_TARGETS)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            wait_for_root(&mut public);
+            Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
+            cancel(&mut public, libc::SIGINT);
+        }
         Fixture::assert_run(invoke(), 2, "COLD_BUILD_REFUSED");
         let cold = launch(WORK)
             .env("STRATALINT_ACCEPT_COLD_BUILD", "1")

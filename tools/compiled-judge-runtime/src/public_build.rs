@@ -428,6 +428,8 @@ mod native {
             return Err(format!("prepare Reg workspace: {status}").into());
         }
         let writer = writer(root)?;
+        let checkout = crate::guard::checkout(root)
+            .map_err(|e| format!("Lake output is busy or unavailable: {e}"))?;
         for group in groups {
             if let Some(exit) = interrupt::signal_exit() {
                 return Ok(exit);
@@ -453,6 +455,7 @@ mod native {
             }
             lake.arg("build").args(group.names);
             inherit_guard(&mut lake, &writer);
+            inherit_guard(&mut lake, &checkout);
             let code = match spawn(&mut lake) {
                 Ok(child) => exit_status(wait(child)?),
                 Err(error) => return Ok(exec_error("lake", error)),

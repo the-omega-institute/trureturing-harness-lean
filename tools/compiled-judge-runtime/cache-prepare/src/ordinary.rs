@@ -434,9 +434,6 @@ mod native {
             .env("STRATALINT_INSPECTOR_ACTIVITY", activity)
             .env("STRATALINT_INSPECTOR_PHASES", phases)
             .arg(lake)
-            .args(["--log-level=error", "-d"])
-            .arg(root.join("tools/lean-inspector-reg"))
-            .arg("build")
             .args(targets);
         let reader = Reader {
             root,

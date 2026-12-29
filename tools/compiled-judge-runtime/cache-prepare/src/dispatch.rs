@@ -147,7 +147,7 @@ fn policy(phase: Phase, skip: bool) -> (bool, bool, bool) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{logged, Reader, Task};
+pub(crate) use native::{foreground, logged, supervise, Reader, Task};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -162,7 +162,7 @@ mod native {
         io::{self, Read, Seek, Write},
         os::unix::{ffi::OsStringExt, fs::OpenOptionsExt},
         path::{Path, PathBuf},
-        process::Command,
+        process::{Child, Command, ExitStatus},
         sync::atomic::{AtomicU8, Ordering},
         thread,
         time::Duration,
@@ -262,7 +262,7 @@ mod native {
         if let Some(code) = signal_exit() {
             return Ok(code);
         }
-        let mut child = match cmd.spawn() {
+        let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 writeln!(
@@ -277,6 +277,10 @@ mod native {
                 });
             }
         };
+        Ok(exit_status(supervise(child)?))
+    }
+
+    pub(crate) fn supervise(mut child: Child) -> io::Result<ExitStatus> {
         loop {
             let pending = PENDING.swap(0, Ordering::Relaxed);
             for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
@@ -288,21 +292,22 @@ mod native {
                 }
             }
             if let Some(status) = child.try_wait()? {
-                return Ok(exit_status(status));
+                return Ok(status);
             }
             thread::sleep(Duration::from_millis(10));
         }
     }
 
+    pub(crate) fn foreground(run: impl FnOnce() -> Result<u8>) -> Result<u8> {
+        PENDING.store(0, Ordering::Relaxed);
+        let interrupts = start(notify)?;
+        let result = run();
+        interrupts.finish().map_or(result, Ok)
+    }
+
     impl Reader<'_> {
         pub(crate) fn run(&self, task: Task<'_>, out: &File, mut err: &File) -> Result<u8> {
-            PENDING.store(0, Ordering::Relaxed);
-            let interrupts = start(notify)?;
-            let result = self.dispatch(task, out, err);
-            if let Some(code) = interrupts.finish() {
-                return Ok(code);
-            }
-            match result {
+            match foreground(|| self.dispatch(task, out, err)) {
                 Ok(code) => Ok(code),
                 Err(error) => {
                     writeln!(err, "lean-cache-run: {error}")?;
@@ -436,11 +441,7 @@ mod native {
                         .args(["compile-scope-with-writer", "--targets", roots]);
                 }
                 Task::Prebuilt => {
-                    cmd.args(["python3", "-B"])
-                        .arg(root.join("tools/lean-inspector/native.py"))
-                        .arg("prebuilt-workspace")
-                        .arg(root)
-                        .args(self.driver.get_args());
+                    cmd.args(self.driver.get_args());
                 }
             }
             if let Some(build) = &guard {

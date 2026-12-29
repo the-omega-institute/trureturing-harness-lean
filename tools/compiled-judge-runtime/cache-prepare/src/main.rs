@@ -24,6 +24,7 @@ mod regenerate;
 mod sparse;
 #[path = "../../../../compiler-cache/src/unique_json.rs"]
 mod unique_json;
+mod view;
 mod work_policy;
 // The worker and runtime also use archive admission and reader adapters.
 // Preparation only accepts a checkout without an aggregate issuer.
@@ -71,6 +72,7 @@ mod native {
 
     const FROZEN: &str = include_str!("../../frozen-inputs.txt");
     const INSTALLED: &str = "TRURETURING_CACHE_PREPARE_INSTALLED_ROOT";
+    const VIEW: &str = "TRURETURING_CACHE_VIEW_DRIVER";
     const REGENERATOR: &str = "STRATALINT_LEAN_REGENERATION_DRIVER";
     const PRODUCER: &str = "STRATALINT_LEAN_PRODUCER_DLL";
 
@@ -123,12 +125,14 @@ mod native {
         if profile == Profile::Work {
             driver.env_remove(INSTALLED);
         }
+        driver
+            .arg(exe)
+            .arg("prebuilt-workspace")
+            .arg(root)
+            .arg(if regenerate { "regenerate" } else { "build" })
+            .env(VIEW, exe);
         if regenerate {
-            driver
-                .arg(exe)
-                .arg("regenerate")
-                .arg(root)
-                .env(REGENERATOR, exe);
+            driver.env(REGENERATOR, exe);
         }
         driver
     }
@@ -197,6 +201,63 @@ mod native {
         Ok((reading, writing))
     }
 
+    fn locked(root: &Path, exe: &Path, workspace: bool) -> Result<()> {
+        let inputs = profile(exe.parent().unwrap())?.inputs();
+        let installed = root.join(inputs);
+        require_file(&installed)?;
+        let bound = fs::read(installed)? == fs::read(exe.parent().unwrap().join(inputs))?;
+        let home = env::home_dir().ok_or("missing writer guard directory")?;
+        let (reading, writing) = guards(root, &home)?;
+        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+        if !super::admitted(full, bound, workspace, reading, writing) {
+            return Err("expected a locked prebuilt report workspace".into());
+        }
+        Ok(())
+    }
+
+    fn prebuilt(args: &[OsString]) -> Result<u8> {
+        let [host, mode, lake, targets @ ..] = args else {
+            return Err("expected the prebuilt report request".into());
+        };
+        let root = env::current_dir()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let regenerate = mode == "regenerate";
+        let selected = env::var_os("LAKE_BIN")
+            .filter(|s| !s.is_empty())
+            .or_else(|| crate::sparse::which(&root, "lake").map(Into::into));
+        if Path::new(host) != root
+            || env::var_os(VIEW).as_deref() != Some(exe.as_os_str())
+            || (!regenerate && mode != "build")
+            || selected.as_ref() != Some(lake)
+            || !crate::view::targets(regenerate, targets)
+        {
+            return Err("expected the cache preparation report request".into());
+        }
+        let host_dir = root.join("tools/lean-inspector-reg");
+        locked(&root, &exe, kind(&host_dir)?.is_some_and(|k| k.is_dir()))?;
+        crate::view::run(&root, |view| {
+            let mut args = vec![
+                host.clone(),
+                lake.clone(),
+                "--log-level=error".into(),
+                "-d".into(),
+                view.into(),
+                "build".into(),
+            ];
+            args.extend_from_slice(targets);
+            if regenerate {
+                callback(&args)?;
+                Ok(crate::regenerate::run(&args))
+            } else {
+                Ok(exit_status(crate::regenerate::launch(
+                    &root,
+                    &args[1..],
+                    false,
+                )?))
+            }
+        })
+    }
+
     fn callback(args: &[OsString]) -> Result<()> {
         let [host, lake, level, flag, directory, build, target] = args else {
             return Err("expected the prebuilt report build".into());
@@ -215,28 +276,23 @@ mod native {
         {
             return Err("expected the cache preparation callback".into());
         }
-        let selected = profile(exe.parent().unwrap())?;
-        let inputs = selected.inputs();
-        let installed = root.join(inputs);
-        require_file(&installed)?;
-        let bound = fs::read(installed)? == fs::read(exe.parent().unwrap().join(inputs))?;
         let workspace = view.parent() == Some(root.join("tools").as_path())
             && view
                 .file_name()
                 .is_some_and(|name| name.as_bytes().starts_with(b".report-workspace-"))
             && kind(view)?.is_some_and(|k| k.is_dir());
-        let home = env::home_dir().ok_or("missing writer guard directory")?;
-        let (reading, writing) = guards(&root, &home)?;
-        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
-        if !super::admitted(full, bound, workspace, reading, writing) {
-            return Err("expected a locked prebuilt report workspace".into());
-        }
-        Ok(())
+        locked(&root, &exe, workspace)
     }
 
     pub(super) fn main(args: &[OsString]) -> u8 {
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
+            [op, rest @ ..] if op == "prebuilt-workspace" => {
+                return crate::dispatch::foreground(|| prebuilt(rest)).unwrap_or_else(|error| {
+                    eprintln!("lean-inspector-native: {error}");
+                    1
+                });
+            }
             [op, rest @ ..] if op == "regenerate" => {
                 if let Err(error) = callback(rest) {
                     eprintln!("{NAME}: {error}");
@@ -332,14 +388,12 @@ mod native {
                 for regen in [false, true] {
                     let cmd = prepare(host.path(), &exe, selected, regen);
                     assert_eq!(cmd.get_program(), "dotnet");
-                    let mut args = Vec::new();
-                    if regen {
-                        args.extend([
-                            exe.as_os_str(),
-                            OsStr::new("regenerate"),
-                            host.path().as_os_str(),
-                        ]);
-                    }
+                    let args = vec![
+                        exe.as_os_str(),
+                        OsStr::new("prebuilt-workspace"),
+                        host.path().as_os_str(),
+                        OsStr::new(if regen { "regenerate" } else { "build" }),
+                    ];
                     assert_eq!(cmd.get_args().collect::<Vec<_>>(), args);
                     assert_eq!(cmd.get_current_dir(), Some(host.path()));
                     let var = |key: &str| {
@@ -347,6 +401,7 @@ mod native {
                             .find(|(name, _)| *name == key)
                             .map(|(_, v)| v)
                     };
+                    assert_eq!(var(VIEW), Some(Some(exe.as_os_str())));
                     assert_eq!(var(REGENERATOR), regen.then_some(Some(exe.as_os_str())));
                     assert_eq!(var(INSTALLED), (p == Profile::Work).then_some(None));
                 }

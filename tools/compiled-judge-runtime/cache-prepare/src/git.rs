@@ -106,17 +106,21 @@ fn step(remaining: usize, option: bool, stop: bool, pair: bool) -> Option<usize>
 pub(crate) use native::run;
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) const INDEX_ROOT: &str = "TRURETURING_LEAN_GIT_TMP";
+
+#[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{revision, route, skip_prune, step, Route};
-    use crate::workspace::native::Result;
+    use crate::dispatch::{foreground, supervise};
+    use crate::workspace::native::{exit_status, Result};
     use std::{
         env,
         ffi::{OsStr, OsString},
         fs, io,
         os::unix::{
             ffi::OsStrExt,
-            fs::MetadataExt,
-            process::{CommandExt, ExitStatusExt},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
         },
         path::{Path, PathBuf},
         process::{Command, Stdio},
@@ -141,11 +145,8 @@ mod native {
                 s,
                 b"-C" | b"-c" | b"--git-dir" | b"--work-tree" | b"--namespace" | b"--config-env"
             );
-            if stop {
-                return args.len();
-            }
             let Some(size) = step(args.len() - i, s.starts_with(b"-"), stop, pair) else {
-                break;
+                return if stop { args.len() } else { i };
             };
             i += size;
         }
@@ -265,7 +266,53 @@ mod native {
         ))
     }
 
-    fn private_diff(git: &Path, prefix: &[OsString], tail: &[OsString]) -> io::Result<Option<u8>> {
+    fn copy_index(original: &OsStr, index: &Path) -> io::Result<()> {
+        // An index can be supplied via GIT_INDEX_FILE. Opening a FIFO for
+        // blocking reads would hang before we could inspect its type.
+        let mut input = match fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(original)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !input.metadata()?.is_file() {
+            return Err(io::Error::other("expected a regular Git index"));
+        }
+        let mut output = fs::File::create_new(index)?;
+        io::copy(&mut input, &mut output)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn private_index_requires_an_existing_regular_source_or_remains_absent() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("original");
+        let private = root.path().join("private");
+        copy_index(original.as_os_str(), &private)?;
+        assert!(!private.exists());
+        assert!(copy_index(root.path().as_os_str(), &private).is_err());
+        assert!(!private.exists());
+        let pipe = root.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a live, nul-terminated path in this private directory.
+        if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        assert!(copy_index(pipe.as_os_str(), &private).is_err());
+        assert!(!private.exists());
+        fs::write(&original, b"before")?;
+        copy_index(original.as_os_str(), &private)?;
+        assert_eq!(fs::read(&private)?, b"before");
+        fs::write(&private, b"after")?;
+        assert_eq!(fs::read(&original)?, b"before");
+        Ok(())
+    }
+
+    fn private_diff(git: &Path, prefix: &[OsString], tail: &[OsString]) -> Result<Option<u8>> {
         let probe = Command::new(git)
             .args(prefix)
             .args(["rev-parse", "--path-format=absolute", "--git-path", "index"])
@@ -275,35 +322,33 @@ mod native {
             return Ok(None);
         }
         let original = OsStr::from_bytes(probe.stdout.strip_suffix(b"\n").unwrap_or(&probe.stdout));
-        let signals = crate::interrupt::start(crate::interrupt::record)?;
-        let dir = tempfile::Builder::new()
-            .prefix("lean-git-index-")
-            .tempdir()?;
-        let index = dir.path().canonicalize()?.join("index");
-        match fs::copy(original, &index) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        if let Some(code) = crate::interrupt::signal_exit() {
-            return Ok(Some(code));
-        }
-        let status = Command::new(git)
-            .args(prefix)
-            .args([
-                "-c",
-                "diff.autoRefreshIndex=true",
-                "-c",
-                "core.splitIndex=false",
-            ])
-            .args(tail)
-            .env("GIT_INDEX_FILE", index)
-            .status()?;
-        dir.close()?;
-        Ok(Some(signals.finish().unwrap_or_else(|| {
-            status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap()) as u8
-        })))
+        foreground(|| {
+            let parent = env::var_os(super::INDEX_ROOT).map_or_else(env::temp_dir, PathBuf::from);
+            let dir = tempfile::Builder::new()
+                .prefix("lean-git-index-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(parent)?;
+            let index = dir.path().canonicalize()?.join("index");
+            copy_index(original, &index)?;
+            if let Some(code) = crate::interrupt::signal_exit() {
+                return Ok(code);
+            }
+            let child = Command::new(git)
+                .args(prefix)
+                .args([
+                    "-c",
+                    "diff.autoRefreshIndex=true",
+                    "-c",
+                    "core.splitIndex=false",
+                ])
+                .args(tail)
+                .env("GIT_INDEX_FILE", index)
+                .spawn()?;
+            let status = supervise(child, None)?;
+            dir.close()?;
+            Ok(exit_status(status))
+        })
+        .map(Some)
     }
 
     pub(crate) fn run(args: &[OsString]) -> Result<u8> {
@@ -314,17 +359,23 @@ mod native {
             return Err(bad.into());
         }
         let current = fs::metadata(env::current_exe()?)?;
-        let native = fs::metadata(&git)?;
-        if (native.dev(), native.ino()) == (current.dev(), current.ino()) {
+        // A missing Git is diagnosed only if the inventory permits the
+        // command. A link to this adapter must never be executed recursively.
+        let native = fs::metadata(&git);
+        if native
+            .as_ref()
+            .is_ok_and(|native| (native.dev(), native.ino()) == (current.dev(), current.ino()))
+        {
             return Err(bad.into());
         }
         let read =
             env::var_os("STRATALINT_LEAN_INVENTORY_READ_ONLY").as_deref() == Some(OsStr::new("1"));
         let (which, i) = select(args, read, env::var_os("GIT_ALLOW_PROTOCOL").as_deref());
+        if matches!(which, Route::Reject) {
+            return Err("prebuilt interface inventory requires read-only Git".into());
+        }
+        native?;
         match which {
-            Route::Reject => {
-                return Err("prebuilt interface inventory requires read-only Git".into())
-            }
             Route::Fetch | Route::Prune => {
                 if local(&git, args, matches!(which, Route::Fetch))? {
                     return Ok(0);
@@ -335,7 +386,7 @@ mod native {
                     return Ok(code);
                 }
             }
-            Route::Native => {}
+            Route::Native | Route::Reject => {}
         }
         Err(Command::new(git).args(args).exec().into())
     }

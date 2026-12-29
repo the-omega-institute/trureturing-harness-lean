@@ -167,21 +167,30 @@ fn stop_remaining(group: i32) -> io::Result<()> {
     // SAFETY: only the dedicated command group receives the hard stop.
     if unsafe { libc::killpg(group, libc::SIGKILL) } != 0 {
         let e = io::Error::last_os_error();
-        return if e.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(e)
-        };
+        match e.raw_os_error() {
+            Some(libc::ESRCH) => return Ok(()),
+            // Darwin can report EPERM while the timer's SIGKILL is already
+            // tearing down the group. Only observed disappearance is success.
+            Some(libc::EPERM) => (),
+            _ => return Err(e),
+        }
     }
     let until = Instant::now() + Duration::from_secs(5);
-    // SAFETY: signal zero queries whether any group members are still present.
-    while unsafe { libc::killpg(group, 0) } == 0 {
+    loop {
+        // SAFETY: signal zero checks the group without sending another signal.
+        if unsafe { libc::killpg(group, 0) } != 0 {
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::ESRCH) => return Ok(()),
+                Some(libc::EPERM) if Instant::now() < until => (),
+                _ => return Err(e),
+            }
+        }
         if Instant::now() >= until {
             return Err(io::Error::other("scoped command group did not stop"));
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]

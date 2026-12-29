@@ -18,11 +18,11 @@ pub use native::record;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::work_policy::{self, Activity};
+    use crate::work_policy::{self, Activity, Timing};
     use num_bigint::BigUint;
     use regex::Regex;
     use serde_json::Value;
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashSet};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs;
@@ -191,27 +191,57 @@ mod native {
         output
     }
 
+    // The cache command only launches the monotonic-clock producers.
+    // A diagnostic failure never changes work admission or the exit code.
+    fn observations(logs: &Path) -> Result<Value> {
+        let mut phases = BTreeMap::<String, Timing>::new();
+        let path = logs.join("native-phases.jsonl");
+        if !path.is_file() {
+            return Err("missing native phase activity".into());
+        }
+        for line in lines(&text(&path)?) {
+            let row: Value = serde_json::from_str(line)?;
+            let boundary = row.get("boundary").ok_or("missing boundary")?;
+            let Some(start) = boundary
+                .as_str()
+                .and_then(|s| work_policy::boundary(s.as_bytes()))
+            else {
+                continue;
+            };
+            let name = row["phase"].as_str().ok_or("missing phase")?;
+            let ms = row["monotonic_ms"].as_u64().ok_or("missing timestamp")?;
+            let item = phases.entry(name.to_owned()).or_default();
+            *item = work_policy::observe(*item, start, row["success"] == false, ms)
+                .ok_or("phase observation overflow")?;
+        }
+        let mut result = serde_json::Map::new();
+        for (name, item) in phases {
+            let elapsed = work_policy::elapsed_ns(item.started, item.finished, item.elapsed);
+            result.insert(
+                name,
+                serde_json::json!({
+                    "elapsed_ns": elapsed, "failed": item.failed,
+                    "finished": item.finished, "started": item.started
+                }),
+            );
+        }
+        Ok(Value::Object(result))
+    }
+
     pub fn record(args: &[OsString]) -> Result<()> {
-        let [root, logs, destination, phases @ ..] = args else {
-            return Err("expected ROOT LOGS DESTINATION [PHASE ...]".into());
+        let [root, logs, destination] = args else {
+            return Err("expected ROOT LOGS DESTINATION".into());
         };
-        let root = fs::canonicalize(root)?;
         let logs = Path::new(logs);
+        match observations(logs) {
+            Ok(report) => println!("LEAN_INSPECTOR_TIMING {report}"),
+            Err(_) => println!("LEAN_INSPECTOR_TIMING_UNAVAILABLE"),
+        }
+        let root = fs::canonicalize(root)?;
         let mut names = None;
-        let mut measure = |phase: &str| {
-            if phases.iter().any(|p| p == phase) {
-                phase_work(&root, logs, phase, &mut names)
-            } else {
-                Ok(Some(0))
-            }
-        };
-        let measured = measure("report")?.map(BigUint::from);
-        let programs = measure("programs")?;
-        let report = if phases.iter().any(|p| p == "report") {
-            include_activity(logs, measured)?
-        } else {
-            measured
-        };
+        let measured = phase_work(&root, logs, "report", &mut names)?.map(BigUint::from);
+        let programs = phase_work(&root, logs, "programs", &mut names)?;
+        let report = include_activity(logs, measured)?;
         let num = |n: Option<BigUint>| n.map_or_else(|| "null".to_string(), |x| x.to_string());
         let (report, programs) = (num(report), num(programs.map(BigUint::from)));
         let id = quoted(&env::var_os("GITHUB_RUN_ID").unwrap_or_default());
@@ -230,5 +260,78 @@ mod native {
         file.persist(destination)?;
         println!("LEAN_BUILD_WORK {{\"programs\": {programs}, \"report\": {report}, \"repository\": {repository}, \"run_attempt\": {attempt}, \"run_id\": {id}, \"schema_version\": 1}}");
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn timing_accumulates_interleaved_events_and_marks_unpaired_or_negative_spans() -> Result<()>
+        {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("native-phases.jsonl");
+            assert!(observations(tmp.path()).is_err());
+            fs::write(&path, "not JSON\n")?;
+            assert!(observations(tmp.path()).is_err());
+            fs::write(&path, concat!(
+                "{\"boundary\":\"start\",\"phase\":\"inputs\",\"monotonic_ms\":2}\n",
+                "{\"boundary\":\"start\",\"phase\":\"inputs\",\"monotonic_ms\":3}\n",
+                "{\"boundary\":\"start\",\"phase\":\"open\",\"monotonic_ms\":0}\n",
+                "{\"boundary\":\"finish\",\"phase\":\"inputs\",\"monotonic_ms\":4,\"success\":false}\n",
+                "{\"boundary\":\"finish\",\"phase\":\"inputs\",\"monotonic_ms\":5}\n",
+                "{\"boundary\":\"start\",\"phase\":\"clock\",\"monotonic_ms\":9}\n",
+                "{\"boundary\":\"finish\",\"phase\":\"clock\",\"monotonic_ms\":8}\n",
+                "{\"boundary\":\"ignored\"}\n"
+            ))?;
+            assert_eq!(
+                observations(tmp.path())?,
+                json!({
+                    "inputs":{"started":2,"finished":2,"failed":1,"elapsed_ns":4000000},
+                    "open":{"started":1,"finished":0,"failed":0,"elapsed_ns":null},
+                    "clock":{"started":1,"finished":1,"failed":0,"elapsed_ns":null}
+                })
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn missing_timing_never_hides_bad_activity_or_blocks_recovery() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let dest = root.join("state/work.json");
+            let work = root.join("native-work.jsonl");
+            let args = [root.into(), root.into(), dest.clone().into()];
+            for invalid in [
+                r#"{"kind":"extract","count":true}"#,
+                r#"{"kind":"aggregate","count":-1}"#,
+                r#"{"kind":"extract","count":1.0}"#,
+                r#"{"kind":"other","count":0}"#,
+                r#"{"kind":"aggregate"}"#,
+                "not JSON",
+            ] {
+                fs::write(&work, invalid)?;
+                assert!(record(&args).is_err());
+                assert!(!dest.exists());
+            }
+            fs::write(&work, r#"{"kind":"extract","count":0}"#)?;
+            record(&args)?;
+            let read = || -> Result<Value> { Ok(serde_json::from_slice(&fs::read(&dest)?)?) };
+            assert_eq!(read()?["report"], Value::Null);
+            fs::write(root.join("programs.exit.log"), "0\n")?;
+            fs::write(
+                root.join("programs.stdout.log"),
+                "Build completed successfully (1 job).\n",
+            )?;
+            fs::write(root.join("programs.stderr.log"), "")?;
+            fs::write(&work, r#"{"kind":"aggregate","count":7}"#)?;
+            record(&args)?;
+            let value = read()?;
+            assert_eq!(value["report"], 7);
+            assert_eq!(value["programs"], 0);
+            assert_eq!(fs::read_dir(dest.parent().unwrap())?.count(), 1);
+            Ok(())
+        }
     }
 }

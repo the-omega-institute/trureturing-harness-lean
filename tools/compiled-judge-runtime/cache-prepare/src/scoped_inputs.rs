@@ -41,30 +41,68 @@ pub(crate) fn attach(
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn receive(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<Option<i32>> {
-    use std::io;
+fn read_number(
+    mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<Option<i32>> {
+    use std::io::{Error, ErrorKind};
     let mut bytes = [0u8; 4];
-    // SAFETY: recv accepts an untrusted fd and fills at most four bytes.
-    // Never block on an accidental invocation with inherited standard input.
-    let n = unsafe {
-        libc::recv(
-            socket.as_raw_fd(),
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-            libc::MSG_DONTWAIT,
-        )
-    };
-    if n == 4 {
-        return Ok(Some(i32::from_ne_bytes(bytes)));
-    }
-    if n < 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
-            return Ok(None);
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match read(&mut bytes[filled..]) {
+            Ok(0) => return Err(Error::other("missing live scoped writer")),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            // The offer is fully queued before spawn. Only a completely
+            // empty, still connected socket is valid after reading it.
+            Err(e) if e.kind() == ErrorKind::WouldBlock && filled == 0 => return Ok(None),
+            Err(e) => return Err(e),
         }
-        return Err(err);
     }
-    Err(io::Error::other("missing live scoped writer"))
+    Ok(Some(i32::from_ne_bytes(bytes)))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn receive(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<Option<i32>> {
+    read_number(|bytes| {
+        // SAFETY: the supplied writable slice bounds recv even for a short
+        // read. An unrelated standard input must never block a direct call.
+        let n = unsafe {
+            libc::recv(
+                socket.as_raw_fd(),
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn short_reads_resume_and_truncated_offers_are_refused() {
+    use std::io::{ErrorKind, Read};
+    let data = 123456i32.to_ne_bytes();
+    let mut bytes = &data[..];
+    let mut interrupted = true;
+    let result = read_number(|dst| {
+        if std::mem::take(&mut interrupted) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        bytes.read(&mut dst[..1])
+    });
+    assert_eq!(result.unwrap(), Some(123456));
+    for end in 1..4 {
+        let mut partial = &data[..end];
+        assert!(read_number(|dst| partial.read(dst)).is_err());
+        let mut partial = &data[..end];
+        assert!(read_number(|dst| if partial.is_empty() {
+            Err(ErrorKind::WouldBlock.into())
+        } else {
+            partial.read(dst)
+        })
+        .is_err());
+    }
 }
 
 // Contention alone cannot identify the writer. An independently opened

@@ -330,7 +330,9 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{matches_plan, prepare, which, FieldError, Outcome, PROGRAMS};
+pub(crate) use native::{
+    installed_lake, matches_plan, prepare, which, FieldError, Outcome, PROGRAMS,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -615,6 +617,25 @@ mod native {
             .find(|p| root.join(p).is_file() && access(root.join(p), Access::EXEC_OK).is_ok())
     }
 
+    // An explicit selection must never fall through to another Lake on PATH.
+    pub(crate) fn installed_lake(root: &Path) -> Result<PathBuf> {
+        select_lake(env::var_os("LAKE_BIN").as_deref(), || {
+            which(root, "lake").map(|p| root.join(p))
+        })
+    }
+
+    fn select_lake(
+        explicit: Option<&OsStr>,
+        lookup: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<PathBuf> {
+        explicit
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(lookup)
+            .filter(|p| p.is_absolute() && p.is_file() && access(p, Access::EXEC_OK).is_ok())
+            .ok_or_else(|| "an installed Lake toolchain is required (LAKE_BIN)".into())
+    }
+
     pub(crate) fn matches_plan(
         root: &Path,
         plan: &OsStr,
@@ -691,12 +712,7 @@ mod native {
                     }
                 }
             }
-            let lake = env::var_os("LAKE_BIN")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| which(root, "lake"))
-                .filter(|p| p.is_absolute() && access(p, Access::EXEC_OK).is_ok())
-                .ok_or("an installed Lake toolchain is required (LAKE_BIN)")?;
+            let lake = installed_lake(root)?;
 
             match programs(root, &changed)? {
                 Ok(names) => Ok(Programs::Ready((changed, python, lake, names))),
@@ -773,6 +789,27 @@ mod native {
     mod tests {
         use super::*;
         use serde_json::json;
+
+        #[test]
+        fn explicit_lake_never_falls_through_to_path() -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            let temp = tempfile::tempdir()?;
+            let file = temp.path().join("lake");
+            let choose = |p: &Path| select_lake(Some(p.as_os_str()), || panic!("PATH lookup"));
+            assert!(choose(Path::new("relative/lake")).is_err());
+            assert!(choose(temp.path()).is_err());
+            assert!(choose(&file).is_err());
+            fs::write(&file, "")?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+            assert!(choose(&file).is_err());
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+            assert_eq!(choose(&file)?, file);
+            assert_eq!(
+                select_lake(Some(OsStr::new("")), || Some(file.clone()))?,
+                file
+            );
+            Ok(())
+        }
 
         #[test]
         fn package_fields_follow_syntax_and_preserve_first_failure() -> Result<()> {

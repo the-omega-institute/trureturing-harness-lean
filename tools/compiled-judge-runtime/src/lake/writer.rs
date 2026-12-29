@@ -6,7 +6,7 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok <==> (nonempty && !reserved),
 ))]
-fn valid_donor(nonempty: bool, reserved: bool) -> bool {
+pub(super) fn valid_donor(nonempty: bool, reserved: bool) -> bool {
     nonempty && !reserved
 }
 
@@ -26,23 +26,6 @@ fn refused(receipt: &[u8], reason: &str) -> Result<u8> {
     io::stdout().write_all(receipt)?;
     io::stderr().write_all(reason.as_bytes())?;
     Ok(2)
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(super) fn execute(
-    admission: &Admission,
-    argv: &[OsString],
-    state: State,
-    receipt: Receipt<'_>,
-) -> Result<u8> {
-    admitted(admission, state, receipt, true, |bytes| {
-        Ok(command::run(
-            admission.root(),
-            argv,
-            bytes,
-            dependencies::fetch_budget(),
-        ))
-    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -134,10 +117,35 @@ pub(super) fn shard(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> u8 
 
 #[cfg(not(verus_keep_ghost))]
 fn run(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> Result<u8> {
+    full(
+        root,
+        donor,
+        || Ok(()),
+        |bytes| {
+            Ok(command::run(
+                root,
+                argv,
+                bytes,
+                dependencies::fetch_budget(),
+            ))
+        },
+    )
+}
+
+// Both callers select a fixed Lake command. Resolve the donor only after
+// validating the preparation request under the physical writer.
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn full(
+    root: &Path,
+    donor: Option<&Path>,
+    validate: impl FnOnce() -> Result<()>,
+    launch: impl FnOnce(&[u8]) -> Result<u8>,
+) -> Result<u8> {
     let donor = donor.map(std::path::absolute).transpose()?;
     match admission::enter(root) {
         Ok(admission) => {
-            cache::prepare(&admission, "lake", donor.as_deref())?.finish(&admission, argv)
+            validate()?;
+            cache::prepare(&admission, "lake", donor.as_deref())?.finish(&admission, launch)
         }
         Err(failure) => failure.render(root).and_then(|message| {
             io::stderr().write_all(&message)?;

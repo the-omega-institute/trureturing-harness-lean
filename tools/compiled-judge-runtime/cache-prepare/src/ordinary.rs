@@ -218,7 +218,7 @@ fn advance(code: u8) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{child, requested, run};
+pub(crate) use native::{binding, child, requested, run, verify_modules};
 #[cfg(all(test, not(verus_keep_ghost)))]
 use native::{manifest, programs};
 
@@ -226,14 +226,14 @@ use native::{manifest, programs};
 mod native {
     use super::*;
     use crate::dispatch::{logged, Reader, Task};
-    use crate::workspace::native::{command, exit_status, inherit_guard, Result};
+    use crate::workspace::native::{command, inherit_guard, Result};
     use std::collections::BTreeMap;
     use std::env;
     use std::ffi::OsStr;
     use std::fs::{self, File};
     use std::io::ErrorKind;
     use std::path::Path;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     const DEFAULTS: [&str; 4] = [
         "leanInspector/LeanInformationAudit",
@@ -329,6 +329,46 @@ mod native {
         )
     }
 
+    // Use the one utility response held by the parent. The staged file can
+    // change during program compilation, so bind its path and exact bytes.
+    pub(crate) fn binding(path: &Path, contents: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(contents);
+        format!("{:x}", hash.finalize())
+    }
+
+    pub(crate) fn verify_modules(path: &Path, expected: &OsStr) -> Result<()> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = path.parent().ok_or("missing preparation log directory")?;
+        let temp = env::temp_dir().canonicalize()?;
+        if dir.parent() != Some(temp.as_path())
+            || !dir
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"lean-programs."))
+            || path.file_name() != Some(OsStr::new("compile-modules.json"))
+            || dir.canonicalize()? != dir
+        {
+            return Err("expected the private preparation module list".into());
+        }
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err("expected a regular preparation module list".into());
+        }
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        if expected != OsStr::new(&binding(path, &contents)) {
+            return Err("changed preparation module list".into());
+        }
+        Ok(())
+    }
+
     fn compile(
         root: &Path,
         logs: &Path,
@@ -346,25 +386,31 @@ mod native {
                 format!("missing prebuilt Lean producer DLL: {}", producer.display()).into(),
             );
         }
-        let output = child(driver, root, guard, "dotnet")
-            .arg(producer)
-            .arg("lean-utility-input")
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !advance(exit_status(output.status)) {
-            return Ok(exit_status(output.status));
+        let mut output = Vec::new();
+        let code = crate::dispatch::foreground(|| {
+            crate::lake::scoped::utility(
+                root,
+                |program| child(driver, root, guard, program),
+                producer,
+                crate::dispatch::forward_group,
+                &mut output,
+            )
+        })?;
+        if !advance(code) {
+            return Ok(code);
         }
         let path = logs.join("compile-modules.json");
-        let contents = match manifest(modules, &output.stdout) {
+        let contents = match manifest(modules, &output) {
             Ok(text) => text,
             Err(ManifestError::Json(error)) => return Err(error.into()),
             Err(ManifestError::Field(key)) => {
-                eprintln!("lean-report build: missing or invalid utility field '{key}'");
+                crate::lake::scoped::notice(format_args!(
+                    "lean-report build: missing or invalid utility field '{key}'"
+                ));
                 return Ok(1);
             }
         };
-        fs::write(&path, contents)?;
+        fs::write(&path, &contents)?;
         let reader = Reader {
             root,
             driver,
@@ -375,7 +421,7 @@ mod native {
             let build = |task| reader.run(task, out, err).map(|code| (code, ()));
             build_pair(
                 || build(Task::Programs(&names, None)),
-                |_| build(Task::Modules(&path)),
+                |_| build(Task::Modules(&path, &contents)),
             )
             .map(|r| r.0)
         })
@@ -393,9 +439,13 @@ mod native {
         let plan = env::var_os("LEAN_CACHE_SPARSE_PLAN").unwrap_or_default();
         let normal = ordinary(full, plan.len())
             .ok_or("preparing the project cache requires FULL_BUILD=1")?;
+        // Children run in the host directory. Resolve a relative TMPDIR once
+        // in the caller, before creating a list that both processes validate.
+        let temp = env::temp_dir().canonicalize()?;
+        driver.env("TMPDIR", &temp);
         let logs = tempfile::Builder::new()
             .prefix("lean-programs.")
-            .tempdir()?;
+            .tempdir_in(&temp)?;
         let directory = logs.path().canonicalize()?;
         let work = root.join(
             env::var_os("STRATALINT_LEAN_BUILD_WORK_FILE")
@@ -406,7 +456,9 @@ mod native {
             _ => {}
         }
         let selection = crate::inventory::load_inputs(root, true)?;
-        let targets = if normal {
+        let (targets, lake) = if normal {
+            let lake = crate::sparse::installed_lake(root)?;
+            driver.env("LAKE_BIN", &lake);
             let code = compile(
                 root,
                 &directory,
@@ -418,24 +470,23 @@ mod native {
             if !advance(code) {
                 return Ok(code);
             }
-            vec![":moduleReports".to_owned()]
+            (vec![":moduleReports".to_owned()], lake)
         } else {
             match crate::sparse::prepare(
                 root, &directory, driver, guard, producer, &plan, regenerate,
             )? {
                 crate::sparse::Outcome::Finished(code) => return Ok(code),
-                crate::sparse::Outcome::Reports(targets) => targets,
+                crate::sparse::Outcome::Reports(targets) => {
+                    (targets, crate::sparse::installed_lake(root)?)
+                }
             }
         };
         let activity = directory.join("native-work.jsonl");
         let phases = directory.join("native-phases.jsonl");
         fs::write(&activity, "")?;
         fs::write(&phases, "")?;
-        let lake = env::var_os("LAKE_BIN")
-            .filter(|s| !s.is_empty())
-            .or_else(|| crate::sparse::which(root, "lake").map(Into::into))
-            .ok_or("an installed Lake toolchain is required (LAKE_BIN)")?;
         driver
+            .env("LAKE_BIN", &lake)
             .env("STRATALINT_INSPECTOR_ACTIVITY", activity)
             .env("STRATALINT_INSPECTOR_PHASES", phases)
             .arg(lake)
@@ -453,7 +504,10 @@ mod native {
             return Ok(code);
         }
         if let Err(error) = crate::build_work::record(root, &directory, &work) {
-            eprintln!("{} {error}", crate::work_policy::diagnostic(profile));
+            crate::lake::scoped::notice(format_args!(
+                "{} {error}",
+                crate::work_policy::diagnostic(profile)
+            ));
             return Ok(2);
         }
         Ok(0)
@@ -517,6 +571,38 @@ mod tests {
             assert!(outcome.is_ok());
         }
         assert_eq!(cache().unwrap().modules.len(), 1);
+    }
+
+    #[test]
+    fn private_module_list_is_bound_to_the_generated_path_and_bytes() -> std::io::Result<()> {
+        use std::{ffi::OsStr, fs, os::unix::fs::symlink};
+        let temp = tempfile::Builder::new()
+            .prefix("lean-programs.")
+            .tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let path = root.join("compile-modules.json");
+        let bytes = br#"["Claim", "Demo"]"#;
+        let expected = binding(&path, bytes);
+        let verify = || verify_modules(&path, OsStr::new(&expected));
+        assert!(verify().is_err());
+        fs::write(&path, bytes)?;
+        assert!(verify().is_ok());
+        let other = root.join("unexpected.json");
+        fs::write(&other, bytes)?;
+        assert!(verify_modules(&other, OsStr::new(&binding(&other, bytes))).is_err());
+        assert!(verify_modules(&path, OsStr::new(&binding(&other, bytes))).is_err());
+        fs::write(&path, b"[]")?;
+        assert!(verify().is_err());
+        fs::remove_file(&path)?;
+        symlink(&other, &path)?;
+        assert!(verify().is_err());
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        assert!(verify().is_err());
+        fs::remove_dir(&path)?;
+        fs::write(&path, bytes)?;
+        assert!(verify().is_ok());
+        Ok(())
     }
 
     #[test]

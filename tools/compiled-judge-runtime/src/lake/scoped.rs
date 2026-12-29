@@ -1,4 +1,4 @@
-//! Only selected local builds charge the existing shared allowance here.
+//! Guard the preparation utility and both writers one command at a time.
 //! Directly own timeout's group so that a fast child cannot escape cleanup.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -51,7 +51,34 @@ pub(crate) fn run(
     writer::admitted(&admission, state, receipt, false, |bytes| {
         io::stdout().write_all(bytes)?;
         io::stdout().flush()?;
-        execute(root, args, forward)
+        execute(root, args, forward, true)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn full(
+    root: &Path,
+    args: &[OsString],
+    forward: fn(i32) -> io::Result<()>,
+    validate: impl Fn() -> Result<()>,
+) -> Result<u8> {
+    let donor = env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|d| !d.is_empty());
+    if let Some(path) = &donor {
+        let text = path.to_str().ok_or("invalid donor repository")?;
+        if !writer::valid_donor(
+            !text.trim().is_empty(),
+            matches!(text, "--path" | "--donor-repository" | "--"),
+        ) {
+            return Err("invalid donor repository".into());
+        }
+    }
+    writer::full(root, donor.as_deref().map(Path::new), &validate, |bytes| {
+        io::stdout().write_all(bytes)?;
+        io::stdout().flush()?;
+        // Provisioning may have taken time. Check the private module list
+        // again immediately before the timed invocation.
+        validate()?;
+        execute(root, args, forward, false)
     })
 }
 
@@ -61,6 +88,22 @@ fn save(stream: &mut File, seconds: f64) -> io::Result<()> {
     stream.set_len(0)?;
     write!(stream, "{seconds}")?;
     stream.flush()
+}
+
+// A timed utility can be killed while filling the caller's stderr pipe.
+// Never wait on the same full pipe to report a short allowance diagnostic.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn notice(message: std::fmt::Arguments<'_>) {
+    let mut stderr = io::stderr().lock();
+    let mut fd = libc::pollfd {
+        fd: stderr.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: stderr remains open and the array has exactly one entry.
+    if unsafe { libc::poll(&mut fd, 1, 0) } > 0 && fd.revents & libc::POLLOUT != 0 {
+        let _ = writeln!(stderr, "{message}");
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -75,7 +118,8 @@ fn charge(path: &Path, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
         return Err(invalid.into());
     }
     if seconds == 0.0 {
-        eprintln!("CI_COMPUTE_BUDGET_EXHAUSTED");
+        drop(stream);
+        notice(format_args!("CI_COMPUTE_BUDGET_EXHAUSTED"));
         return Ok(124);
     }
     // A crash, spawn failure or interrupted owner cannot leave free time.
@@ -86,31 +130,27 @@ fn charge(path: &Path, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
     let (empty, code) = finish(result, elapsed >= seconds);
     let left = if empty { 0.0 } else { seconds - elapsed };
     save(&mut stream, left)?;
-    eprintln!("CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={result}");
+    drop(stream);
+    notice(format_args!(
+        "CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={result}"
+    ));
     Ok(code)
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn execute(root: &Path, args: &[OsString], send: fn(i32) -> io::Result<()>) -> Result<u8> {
+fn execute(
+    root: &Path,
+    args: &[OsString],
+    send: fn(i32) -> io::Result<()>,
+    local: bool,
+) -> Result<u8> {
     let (program, tail) = args.split_first().ok_or("missing scoped command")?;
-    let launch = |seconds: Option<f64>| {
-        let mut cmd = match seconds {
-            Some(time) => {
-                let mut timer = command("timeout");
-                timer
-                    .arg("--kill-after=5s")
-                    .arg(format!("{time}s"))
-                    .arg(program)
-                    .env("STRATALINT_CI_COMPUTE_ACTIVE", "1");
-                timer
-            }
-            None => command(program),
-        };
-        prebuilt::local(&mut cmd)
-            .current_dir(root)
-            .args(tail)
-            .env_remove(prebuilt::CANCEL)
-            .process_group(0);
+    with_allowance(root, |seconds| {
+        let mut cmd = invocation(|name| command(name), program, seconds);
+        if local {
+            prebuilt::local(&mut cmd);
+        }
+        cmd.current_dir(root).args(tail);
         command::guarded(
             &mut cmd,
             dependencies::fetch_budget(),
@@ -119,13 +159,70 @@ fn execute(root: &Path, args: &[OsString], send: fn(i32) -> io::Result<()>) -> R
                 send,
             },
         )
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn invocation(
+    make: impl FnOnce(&OsStr) -> Command,
+    program: &OsStr,
+    seconds: Option<f64>,
+) -> Command {
+    let mut cmd = match seconds {
+        Some(time) => {
+            let mut timer = make(OsStr::new("timeout"));
+            timer
+                .arg("--kill-after=5s")
+                .arg(format!("{time}s"))
+                .arg(program)
+                .env("STRATALINT_CI_COMPUTE_ACTIVE", "1");
+            timer
+        }
+        None => make(program),
     };
+    cmd.env_remove(prebuilt::CANCEL).process_group(0);
+    cmd
+}
+
+// The parent holds the install lock, but has not acquired either build lock.
+// Reap even the utility's descendants before interpreting its one response.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn utility(
+    root: &Path,
+    make: impl FnOnce(&OsStr) -> Command,
+    producer: &Path,
+    send: fn(i32) -> io::Result<()>,
+    output: &mut Vec<u8>,
+) -> Result<u8> {
+    let result = with_allowance(root, |seconds| {
+        let mut cmd = invocation(make, OsStr::new("dotnet"), seconds);
+        cmd.arg(producer).arg("lean-utility-input");
+        command::capture(
+            &mut cmd,
+            dependencies::fetch_budget(),
+            command::Control::Scoped {
+                timed: seconds.is_some(),
+                send,
+            },
+            output,
+        )
+    });
+    // Without a CI allowance the outer command deadline can still fire
+    // while the utility is blocked on the caller's diagnostic pipe.
+    result.or_else(|error| {
+        notice(format_args!("lean-report build: {error}"));
+        Ok(2)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn with_allowance(root: &Path, launch: impl FnOnce(Option<f64>) -> Result<u8>) -> Result<u8> {
     if !prebuilt::budgeted() {
         return launch(None);
     }
     let file = env::var_os("STRATALINT_CI_COMPUTE_BUDGET").ok_or("missing compute allowance")?;
-    charge(Path::new(&file), |time| launch(Some(time))).or_else(|e| {
-        eprintln!("CI_COMPUTE_ERROR {e}");
+    charge(&root.join(file), |time| launch(Some(time))).or_else(|e| {
+        notice(format_args!("CI_COMPUTE_ERROR {e}"));
         Ok(2)
     })
 }
@@ -133,6 +230,50 @@ fn execute(root: &Path, args: &[OsString], send: fn(i32) -> io::Result<()>) -> R
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_diagnostic_pipe_does_not_hold_the_budget_owner() -> Result<()> {
+        const MOCK: &str = "MOCK_FULL_ALLOWANCE_PIPE";
+        if env::var_os(MOCK).is_some() {
+            let stderr = io::stderr();
+            let mut stream = stderr.lock();
+            let mut fd = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: the parent owns the read end and is waiting for this
+            // mock to exit. Use small writes until the pipe is no longer ready.
+            while unsafe { libc::poll(&mut fd, 1, 0) } == 1 && fd.revents & libc::POLLOUT != 0 {
+                stream.write_all(&[b'x'; 512])?;
+            }
+            drop(stream);
+            notice(format_args!("CI_COMPUTE_BUDGET_EXHAUSTED"));
+            return Ok(());
+        }
+        let mut child = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "lake::scoped::tests::full_diagnostic_pipe_does_not_hold_the_budget_owner",
+            ])
+            .env(MOCK, "1")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let start = Instant::now();
+        while child.try_wait()?.is_none() {
+            if start.elapsed().as_secs() >= 5 {
+                child.kill()?;
+                child.wait()?;
+                panic!("diagnostic blocked after the allowance was settled");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let out = child.wait_with_output()?;
+        assert!(out.status.success() && !out.stderr.is_empty());
+        assert!(out.stderr.iter().all(|&byte| byte == b'x'));
+        Ok(())
+    }
 
     #[test]
     fn invalid_exhausted_or_busy_allowances_never_start_work() -> Result<()> {

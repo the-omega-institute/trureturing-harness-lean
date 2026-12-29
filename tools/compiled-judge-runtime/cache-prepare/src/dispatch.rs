@@ -172,7 +172,7 @@ mod native {
 
     pub(crate) enum Task<'a> {
         Programs(&'a [String], Option<&'a Path>),
-        Modules(&'a Path),
+        Modules(&'a Path, &'a str),
         Inputs(&'a Path, &'a Path),
         Scope(&'a str),
         Prebuilt,
@@ -447,13 +447,13 @@ mod native {
             let root = self.root;
             let phase = match task {
                 Task::Programs(_, lake) => Phase::Programs(lake.is_none()),
-                Task::Modules(_) => Phase::Modules,
+                Task::Modules(..) => Phase::Modules,
                 Task::Inputs(..) => Phase::Inputs,
                 Task::Scope(_) => Phase::Scope,
                 Task::Prebuilt => Phase::Prebuilt,
             };
             let skip = env::var_os("LEAN_SKIP_LOCK").as_deref() == Some(OsStr::new("1"));
-            let (locked, full, managed) = policy(phase, skip);
+            let (locked, full, ordinary) = policy(phase, skip);
             let guard = if locked {
                 // Forward cancellation during Git lookup too. A private file
                 // avoids blocking on a full pipe while waiting for the child.
@@ -482,27 +482,14 @@ mod native {
                 None
             };
 
-            let mut cmd = child(
-                self.driver,
-                root,
-                self.install,
-                if managed {
-                    OsStr::new("dotnet")
-                } else {
-                    self.driver.get_program()
-                },
-            );
+            let mut cmd = child(self.driver, root, self.install, self.driver.get_program());
             crate::reader_git::reader_git(&mut cmd, root, root, true)?;
-            let _lake = if managed {
-                None
-            } else {
-                selected_lake(&mut cmd, root)?
-            };
+            let _lake = selected_lake(&mut cmd, root)?;
             if !crate::ordinary::reader(self.producer.is_absolute(), self.producer.is_file()) {
                 return Err("candidate producer DLL is absent".into());
             }
             cmd.env("FULL_BUILD", if full { "1" } else { "0" });
-            if !managed && full {
+            if !ordinary && full {
                 // Run admission with the exact Git adapter and installed Reg tools
                 // selected above. The callback can only build fixed Report targets.
                 cmd.env("GIT_NO_LAZY_FETCH", "1")
@@ -512,17 +499,12 @@ mod native {
                     .stderr(err.try_clone()?);
                 return wait(&mut cmd, err);
             }
-            if managed {
-                cmd.arg(self.producer).arg("with-cache-reader");
-                if let Some(path) =
-                    env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
-                {
-                    cmd.arg("--donor-repository").arg(path);
-                }
-                cmd.arg("--");
+            cmd.arg(if ordinary {
+                "full-reader"
             } else {
-                cmd.arg("scoped-reader").arg(root);
-            }
+                "scoped-reader"
+            })
+            .arg(root);
             match task {
                 Task::Programs(names, lake) => {
                     if let Some(bin) = lake {
@@ -564,17 +546,10 @@ mod native {
                     )?;
                     return Ok(code);
                 }
-                Task::Modules(path) => {
-                    if !path.is_file() {
-                        return Err(
-                            "--build-report-modules requires FULL_BUILD=1 and a report module list"
-                                .into(),
-                        );
-                    }
-                    cmd.args(["lake", "--log-level=error", "-d"])
-                        .arg(root.join("tools/lean-inspector-reg"))
-                        .args(["script", "run", "leanInspector/compileReportModules"])
-                        .arg(path);
+                Task::Modules(path, contents) => {
+                    cmd.arg("modules")
+                        .arg(path)
+                        .arg(crate::ordinary::binding(path, contents.as_bytes()));
                 }
                 Task::Inputs(python, lake) => {
                     cmd.env("LAKE_BIN", lake)
@@ -701,7 +676,7 @@ mod tests {
 
     #[test]
     fn skip_changes_only_the_shared_build_lock() {
-        for (phase, lock, full, managed) in [
+        for (phase, lock, full, ordinary) in [
             (Phase::Programs(true), true, true, true),
             (Phase::Programs(false), true, false, false),
             (Phase::Modules, true, true, true),
@@ -709,8 +684,8 @@ mod tests {
             (Phase::Inputs, false, false, false),
             (Phase::Prebuilt, false, true, false),
         ] {
-            assert_eq!(policy(phase, false), (lock, full, managed));
-            assert_eq!(policy(phase, true), (false, full, managed));
+            assert_eq!(policy(phase, false), (lock, full, ordinary));
+            assert_eq!(policy(phase, true), (false, full, ordinary));
         }
     }
 }

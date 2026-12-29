@@ -6,7 +6,7 @@ mod dispatch;
 // The full shard writer is only dispatched by the Report worker.
 #[cfg_attr(
     not(verus_keep_ghost),
-    expect(dead_code, reason = "worker-only shard command and cache provisioning")
+    expect(dead_code, reason = "worker-only shard command")
 )]
 #[path = "../../src/lake/mod.rs"]
 mod lake;
@@ -76,6 +76,19 @@ fn reader_request(mode: bool, selected: bool, workspace: bool, reading: bool) ->
 ))]
 fn scoped_request(local: bool, plan: bool, shape: bool, selected: bool) -> bool {
     local && plan && shape && selected
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (full && !sparse && selected && (modules || programs)),
+))]
+fn ordinary_request(
+    full: bool,
+    sparse: bool,
+    selected: bool,
+    modules: bool,
+    programs: bool,
+) -> bool {
+    full && !sparse && selected && (modules || programs)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -187,17 +200,18 @@ mod native {
         driver.env(PRODUCER, &producer);
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, temp.path(), &paths, &guard, false, snapshot)?;
-        Ok(
-            crate::ordinary::run(&root, &mut driver, &guard, &producer, regenerate, selected)
-                .unwrap_or_else(|error| {
-                    eprintln!("lean-report build: {error}");
-                    if error.is::<crate::sparse::FieldError>() {
-                        1
-                    } else {
-                        2
-                    }
-                }),
-        )
+        let result =
+            crate::ordinary::run(&root, &mut driver, &guard, &producer, regenerate, selected);
+        drop(temp);
+        drop(guard);
+        Ok(result.unwrap_or_else(|error| {
+            crate::lake::scoped::notice(format_args!("lean-report build: {error}"));
+            if error.is::<crate::sparse::FieldError>() {
+                1
+            } else {
+                2
+            }
+        }))
     }
 
     // The prebuilt reader owns the writer and the launcher holds the install
@@ -316,6 +330,58 @@ mod native {
         })
     }
 
+    fn ordinary(args: &[OsString]) -> Result<u8> {
+        let [host, request @ ..] = args else {
+            return Err("expected a full preparation request".into());
+        };
+        let root = env::current_dir()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let manifest = match request {
+            [action, path, digest] if action == "modules" => Some((Path::new(path), digest)),
+            _ => None,
+        };
+        let selected =
+            Path::new(host) == root && env::var_os(VIEW).as_deref() == Some(exe.as_os_str());
+        let programs =
+            request.first().is_some_and(|name| name == "lake") && scoped_command(&root, request);
+        let mode = super::ordinary_request(
+            full_build(),
+            env::var_os("LEAN_CACHE_SPARSE_PLAN").is_some_and(|s| !s.is_empty()),
+            selected,
+            manifest.is_some(),
+            programs,
+        );
+        if !mode {
+            return Err("expected a full cache preparation command".into());
+        }
+        let workspace = kind(&root.join("tools/lean-inspector-reg"))?.is_some_and(|k| k.is_dir());
+        check_reader(&root, &exe, workspace, mode)?;
+        let mut argv = match manifest {
+            Some((path, _)) => vec![
+                "lake".into(),
+                "--log-level=error".into(),
+                "-d".into(),
+                root.join("tools/lean-inspector-reg").into(),
+                "script".into(),
+                "run".into(),
+                "leanInspector/compileReportModules".into(),
+                path.into(),
+            ],
+            None => request.to_vec(),
+        };
+        // Use the pinned executable for the actual write as well as for helpers.
+        argv[0] = crate::sparse::installed_lake(&root)?.into_os_string();
+        crate::lake::scoped::full(&root, &argv, crate::dispatch::forward_group, || {
+            if let Some((path, digest)) = manifest {
+                return crate::ordinary::verify_modules(path, digest);
+            }
+            if !crate::dispatch::selected(&root, request, &crate::ordinary::requested()?) {
+                return Err("full command differs from the selected preparation group".into());
+            }
+            Ok(())
+        })
+    }
+
     fn cancellation() -> Result<Option<crate::dispatch::Relay>> {
         let mut relay = env::var_os(crate::lake::prebuilt::CANCEL)
             .as_deref()
@@ -421,10 +487,14 @@ mod native {
     pub(super) fn main(args: &[OsString]) -> u8 {
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
-            [op, rest @ ..] if op == "prebuilt-reader" || op == "scoped-reader" => {
+            [op, rest @ ..]
+                if op == "prebuilt-reader" || op == "scoped-reader" || op == "full-reader" =>
+            {
                 return crate::dispatch::foreground(|| {
                     if op == "prebuilt-reader" {
                         prebuilt(rest, None)
+                    } else if op == "full-reader" {
+                        ordinary(rest)
                     } else {
                         scoped(rest)
                     }
@@ -467,6 +537,18 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn ordinary_admission_rejects_sparse_or_unbound_requests() {
+            let admit = super::super::ordinary_request;
+            for (modules, programs) in [(true, false), (false, true)] {
+                assert!(admit(true, false, true, modules, programs));
+                assert!(!admit(false, false, true, modules, programs));
+                assert!(!admit(true, true, true, modules, programs));
+                assert!(!admit(true, false, false, modules, programs));
+            }
+            assert!(!admit(true, false, true, false, false));
+        }
 
         #[test]
         fn scoped_writer_rejects_default_builds_and_unrelated_commands() {

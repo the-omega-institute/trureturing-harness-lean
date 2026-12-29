@@ -52,6 +52,21 @@ fn remove_tree(directory: bool, link: bool) -> bool {
     directory && !link
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(done => ensures
+    done == (ok && !interrupted),
+))]
+fn finished(ok: bool, interrupted: bool) -> bool {
+    ok && !interrupted
+}
+
+#[cfg(test)]
+#[test]
+fn a_clean_child_exit_does_not_override_interruption() {
+    assert!(!finished(true, true));
+    assert!(!finished(false, false));
+    assert!(finished(true, false));
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{launch, observed, phase, run};
 
@@ -121,6 +136,10 @@ mod native {
     }
 
     pub(crate) fn phase(name: &str, path: Option<&OsStr>, success: Option<bool>) {
+        // A child may handle TERM and return zero. The enclosing invocation
+        // still reports cancellation and must not certify a successful phase.
+        let success =
+            success.map(|ok| super::finished(ok, crate::interrupt::signal_exit().is_some()));
         let Some(path) = path.filter(|p| !p.is_empty()) else {
             return;
         };

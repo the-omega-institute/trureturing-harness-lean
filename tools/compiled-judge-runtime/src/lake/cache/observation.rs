@@ -43,6 +43,10 @@ mod native {
         let Ok(path) = std::path::absolute(directory) else {
             return false;
         };
+        let touches_lake = |p: &Path| p.iter().any(|name| name.eq_ignore_ascii_case(".lake"));
+        if touches_lake(&path) {
+            return false;
+        }
         for base in path.ancestors() {
             let resolved = match base.canonicalize() {
                 Ok(dir) => dir,
@@ -57,11 +61,16 @@ mod native {
                 return false;
             }
             let target = resolved.join(tail);
-            return !target
-                .strip_prefix(root)
-                .ok()
-                .and_then(|rest| rest.iter().next())
-                .is_some_and(|name| name.eq_ignore_ascii_case(".lake"));
+            if touches_lake(&target) {
+                return false;
+            }
+            // A second alias can hide a link from this checkout into
+            // another tree, even when that target has an unrelated name.
+            let lake = root.join(".lake");
+            return !lake.is_symlink()
+                || lake
+                    .canonicalize()
+                    .is_ok_and(|other| !target.starts_with(other));
         }
         false
     }

@@ -1304,6 +1304,32 @@ mod controls {
         drop(guard);
         assert!(!lake.exists());
         symlink(&f.package, &lake).unwrap();
+        assert_eq!(
+            receipt(
+                invoke()
+                    .env("TRURETURING_MAINTENANCE_LOG_DIR", lake.join("logs"))
+                    .output()
+                    .unwrap(),
+                2
+            )["status"],
+            "refused"
+        );
+        let alias = f.host.join("via-link");
+        symlink(&lake, &alias).unwrap();
+        assert_eq!(
+            receipt(
+                invoke()
+                    .env("TRURETURING_MAINTENANCE_LOG_DIR", alias.join("logs"))
+                    .output()
+                    .unwrap(),
+                2
+            )["status"],
+            "refused"
+        );
+        assert!(
+            !f.package.join("logs").exists(),
+            "refusal wrote into a linked tree"
+        );
         assert_eq!(receipt(invoke().output().unwrap(), 2)["status"], "refused");
         fs::remove_file(&lake).unwrap();
         let bounded = |mut child: process::Child| {

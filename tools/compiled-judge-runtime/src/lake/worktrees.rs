@@ -1,4 +1,4 @@
-//! Resolve the Git checkout and donor list while the Report writer is held.
+//! Identify linked checkouts before considering a Release archive.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -17,13 +17,6 @@ fn git_failure<'a>(message: &'a str, fallback: &'a str) -> &'a str {
     } else {
         message
     }
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[derive(Debug, PartialEq)]
-pub(super) struct Location {
-    pub(super) linked: bool,
-    pub(super) main: PathBuf,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -51,13 +44,10 @@ fn git(root: &Path, args: &[&str], fallback: &str) -> Result<String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn locate(root: &Path) -> Result<Location> {
+pub(super) fn linked(root: &Path) -> Result<bool> {
     let marker = physical(root).join(".git");
     if !marker.is_file() {
-        return Ok(Location {
-            linked: false,
-            main: physical(root),
-        });
+        return Ok(false);
     }
     let resolve = |flag: &str, message: &str| -> Result<PathBuf> {
         let path = git(root, &["rev-parse", flag], message)?;
@@ -68,28 +58,5 @@ pub(super) fn locate(root: &Path) -> Result<Location> {
         "could not resolve worktree Git directory",
     )?;
     let common = resolve("--git-common-dir", "could not resolve common Git directory")?;
-    let main = common.parent().ok_or_else(|| {
-        format!(
-            "common Git directory has no main checkout parent: {}",
-            common.display()
-        )
-    })?;
-    Ok(Location {
-        linked: physical(&directory) != physical(&common),
-        main: physical(main),
-    })
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(super) fn roots(root: &Path) -> Result<Vec<PathBuf>> {
-    let fields = git(
-        root,
-        &["worktree", "list", "--porcelain", "-z"],
-        "could not enumerate git worktrees",
-    )?;
-    fields
-        .split('\0')
-        .filter_map(|field| field.strip_prefix("worktree "))
-        .map(|path| Ok(std::path::absolute(path)?))
-        .collect()
+    Ok(physical(&directory) != physical(&common))
 }

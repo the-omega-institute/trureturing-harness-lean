@@ -1,4 +1,4 @@
-//! RunCacheGet has two ownership modes. Only a fresh checkout is disposable.
+//! Fetch the selected dependencies without replacing or deleting checkout data.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -43,7 +43,7 @@ pub(in crate::lake) struct Failure {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn publish(lake: &Path, revision: &str, overwrite: bool) -> Result<()> {
+fn publish(lake: &Path, revision: &str) -> Result<()> {
     fs::create_dir_all(lake)?;
     let mut staged = tempfile::Builder::new()
         .prefix(".stratalint-lean-cache-stamp.")
@@ -67,24 +67,10 @@ pub(super) fn publish(lake: &Path, revision: &str, overwrite: bool) -> Result<()
         },
     )?;
     staged.write_all(b"\n")?;
-    if overwrite {
-        staged.persist(lake.join(FILE))
-    } else {
-        staged.persist_noclobber(lake.join(FILE))
-    }
-    .map_err(|e| e.error)?;
+    staged
+        .persist_noclobber(lake.join(FILE))
+        .map_err(|e| e.error)?;
     Ok(())
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn cleanup(lake: &Path) -> io::Result<()> {
-    if lake.is_symlink() || lake.is_file() {
-        fs::remove_file(lake)
-    } else if lake.is_dir() {
-        fs::remove_dir_all(lake)
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -113,7 +99,7 @@ fn produce(
         return Err((Directory, message.into()));
     }
     let result = inventory(lake);
-    publish(lake, revision, true).map_err(|e| {
+    publish(lake, revision).map_err(|e| {
         (
             Publication,
             format!("cache producer stamp publication failed: {e}"),
@@ -124,28 +110,14 @@ fn produce(
 
 #[cfg(not(verus_keep_ghost))]
 impl Admission {
-    pub(in crate::lake) fn reproduce(
+    pub(super) fn fetch_dependencies(
         &self,
-        program: &str,
+        existing: bool,
     ) -> std::result::Result<Inventory, Failure> {
-        self.fetch_with(true, || {
+        self.fetch_with(existing, || {
             dependencies::run(
                 self.root(),
-                program,
-                &["exe", "cache", "get"],
-                dependencies::fetch_budget(),
-            )
-        })
-    }
-
-    pub(in crate::lake) fn fetch_new(
-        &self,
-        program: &str,
-    ) -> std::result::Result<Inventory, Failure> {
-        self.fetch_with(false, || {
-            dependencies::run(
-                self.root(),
-                program,
+                "lake",
                 &["exe", "cache", "get"],
                 dependencies::fetch_budget(),
             )
@@ -171,17 +143,30 @@ impl Admission {
             });
         }
         produce(lake, &self.pins.mathlib, invoke).map_err(|(stage, reason)| {
-            let clean = existing || cleanup(lake).is_ok();
+            // A producer can create a directory even on failure. A competing
+            // stamp or failed publication is never permission to use or erase it.
+            let own_directory = match lake.symlink_metadata() {
+                Ok(meta) => meta.is_dir(),
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            };
+            let stamp_absent = own_directory
+                && matches!(lake.join(FILE).symlink_metadata(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound);
             Failure {
                 reason,
-                safe_to_continue: may_build_after_fetch(
-                    stage,
-                    existing,
-                    clean,
-                    lake.is_file(),
-                    lake.is_symlink(),
-                ),
+                safe_to_continue: may_build_after_fetch(stage, own_directory, stamp_absent),
             }
         })
     }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn publication_never_overwrites_a_stamp_created_during_fetch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(FILE);
+    fs::write(&path, b"external")?;
+    assert!(publish(dir.path(), &"a".repeat(40)).is_err());
+    assert_eq!(fs::read(path)?, b"external");
+    Ok(())
 }

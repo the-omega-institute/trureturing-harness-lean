@@ -1,37 +1,20 @@
 //! Live cache observations under the Report writer guard.
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
 use super::*;
-use crate::lake::policy::ExistingStamp;
 #[cfg(not(verus_keep_ghost))]
-use crate::lake::policy::{existing_cache, report_cache_probe, CacheProbe, ExistingCache};
+use crate::lake::policy::{report_cache_probe, CacheProbe};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 
-mod clonefile;
 mod ensure;
 mod fetch;
-mod overlay;
 mod prepared;
-mod provision;
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use ensure::{prepare, Preparation};
+pub(super) use ensure::prepare;
 #[cfg(not(verus_keep_ghost))]
 use prepared::Prepared;
-
-#[cfg(not(verus_keep_ghost))]
-fn stage_path(parent: &Path, prefix: &str) -> PathBuf {
-    let name = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), prefix);
-    let suffix = format!("{name:016x}");
-    parent.join(format!(
-        "{prefix}.stage-{}.{}",
-        &suffix[..8],
-        &suffix[8..11]
-    ))
-}
 
 #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
 pub(super) enum Warmth {
@@ -102,6 +85,7 @@ pub(super) struct State {
 
 #[cfg(not(verus_keep_ghost))]
 impl State {
+    #[cfg(test)]
     pub(super) fn inspect(lake: &Path) -> Self {
         Self {
             mathlib: Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean")),
@@ -120,18 +104,12 @@ impl State {
     // True only if the receipt should include cold_build_consent.
     pub(super) fn consent(&self, root: &Path, read: impl FnOnce() -> bool) -> Result<bool> {
         let quote = || format!("'{}'", root.to_string_lossy().replace('\'', "'\"'\"'"));
-        let fetch = || {
-            format!(
-                "Fetch caches with: make -C {} lean-cache-ensure FULL_BUILD=1\n",
-                quote()
-            )
-        };
         match self.route() {
             CacheProbe::Ready => Ok(false),
             CacheProbe::Consent if read() => Ok(true),
             CacheProbe::Consent => Err(format!(
-                "COLD_BUILD_REFUSED project olean cache is cold.\n{}for a scoped build from local Lake artifacts run: make -C {} lean LEAN_TARGETS=\"<nonempty module list>\"; full cache seeding requires make lean-cache-ensure FULL_BUILD=1\n",
-                fetch(), quote()
+                "COLD_BUILD_REFUSED project olean cache is cold.\nFor a scoped build run make -C {} lean LEAN_TARGETS=\"<nonempty module list>\"\n",
+                quote()
             ).into()),
             CacheProbe::Refuse => {
                 let mut failures = Vec::new();
@@ -140,7 +118,7 @@ impl State {
                         failures.push(format!("{label}: {message}"));
                     }
                 }
-                Err(format!("COLD_BUILD_REFUSED cache warmth probe failed (fail-closed): {}\n{}", failures.join("; "), fetch()).into())
+                Err(format!("COLD_BUILD_REFUSED cache warmth probe failed (fail-closed): {}\n", failures.join("; ")).into())
             }
         }
     }
@@ -205,37 +183,16 @@ pub(super) enum Stamp {
     Match,
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(kind => ensures
-    (kind == ExistingStamp::Missing) <==> (*stamp == Stamp::Missing),
-    (kind == ExistingStamp::Corrupt) <==> (stamp is Corrupt),
-    (kind == ExistingStamp::Mismatch) <==> (*stamp == Stamp::Mismatch),
-    (kind == ExistingStamp::Match) <==> (*stamp == Stamp::Match),
-))]
-fn stamp_kind(stamp: &Stamp) -> ExistingStamp {
-    match stamp {
-        Stamp::Missing => ExistingStamp::Missing,
-        Stamp::Corrupt(_) => ExistingStamp::Corrupt,
-        Stamp::Mismatch => ExistingStamp::Mismatch,
-        Stamp::Match => ExistingStamp::Match,
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl Stamp {
-    pub(super) fn route(&self, project: &Warmth, linked: bool) -> ExistingCache {
-        existing_cache(stamp_kind(self), project == &Warmth::Cold, linked)
-    }
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn stamp(lake: &Path, revision: &str) -> Stamp {
     let path = lake.join(FILE);
-    if !path.is_file() {
-        return if path.is_dir() {
-            Stamp::Corrupt("cache producer stamp is not a regular file".into())
-        } else {
-            Stamp::Missing
-        };
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => (),
+        Ok(_) => return Stamp::Corrupt("cache producer stamp is not a regular file".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Stamp::Missing,
+        Err(error) => {
+            return Stamp::Corrupt(format!("cache producer stamp is unreadable: {error}"))
+        }
     }
     let document = fs::read(path)
         .map_err(|e| e.to_string())
@@ -274,7 +231,7 @@ mod tests {
             project: Warmth::Failed("second".into()),
         };
         let error = state.consent(root, || panic!()).unwrap_err();
-        assert_eq!(error.to_string(), "COLD_BUILD_REFUSED cache warmth probe failed (fail-closed): mathlib: first; project: second\nFetch caches with: make -C '/ws/a'\"'\"'b' lean-cache-ensure FULL_BUILD=1\n");
+        assert_eq!(error.to_string(), "COLD_BUILD_REFUSED cache warmth probe failed (fail-closed): mathlib: first; project: second\n");
         state.mathlib = Warmth::Cold;
         state.project = Warmth::Cold;
         assert!(state.consent(root, || true)?);
@@ -315,42 +272,6 @@ mod tests {
     }
 
     #[test]
-    fn existing_checkout_routes_match_the_writer() {
-        use ExistingCache::*;
-        for (stamp, warm, cold, linked_warm, linked_cold) in [
-            (Stamp::Match, Present, ArchiveIfClear, Present, LinkedCold),
-            (
-                Stamp::Missing,
-                Reproduce,
-                DonorIfClear,
-                LinkedBuild,
-                LinkedBuild,
-            ),
-            (
-                Stamp::Mismatch,
-                MainReplace,
-                MainReplace,
-                LinkedReplace,
-                LinkedReplace,
-            ),
-            (
-                Stamp::Corrupt("invalid".into()),
-                Reproduce,
-                Reproduce,
-                LinkedReplace,
-                LinkedReplace,
-            ),
-        ] {
-            for project in [Warmth::Warm, Warmth::Failed("unreadable".into())] {
-                assert_eq!(stamp.route(&project, false), warm);
-                assert_eq!(stamp.route(&project, true), linked_warm);
-            }
-            assert_eq!(stamp.route(&Warmth::Cold, false), cold);
-            assert_eq!(stamp.route(&Warmth::Cold, true), linked_cold);
-        }
-    }
-
-    #[test]
     fn warmth_is_live_and_only_project_cold_needs_consent() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -387,6 +308,18 @@ mod tests {
         fs::create_dir(&path)?;
         assert!(matches!(check(), Stamp::Corrupt(_)));
         fs::remove_dir(&path)?;
+        symlink("absent", &path)?;
+        assert!(matches!(check(), Stamp::Corrupt(_)));
+        fs::remove_file(&path)?;
+        assert!(matches!(
+            stamp(&root.join("absent"), &revision),
+            Stamp::Missing
+        ));
+        fs::write(root.join("not-a-directory"), "")?;
+        assert!(matches!(
+            stamp(&root.join("not-a-directory"), &revision),
+            Stamp::Corrupt(_)
+        ));
         for bad in ["[", "{}", "null"] {
             fs::write(&path, bad)?;
             assert!(matches!(check(), Stamp::Corrupt(_)));

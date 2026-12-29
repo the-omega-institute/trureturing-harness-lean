@@ -1,7 +1,4 @@
 //! Wire format for the Report worker's LEAN_CACHE line.
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
-
 #[cfg(not(verus_keep_ghost))]
 use super::admission::ReceiptFormat;
 #[cfg(not(verus_keep_ghost))]
@@ -13,30 +10,14 @@ use serde::ser::{SerializeMap, Serializer};
 #[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 
-#[cfg_attr(verus_keep_ghost, verus_spec(errno => ensures
-    errnos.len() == 0 ==> errno == None::<i32>,
-    errnos.len() > 0 ==> errno == Some(errnos@.last())
-))]
-fn clonefile_errno(errnos: &[i32]) -> Option<i32> {
-    if errnos.is_empty() {
-        None
-    } else {
-        Some(errnos[errnos.len() - 1])
-    }
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub(super) struct Receipt<'a> {
     pub(super) status: &'a str,
     pub(super) worktree: &'a Path,
-    pub(super) donor: Option<&'a Path>,
     pub(super) method: &'a str,
     pub(super) reason: Option<&'a str>,
     pub(super) stamp_miss: Option<&'a str>,
     pub(super) pin_sha256: Option<&'a str>,
-    pub(super) clonefile_errnos: &'a [i32],
-    pub(super) clonefile_attempts: u32,
-    pub(super) clonefile_cleanup_error: Option<&'a str>,
     pub(super) mathlib_missing_olean_files: Option<usize>,
     pub(super) mathlib_missing_olean_samples: &'a [String],
     pub(super) archive_status: &'a str,
@@ -64,14 +45,10 @@ impl<'a> Receipt<'a> {
         Self {
             status,
             worktree,
-            donor: None,
             method: "none",
             reason: None,
             stamp_miss: None,
             pin_sha256,
-            clonefile_errnos: &[],
-            clonefile_attempts: 0,
-            clonefile_cleanup_error: None,
             mathlib_missing_olean_files: None,
             mathlib_missing_olean_samples: &[],
             archive_status: "not_attempted",
@@ -92,15 +69,16 @@ impl<'a> Receipt<'a> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("status", self.status)?;
         map.serialize_entry("worktree", self.worktree)?;
-        map.serialize_entry("donor", &self.donor)?;
+        // Retain the issued wire shape with no source or copy activity.
+        map.serialize_entry("donor", &())?;
         map.serialize_entry("method", self.method)?;
         map.serialize_entry("reason", &self.reason)?;
         map.serialize_entry("stamp_miss", &self.stamp_miss)?;
         map.serialize_entry("pin_sha256", &self.pin_sha256)?;
-        map.serialize_entry("clonefile_errno", &clonefile_errno(self.clonefile_errnos))?;
-        map.serialize_entry("clonefile_errnos", self.clonefile_errnos)?;
-        map.serialize_entry("clonefile_attempts", &self.clonefile_attempts)?;
-        map.serialize_entry("clonefile_cleanup_error", &self.clonefile_cleanup_error)?;
+        map.serialize_entry("clonefile_errno", &())?;
+        map.serialize_entry("clonefile_errnos", &[] as &[i32])?;
+        map.serialize_entry("clonefile_attempts", &0)?;
+        map.serialize_entry("clonefile_cleanup_error", &())?;
         map.serialize_entry(
             "mathlib_missing_olean_files",
             &self.mathlib_missing_olean_files,
@@ -170,20 +148,15 @@ mod tests {
     }
 
     #[test]
-    fn failed_clone_keeps_last_errno_and_escapes_diagnostics_without_state() -> Result<()> {
+    fn refusal_escapes_diagnostics_without_state() -> Result<()> {
         let mut receipt = Receipt::new("failed", Path::new("/a+b"), None);
-        receipt.donor = Some(Path::new("/donor"));
-        receipt.method = "clonefile";
         receipt.stamp_miss = Some("mismatch");
         receipt.reason = Some("<\"&'>\n\u{4e2d}\u{1f600}");
-        receipt.clonefile_errnos = &[16, 5];
-        receipt.clonefile_attempts = 3;
-        receipt.clonefile_cleanup_error = Some("failed\\path");
         line(
             &receipt,
             concat!(
-                r#"{"status":"failed","worktree":"/a\u002Bb","donor":"/donor","method":"clonefile","reason":"\u003C\u0022\u0026\u0027\u003E\n\u4E2D\uD83D\uDE00","stamp_miss":"mismatch","pin_sha256":null,"#,
-                r#""clonefile_errno":5,"clonefile_errnos":[16,5],"clonefile_attempts":3,"clonefile_cleanup_error":"failed\\path","#,
+                r#"{"status":"failed","worktree":"/a\u002Bb","donor":null,"method":"none","reason":"\u003C\u0022\u0026\u0027\u003E\n\u4E2D\uD83D\uDE00","stamp_miss":"mismatch","pin_sha256":null,"#,
+                r#""clonefile_errno":null,"clonefile_errnos":[],"clonefile_attempts":0,"clonefile_cleanup_error":null,"#,
                 r#""mathlib_missing_olean_files":null,"mathlib_missing_olean_samples":[],"#,
                 r#""archive_status":"not_attempted","archive_mode":null,"archive_skip_reason":null,"archive_reason":null,"archive_producer_commit_sha":null,"archive_workflow_run_id":null}"#
             ),

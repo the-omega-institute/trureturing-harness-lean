@@ -1366,6 +1366,8 @@ mod native {
                         json!([selected, conflicts])
                     }
                 }
+                "report-early-groups" => crate::inputs::early_groups(request)
+                    .unwrap_or_else(|error| json!({"error":error})),
                 "report-fingerprint" => {
                     crate::inputs::shard_fingerprint(request).unwrap_or(Value::Null)
                 }

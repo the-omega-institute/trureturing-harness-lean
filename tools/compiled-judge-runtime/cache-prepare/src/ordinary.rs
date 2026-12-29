@@ -404,7 +404,9 @@ mod native {
             Ok(text) => text,
             Err(ManifestError::Json(error)) => return Err(error.into()),
             Err(ManifestError::Field(key)) => {
-                eprintln!("lean-report build: missing or invalid utility field '{key}'");
+                crate::lake::scoped::notice(format_args!(
+                    "lean-report build: missing or invalid utility field '{key}'"
+                ));
                 return Ok(1);
             }
         };

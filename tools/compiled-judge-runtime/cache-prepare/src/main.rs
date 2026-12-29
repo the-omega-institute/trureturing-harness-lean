@@ -200,17 +200,18 @@ mod native {
         driver.env(PRODUCER, &producer);
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, temp.path(), &paths, &guard, false, snapshot)?;
-        Ok(
-            crate::ordinary::run(&root, &mut driver, &guard, &producer, regenerate, selected)
-                .unwrap_or_else(|error| {
-                    eprintln!("lean-report build: {error}");
-                    if error.is::<crate::sparse::FieldError>() {
-                        1
-                    } else {
-                        2
-                    }
-                }),
-        )
+        let result =
+            crate::ordinary::run(&root, &mut driver, &guard, &producer, regenerate, selected);
+        drop(temp);
+        drop(guard);
+        Ok(result.unwrap_or_else(|error| {
+            crate::lake::scoped::notice(format_args!("lean-report build: {error}"));
+            if error.is::<crate::sparse::FieldError>() {
+                1
+            } else {
+                2
+            }
+        }))
     }
 
     // The prebuilt reader owns the writer and the launcher holds the install

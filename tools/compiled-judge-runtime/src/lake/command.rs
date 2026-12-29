@@ -31,7 +31,7 @@ pub(super) fn run(root: &Path, argv: &[OsString], receipt: &[u8], budget: Durati
         out.write_all(receipt)?;
         out.flush()?;
         let mut cmd = invocation(root, argv)?;
-        execute(&mut cmd, budget, &mut out, &mut err, Control::Writer)
+        execute(&mut cmd, budget, &mut out, Some(&mut err), Control::Writer)
     })();
     match result {
         Ok(code) => code,
@@ -76,13 +76,13 @@ pub(super) fn guarded(cmd: &mut Command, budget: Duration, control: Control<'_>)
         cmd,
         budget,
         &mut Console(io::stdout()),
-        &mut Console(io::stderr()),
+        Some(&mut Console(io::stderr())),
         control,
     )?)
 }
 
-// The preparation utility emits JSON. Keep it out of the diagnostic stream,
-// using the same process group and output checks as a build command.
+// Capture only the JSON. The utility inherits stderr so that a stalled
+// consumer can block the timed child, never the thread that joins its group.
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn capture(
     cmd: &mut Command,
@@ -94,7 +94,7 @@ pub(super) fn capture(
         cmd,
         budget,
         output,
-        &mut Console(io::stderr()),
+        None::<&mut io::Stderr>,
         control,
     )?)
 }
@@ -104,22 +104,27 @@ fn execute(
     cmd: &mut Command,
     budget: Duration,
     out: &mut (impl Write + Send),
-    err: &mut (impl Write + Send),
+    err: Option<&mut (impl Write + Send)>,
     control: Control<'_>,
 ) -> io::Result<u8> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "Report writer interrupted");
     if process::signal_exit().is_some() {
         return Err(interrupted());
     }
+    let capture = err.is_none();
     let mut child = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(if capture {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        })
         .spawn()
         .map_err(|e| io::Error::new(e.kind(), launch_message(cmd, &e)))?;
     let deadline = Instant::now() + budget;
     let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr = child.stderr.take().zip(err);
     let pid = child.id();
     let scoped = matches!(control, Control::Scoped { .. });
     let mut process = process::Validator::for_command(child, scoped);
@@ -131,13 +136,18 @@ fn execute(
     // outlives the writer lock, including after the direct child has exited.
     std::thread::scope(|scope| {
         let result = (|| {
-            std::thread::Builder::new().spawn_scoped(scope, || {
-                let _ = tx.send((0, copy_pipe(stdout, out, &counts[0], &stop)));
+            let report = &tx;
+            let observed = &counts;
+            let stopping = &stop;
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let _ = report.send((0, copy_pipe(stdout, out, &observed[0], stopping, !capture)));
             })?;
-            std::thread::Builder::new().spawn_scoped(scope, || {
-                let _ = tx.send((1, copy_pipe(stderr, err, &counts[1], &stop)));
-            })?;
-            let mut pending = 2;
+            if let Some((pipe, sink)) = stderr {
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _ = report.send((1, copy_pipe(pipe, sink, &observed[1], stopping, true)));
+                })?;
+            }
+            let mut pending = if capture { 1 } else { 2 };
             let mut complete = [false; 2];
             let mut exited = None;
             let failure = loop {
@@ -241,6 +251,7 @@ fn copy_pipe(
     output: &mut impl Write,
     count: &AtomicUsize,
     stop: &AtomicBool,
+    diagnostic: bool,
 ) -> io::Result<()> {
     const LIMIT: usize = 64 * 1024 * 1024;
     let mut fd = libc::pollfd {
@@ -265,7 +276,7 @@ fn copy_pipe(
         match input.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
-                if count.fetch_add(n, Ordering::Relaxed) + n > LIMIT {
+                if count.fetch_add(n, Ordering::Relaxed) + n > LIMIT && diagnostic {
                     return Err(io::Error::other("process output exceeded 67108864 bytes"));
                 }
                 output.write_all(&buffer[..n])?;

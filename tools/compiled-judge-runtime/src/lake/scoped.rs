@@ -90,6 +90,22 @@ fn save(stream: &mut File, seconds: f64) -> io::Result<()> {
     stream.flush()
 }
 
+// A timed utility can be killed while filling the caller's stderr pipe.
+// Never wait on the same full pipe to report a short allowance diagnostic.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn notice(message: std::fmt::Arguments<'_>) {
+    let mut stderr = io::stderr().lock();
+    let mut fd = libc::pollfd {
+        fd: stderr.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: stderr remains open and the array has exactly one entry.
+    if unsafe { libc::poll(&mut fd, 1, 0) } > 0 && fd.revents & libc::POLLOUT != 0 {
+        let _ = writeln!(stderr, "{message}");
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn charge(path: &Path, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
     let mut stream = OpenOptions::new().read(true).write(true).open(path)?;
@@ -102,7 +118,8 @@ fn charge(path: &Path, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
         return Err(invalid.into());
     }
     if seconds == 0.0 {
-        eprintln!("CI_COMPUTE_BUDGET_EXHAUSTED");
+        drop(stream);
+        notice(format_args!("CI_COMPUTE_BUDGET_EXHAUSTED"));
         return Ok(124);
     }
     // A crash, spawn failure or interrupted owner cannot leave free time.
@@ -113,7 +130,10 @@ fn charge(path: &Path, run: impl FnOnce(f64) -> Result<u8>) -> Result<u8> {
     let (empty, code) = finish(result, elapsed >= seconds);
     let left = if empty { 0.0 } else { seconds - elapsed };
     save(&mut stream, left)?;
-    eprintln!("CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={result}");
+    drop(stream);
+    notice(format_args!(
+        "CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={result}"
+    ));
     Ok(code)
 }
 
@@ -174,7 +194,7 @@ pub(crate) fn utility(
     send: fn(i32) -> io::Result<()>,
     output: &mut Vec<u8>,
 ) -> Result<u8> {
-    with_allowance(root, |seconds| {
+    let result = with_allowance(root, |seconds| {
         let mut cmd = invocation(make, OsStr::new("dotnet"), seconds);
         cmd.arg(producer).arg("lean-utility-input");
         command::capture(
@@ -186,6 +206,12 @@ pub(crate) fn utility(
             },
             output,
         )
+    });
+    // Without a CI allowance the outer command deadline can still fire
+    // while the utility is blocked on the caller's diagnostic pipe.
+    result.or_else(|error| {
+        notice(format_args!("lean-report build: {error}"));
+        Ok(2)
     })
 }
 
@@ -196,7 +222,7 @@ fn with_allowance(root: &Path, launch: impl FnOnce(Option<f64>) -> Result<u8>) -
     }
     let file = env::var_os("STRATALINT_CI_COMPUTE_BUDGET").ok_or("missing compute allowance")?;
     charge(&root.join(file), |time| launch(Some(time))).or_else(|e| {
-        eprintln!("CI_COMPUTE_ERROR {e}");
+        notice(format_args!("CI_COMPUTE_ERROR {e}"));
         Ok(2)
     })
 }
@@ -204,6 +230,50 @@ fn with_allowance(root: &Path, launch: impl FnOnce(Option<f64>) -> Result<u8>) -
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_diagnostic_pipe_does_not_hold_the_budget_owner() -> Result<()> {
+        const MOCK: &str = "MOCK_FULL_ALLOWANCE_PIPE";
+        if env::var_os(MOCK).is_some() {
+            let stderr = io::stderr();
+            let mut stream = stderr.lock();
+            let mut fd = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: the parent owns the read end and is waiting for this
+            // mock to exit. Use small writes until the pipe is no longer ready.
+            while unsafe { libc::poll(&mut fd, 1, 0) } == 1 && fd.revents & libc::POLLOUT != 0 {
+                stream.write_all(&[b'x'; 512])?;
+            }
+            drop(stream);
+            notice(format_args!("CI_COMPUTE_BUDGET_EXHAUSTED"));
+            return Ok(());
+        }
+        let mut child = Command::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "lake::scoped::tests::full_diagnostic_pipe_does_not_hold_the_budget_owner",
+            ])
+            .env(MOCK, "1")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let start = Instant::now();
+        while child.try_wait()?.is_none() {
+            if start.elapsed().as_secs() >= 5 {
+                child.kill()?;
+                child.wait()?;
+                panic!("diagnostic blocked after the allowance was settled");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let out = child.wait_with_output()?;
+        assert!(out.status.success() && !out.stderr.is_empty());
+        assert!(out.stderr.iter().all(|&byte| byte == b'x'));
+        Ok(())
+    }
 
     #[test]
     fn invalid_exhausted_or_busy_allowances_never_start_work() -> Result<()> {

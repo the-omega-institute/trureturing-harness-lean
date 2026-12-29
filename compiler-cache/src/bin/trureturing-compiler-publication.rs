@@ -779,9 +779,10 @@ fn run(args: &[OsString]) -> Result<Value> {
             reads.finish()?;
             Ok(Value::Null)
         }
-        [command, ..] if command == "verify-report-parent" => {
-            Err(publication_io::VERIFY_REPORT_PARENT_USAGE.into())
-        }
+        [command, ..] if command == "verify-report-parent" => Err(
+            "usage: trureturing-compiler-publication verify-report-parent SOURCE RUN ATTEMPT"
+                .into(),
+        ),
         [command, source] if command == "follow-compiler-plan" => {
             Ok(report_follow::runtime::follow(source, io::stdin().lock())?)
         }

@@ -104,6 +104,20 @@ Verus checks session reuse, job and artifact selection, archive acceptance
 and completion decisions over the supplied observations. GitHub transport,
 digest computation, decoding and the external reader are tested separately.
 
+## Compiler source for Report backfill
+
+Run `trureturing-compiler-publication verify-report-parent SOURCE RUN ATTEMPT`
+with the JSON response from `actions/runs/RUN/attempts/ATTEMPT` on stdin.
+Use the recorded compiler owner from the verified Report layout. The command
+checks the protected origin and both identifiers before reading artifacts.
+It requires one unexpired `generation-pin-RUN` and checks the archive digest,
+the single source entry and its exact commit. A later retry does not change
+which attempt the layout identifies.
+
+Use the same read access and runner environment as `pin-compiler`. Success
+prints JSON `null` and exits zero. On failure stop before publishing recovered
+members. This command writes no pin, report, release or Actions output.
+
 ## Report publication checks
 
 Both commands take a source commit on the first-parent chain of protected

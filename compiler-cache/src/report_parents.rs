@@ -116,6 +116,21 @@ fn choose(live: bool, owns_writer: bool, have_ended: bool) -> Choice {
     }
 }
 
+// Backfill uses the saved attempt even after the compiler run has ended or retried.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (
+    protected && valid_source && run > 0 && attempt > 0 && row_run == run && row_attempt == attempt
+)))]
+fn backfill_identity(
+    run: u64,
+    attempt: u64,
+    row_run: u64,
+    row_attempt: u64,
+    protected: bool,
+    valid_source: bool,
+) -> bool {
+    protected && valid_source && run > 0 && attempt > 0 && row_run == run && row_attempt == attempt
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -327,6 +342,46 @@ pub(crate) mod runtime {
             Some((id, digest)) => Ok(Some(source_pin(&reads.artifact(id)?, &digest)?)),
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn verify_backfill(
+        reads: &impl ReportReads,
+        source: &str,
+        run: u64,
+        attempt: u64,
+        row: &Value,
+    ) -> PinResult<()> {
+        let row_run = row["id"].as_u64().unwrap_or_default();
+        let row_attempt = row["run_attempt"].as_u64().unwrap_or_default();
+        let valid_source = commit_id(source.as_bytes());
+        let protected_origin = protected(reads, row);
+        if !backfill_identity(
+            run,
+            attempt,
+            row_run,
+            row_attempt,
+            protected_origin,
+            valid_source,
+        ) {
+            if !valid_source {
+                return Err("invalid compiler source: expected 40 lowercase hex digits".into());
+            }
+            if !protected_origin {
+                return Err("compiler attempt is not from the protected compiler workflow".into());
+            }
+            return Err(format!(
+                "expected positive compiler run {run} and attempt {attempt} matching the recorded row"
+            )
+            .into());
+        }
+        let recorded = recorded_parent_source(reads, run)?
+            .ok_or_else(|| format!("compiler run {run} has no recorded source pin"))?;
+        if !equal_bytes(recorded.as_bytes(), source.as_bytes()) {
+            return Err(
+                format!("compiler run {run} source pin differs from backfill source").into(),
+            );
+        }
+        Ok(())
     }
 
     fn jobs(reads: &impl ReportReads, run: u64, attempt: u64) -> PinResult<Vec<Value>> {
@@ -654,6 +709,109 @@ pub(crate) mod runtime {
 
         fn digest(bytes: &[u8]) -> String {
             format!("sha256:{:x}", Sha256::digest(bytes))
+        }
+
+        #[test]
+        fn backfill_rejects_invalid_attempts_before_listing_pins() {
+            let mock = Mock::default();
+            let row = run(10, 2, "completed");
+            for (id, attempt) in [(0, 2), (10, 0)] {
+                let zero = run(id, attempt, "completed");
+                assert!(verify_backfill(&mock, SOURCE, id, attempt, &zero).is_err());
+            }
+            let uppercase = SOURCE.to_uppercase();
+            for source in ["", &SOURCE[..39], uppercase.as_str()] {
+                assert!(verify_backfill(&mock, source, 10, 2, &row).is_err());
+            }
+            for (field, value) in [
+                ("id", json!(11)),
+                ("id", json!("10")),
+                ("run_attempt", json!(3)),
+                ("run_attempt", json!(2.0)),
+                ("run_attempt", Value::Null),
+                (
+                    "path",
+                    json!(".github/workflows/report-release-publish.yml"),
+                ),
+                ("head_branch", json!("main")),
+                ("repository", json!({"full_name":"fork/project"})),
+                ("head_repository", json!({"full_name":"fork/project"})),
+                ("event", json!("pull_request")),
+            ] {
+                let mut invalid = row.clone();
+                invalid[field] = value;
+                assert!(verify_backfill(&mock, SOURCE, 10, 2, &invalid).is_err());
+            }
+            mock.done();
+        }
+
+        #[test]
+        fn backfill_uses_the_run_pin_without_refreshing_a_failed_attempt() {
+            let mock = Mock::default();
+            let mut row = run(10, 2, "completed");
+            row["conclusion"] = json!("failure");
+            for event in ["push", "schedule", "workflow_dispatch"] {
+                row["event"] = json!(event);
+                if event == "workflow_dispatch" {
+                    for (actor, trigger) in [("other", "loning"), ("loning", "other")] {
+                        row["actor"] = json!({"login":actor});
+                        row["triggering_actor"] = json!({"login":trigger});
+                        assert!(verify_backfill(&mock, SOURCE, 10, 2, &row).is_err());
+                    }
+                    row["actor"] = json!({"login":"loning"});
+                    row["triggering_actor"] = json!({"login":"loning"});
+                }
+                mock.pin(10);
+                verify_backfill(&mock, SOURCE, 10, 2, &row).unwrap();
+                mock.done();
+            }
+        }
+
+        #[test]
+        fn backfill_requires_one_live_pin_with_the_exact_source() {
+            let mock = Mock::default();
+            let row = run(10, 1, "in_progress");
+            let path = json!("actions/runs/10/artifacts?per_page=100");
+            let expired = json!({"name":"generation-pin-10","expired":true});
+            let other = json!({"name":"generation-pin-11","expired":false});
+            mock.expect(path.clone(), json!([{"artifacts":[expired, other]}]));
+            let error = verify_backfill(&mock, SOURCE, 10, 1, &row).unwrap_err();
+            assert!(error.to_string().contains("no recorded source pin"));
+            let item = json!({"name":"generation-pin-10","expired":false,
+                "id":73,"digest":digest(b"bad")});
+            mock.expect(path, json!([{"artifacts":[item]}, {"artifacts":[item]}]));
+            let error = verify_backfill(&mock, SOURCE, 10, 1, &row).unwrap_err();
+            assert!(error.to_string().contains("multiple unexpired pins"));
+            mock.pin(10);
+            let different = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
+            let error = verify_backfill(&mock, different, 10, 1, &row).unwrap_err();
+            assert!(error.to_string().contains("source pin differs"));
+            mock.done();
+        }
+
+        #[test]
+        fn backfill_retries_the_same_attempt_after_pin_read_failures() {
+            let mock = Mock::default();
+            let row = run(10, 3, "completed");
+            let path = json!("actions/runs/10/artifacts?per_page=100");
+            mock.expect(path.clone(), Value::Null);
+            let error = verify_backfill(&mock, SOURCE, 10, 3, &row).unwrap_err();
+            assert_eq!(error.to_string(), "read failed");
+            let raw = archive("source", SOURCE);
+            for (reply, reason) in [(Value::Null, "read failed"), (json!([0]), "digest")] {
+                mock.expect(
+                    path.clone(),
+                    json!([{"artifacts":[{"name":"generation-pin-10","expired":false,
+                        "id":73,"digest":digest(&raw)}]}]),
+                );
+                mock.expect(json!(["artifact", 73]), reply);
+                let error = verify_backfill(&mock, SOURCE, 10, 3, &row).unwrap_err();
+                assert!(error.to_string().contains(reason));
+                mock.done();
+            }
+            mock.pin(10);
+            verify_backfill(&mock, SOURCE, 10, 3, &row).unwrap();
+            mock.done();
         }
 
         #[test]

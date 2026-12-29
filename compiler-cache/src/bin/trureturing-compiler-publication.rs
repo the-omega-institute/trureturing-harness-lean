@@ -765,6 +765,24 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
 #[cfg(not(verus_keep_ghost))]
 fn run(args: &[OsString]) -> Result<Value> {
     match args {
+        [command, source, run, attempt] if command == "verify-report-parent" => {
+            let source = source.to_str().ok_or("invalid report source")?;
+            let run = run.to_str().ok_or("invalid compiler run")?.parse()?;
+            let attempt = attempt
+                .to_str()
+                .ok_or("invalid compiler attempt")?
+                .parse()?;
+            let row = unique_json::decode(io::read_to_string(io::stdin().lock())?.as_bytes())?;
+            let temp = std::env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?;
+            let reads = report_pin::runtime::Publisher::new(Path::new(&temp))?;
+            report_parents::runtime::verify_backfill(&reads, source, run, attempt, &row)?;
+            reads.finish()?;
+            Ok(Value::Null)
+        }
+        [command, ..] if command == "verify-report-parent" => Err(
+            "usage: trureturing-compiler-publication verify-report-parent SOURCE RUN ATTEMPT"
+                .into(),
+        ),
         [command, source] if command == "follow-compiler-plan" => {
             Ok(report_follow::runtime::follow(source, io::stdin().lock())?)
         }

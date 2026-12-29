@@ -79,6 +79,23 @@ jobs:
           export COMPILED_JUDGE_TEST_PAYLOAD="$RUNNER_TEMP/compiled-judge-runtime"
           mkdir "$COMPILED_JUDGE_TEST_PAYLOAD"
           tar -xzf "$asset" -C "$COMPILED_JUDGE_TEST_PAYLOAD"
+          originals="$RUNNER_TEMP/original-profiles"
+          mkdir "$originals"
+          base=https://github.com/the-omega-institute/trureturing-harness-lean/releases/download
+          runtime=trureturing-compiled-judge-runtime
+          while IFS=$'\t' read -r version rest; do
+            curl --fail --silent --show-error --location --retry 2 \
+              "$base/compiled-judge-runtime-v$version/$runtime-$PLATFORM.tar.gz" \
+              --output "$originals/$version.tar.gz"
+          done < tools/compiled-judge-runtime/profile-inputs.tsv
+          lake="$RUNNER_TEMP/lake-$PLATFORM.tar.gz"
+          for output in "$lake" "$RUNNER_TEMP/lake-repeat.tar.gz"; do
+            TRURETURING_RUNTIME_ISSUER="lake/$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$originals" "$binary" "$output"
+          done
+          cmp "$lake" "$RUNNER_TEMP/lake-repeat.tar.gz"
+          export LAKE_TEST_PAYLOAD="$RUNNER_TEMP/lake"
+          mkdir "$LAKE_TEST_PAYLOAD"
+          tar -xzf "$lake" -C "$LAKE_TEST_PAYLOAD"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-report-worker --test activation
       - name: Build and verify the pinned restore distribution
@@ -111,14 +128,6 @@ jobs:
           originals="$RUNNER_TEMP/original-profiles"
           profiles="$RUNNER_TEMP/rebuilt-profiles"
           repeat="$RUNNER_TEMP/repeated-profiles"
-          mkdir "$originals"
-          base=https://github.com/the-omega-institute/trureturing-harness-lean/releases/download
-          runtime=trureturing-compiled-judge-runtime
-          while IFS=$'\t' read -r version rest; do
-            curl --fail --silent --show-error --location --retry 2 \
-              "$base/compiled-judge-runtime-v$version/$runtime-$PLATFORM.tar.gz" \
-              --output "$originals/$version.tar.gz"
-          done < tools/compiled-judge-runtime/profile-inputs.tsv
           export TRURETURING_RUNTIME_ISSUER="profiles/$PLATFORM"
           for output in "$profiles" "$repeat"; do
             "$CARGO_TARGET_DIR/release/package-runtime" "$RUNNER_TEMP/issued-runtime" "$originals" "$output"
@@ -156,6 +165,13 @@ jobs:
         with:
           name: restore-runtime-${{ matrix.platform }}
           path: ${{ runner.temp }}/restore/trureturing-compiled-judge-runtime-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: lake-${{ matrix.platform }}
+          path: ${{ runner.temp }}/lake-${{ matrix.platform }}.tar.gz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

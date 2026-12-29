@@ -5,6 +5,7 @@ pub enum Entry {
     Judge,
     Frozen,
     Build,
+    ReadDependencies,
     EnsureCache,
     FetchMathlib,
     RestorePrReports,
@@ -55,6 +56,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (suffix_count == 0),
     (result == Some(Entry::Build)) <==> (suffix_count > 0 && requested == Entry::Build),
+    (result == Some(Entry::ReadDependencies)) <==> (suffix_count == 2 && requested == Entry::ReadDependencies),
     (result == Some(Entry::EnsureCache)) <==> (suffix_count == 1 && requested == Entry::EnsureCache),
     (result == Some(Entry::FetchMathlib)) <==> (suffix_count == 1 && requested == Entry::FetchMathlib),
     (result == Some(Entry::FetchMathlibRoots)) <==> (suffix_count >= 2 && requested == Entry::FetchMathlibRoots),
@@ -63,6 +65,7 @@ pub fn needs_report_inputs(selected: &Entry) -> bool {
     (result == Some(Entry::Frozen)) <==> (suffix_count == 1 && requested == Entry::Frozen),
     (result == None::<Entry>) <==> (suffix_count > 0
         && requested != Entry::Build
+        && !(suffix_count == 2 && requested == Entry::ReadDependencies)
         && !(suffix_count >= 2 && requested == Entry::FetchMathlibRoots)
         && !(suffix_count == 2 && requested == Entry::RestorePrReports)
         && !(suffix_count == 2 && requested == Entry::RestorePublishedReports)
@@ -72,6 +75,7 @@ pub fn entry(suffix_count: usize, requested: Entry) -> Option<Entry> {
     match (suffix_count, requested) {
         (0, _) => Some(Entry::Judge),
         (_, Entry::Build) => Some(Entry::Build),
+        (2, Entry::ReadDependencies) => Some(Entry::ReadDependencies),
         (1, Entry::EnsureCache) => Some(Entry::EnsureCache),
         (1, Entry::FetchMathlib) => Some(Entry::FetchMathlib),
         (count, Entry::FetchMathlibRoots) if count >= 2 => Some(Entry::FetchMathlibRoots),

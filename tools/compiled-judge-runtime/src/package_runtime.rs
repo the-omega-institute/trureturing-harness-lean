@@ -7,6 +7,7 @@ enum Issuer {
     Runtime,
     Restore,
     Profiles,
+    Lake,
     Reject,
 }
 
@@ -28,11 +29,13 @@ fn launcher_matches(regular: bool, seen: bool, mode: u32, actual: &[u8], expecte
             || platform.spec_bytes() == "linux-aarch64".spec_bytes()
             || platform.spec_bytes() == "macos-aarch64".spec_bytes();
         let restore = prefix matches Some(s) && s.spec_bytes() == "restore633".spec_bytes();
+        let lake = prefix matches Some(s) && s.spec_bytes() == "lake".spec_bytes();
         let profiles = prefix matches Some(s) && s.spec_bytes() == "profiles".spec_bytes();
         (selected is Runtime) == (supported && (prefix is None))
         && (selected is Restore) == (supported && restore)
         && (selected is Profiles) == (supported && profiles)
-        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles))
+        && (selected is Lake) == (supported && lake)
+        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles && !lake))
     }),
 ))]
 fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
@@ -40,10 +43,15 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
     proof! {
         reveal_strlit("restore633");
         reveal_strlit("profiles");
+        reveal_strlit("lake");
+        assert("lake".is_ascii());
+        vstd::string::is_ascii_spec_bytes("lake");
         assert("restore633".is_ascii());
         assert("profiles".is_ascii());
         vstd::string::is_ascii_spec_bytes("restore633");
         vstd::string::is_ascii_spec_bytes("profiles");
+        assert("lake".spec_bytes().len() != "profiles".spec_bytes().len());
+        assert("lake".spec_bytes().len() != "restore633".spec_bytes().len());
         assert("restore633".spec_bytes().len() != "profiles".spec_bytes().len());
     }
     if !same_bytes(platform.as_bytes(), "linux-x86_64".as_bytes())
@@ -56,6 +64,7 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
         None => Issuer::Runtime,
         Some(kind) if same_bytes(kind.as_bytes(), "restore633".as_bytes()) => Issuer::Restore,
         Some(kind) if same_bytes(kind.as_bytes(), "profiles".as_bytes()) => Issuer::Profiles,
+        Some(kind) if same_bytes(kind.as_bytes(), "lake".as_bytes()) => Issuer::Lake,
         _ => Issuer::Reject,
     }
 }
@@ -97,6 +106,9 @@ fn yaml_dependencies(engine: bool, runtime: bool, lock: bool) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 mod issued_inputs;
+#[cfg(not(verus_keep_ghost))]
+#[path = "lake/inputs.rs"]
+mod lake_inputs;
 #[cfg(not(verus_keep_ghost))]
 mod profile_package;
 #[cfg(not(verus_keep_ghost))]
@@ -555,10 +567,9 @@ mod native {
                 );
             }
             Issuer::Restore => true,
-            Issuer::Runtime => false,
+            Issuer::Runtime | Issuer::Lake => false,
         };
         let output = std::path::absolute(output)?;
-        let paths = manifest(FILES, FROZEN, ARCHIVE)?;
         let executable = runtime.canonicalize().map_err(|e| file_error(e, runtime))?;
         let meta = executable.metadata()?;
         if !super::executable(meta.is_file(), meta.permissions().mode()) {
@@ -575,6 +586,7 @@ mod native {
             .map_err(staging_error)?;
         let stage = temp.path().canonicalize()?;
         let payload = stage.join("payload");
+        let archive = stage.join("runtime.tar.gz");
         let source = stage.join("source");
         let launcher = if restore {
             crate::issued_inputs::Issued::restore633(
@@ -585,21 +597,27 @@ mod native {
                 &payload,
             )?
         } else {
-            let issued = crate::issued_inputs::Issued::open(issued_dir, platform)?;
-            inputs(&stage, &payload, &paths, |dest, paths, revision| {
-                issued.extract(dest, paths, revision)
-            })?;
+            if matches!(mode, Issuer::Lake) {
+                crate::profile_package::lake_inputs(issued_dir, platform, &payload)?;
+            } else {
+                let paths = manifest(FILES, FROZEN, ARCHIVE)?;
+                let issued = crate::issued_inputs::Issued::open(issued_dir, platform)?;
+                inputs(&stage, &payload, &paths, |dest, paths, revision| {
+                    issued.extract(dest, paths, revision)
+                })?;
+            }
             let bytes = fs::read(&executable).map_err(|e| file_error(e, &executable))?;
             write_blob(&payload.join(RUNTIME), &bytes, 0o755)?;
             bytes
         };
-        let sdk = publish(&source, &payload, &stage.join("nuget"), None)?;
-        // The restore archive already contains its authenticated launcher and metadata.
-        if !restore {
-            fs::write(payload.join("runtime-files.txt"), FILES)?;
-            fs::write(payload.join("provenance.json"), provenance(&sdk)?)?;
+        if !matches!(mode, Issuer::Lake) {
+            let sdk = publish(&source, &payload, &stage.join("nuget"), None)?;
+            // The restore archive already contains its authenticated launcher and metadata.
+            if !restore {
+                fs::write(payload.join("runtime-files.txt"), FILES)?;
+                fs::write(payload.join("provenance.json"), provenance(&sdk)?)?;
+            }
         }
-        let archive = stage.join("runtime.tar.gz");
         package_runtime(&payload, &archive, &launcher)?;
         fs::hard_link(archive, output)?;
         Ok(())
@@ -607,7 +625,7 @@ mod native {
 
     const USAGE: &str = "usage: package-runtime [-h] issued_dir runtime_or_profiles output";
     const HELP: &str =
-        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, restore633/PLATFORM or profiles/PLATFORM.
+        "Set TRURETURING_RUNTIME_ISSUER to PLATFORM, lake/PLATFORM, restore633/PLATFORM or profiles/PLATFORM.
 PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
 
   issued_dir           directory containing pinned inputs for the selected issuer
@@ -753,6 +771,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                     ("", Issuer::Runtime),
                     ("restore633/", Issuer::Restore),
                     ("profiles/", Issuer::Profiles),
+                    ("lake/", Issuer::Lake),
                 ] {
                     let value = format!("{prefix}{platform}");
                     assert_eq!(select(Some(value.as_ref())), (mode, platform));
@@ -776,6 +795,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 Some(OsStr::new("linux-x86_64\n")),
                 Some(OsStr::new("restore633/")),
                 Some(OsStr::new("restore633/windows")),
+                Some(OsStr::new("lake/../linux-x86_64")),
                 Some(OsStr::new("profiles/../macos-aarch64")),
                 Some(OsStr::new("profiles/restore633/macos-aarch64")),
                 Some(OsStr::new("preparation/linux-x86_64")),
@@ -799,6 +819,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 "linux-x86_64",
                 "restore633/linux-aarch64",
                 "profiles/macos-aarch64",
+                "lake/macos-aarch64",
             ] {
                 let input = if raw.starts_with("profiles/") {
                     dir.path().to_owned()

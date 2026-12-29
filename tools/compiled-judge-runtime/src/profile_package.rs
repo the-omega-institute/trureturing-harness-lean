@@ -30,7 +30,7 @@ fn layout(launcher: bool, metadata: bool, replaced: usize, symbols: bool, debug:
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use release::assemble;
+pub(crate) use release::{assemble, lake_inputs};
 
 #[cfg(not(verus_keep_ghost))]
 mod release {
@@ -105,6 +105,31 @@ mod release {
             return Err("incomplete profile inputs".into());
         }
         Ok(result)
+    }
+
+    // Reuse the authenticated #451 input already fetched for the host
+    // profiles. No old binary or managed build participates in this package.
+    pub(crate) fn lake_inputs(originals: &Path, platform: &str, payload: &Path) -> Result<()> {
+        let pin = select(PINS, platform)?
+            .into_iter()
+            .find(|p| p.version == "0.1.0-beta.5.pr.451")
+            .ok_or("missing Lake source profile")?;
+        let files = original(
+            &originals.join(format!("{}.tar.gz", pin.version)),
+            pin.digest,
+        )?;
+        let names = crate::lake_inputs::manifest();
+        for name in names.lines() {
+            let (data, mode) = files
+                .get(name)
+                .ok_or_else(|| format!("missing Lake source: {name}"))?;
+            if *mode != 0o644 {
+                return Err(format!("unexpected Lake source mode: {name}").into());
+            }
+            write_blob(&payload.join(name), data, *mode)?;
+        }
+        write_blob(&payload.join("runtime-files.txt"), names.as_bytes(), 0o644)?;
+        Ok(())
     }
 
     // Only original member names and permissions may enter the output. In
@@ -189,6 +214,16 @@ mod release {
     mod tests {
         use super::*;
         #[test]
+        fn lake_manifest_matches_issued_lean_sources() {
+            let manifest = crate::lake_inputs::manifest();
+            assert_eq!(manifest.lines().count(), 147);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(manifest.as_bytes())),
+                "2731a22c3d95901a95af40b78ced5c8686487db54513345b8453677adc64af4a"
+            );
+        }
+
+        #[test]
         fn full_versions_select_readers_and_symbols_independently() -> Result<()> {
             for platform in ["macos-aarch64", "linux-aarch64", "linux-x86_64"] {
                 let pins = select(PINS, platform)?;
@@ -226,6 +261,12 @@ mod release {
                 issued.join(format!("{RUNTIME}-{platform}.tar.gz")),
                 &original,
             )?;
+            fs::copy(&original, tmp.path().join("0.1.0-beta.5.pr.451.tar.gz"))?;
+            assert!(lake_inputs(tmp.path(), &platform, &output)
+                .unwrap_err()
+                .to_string()
+                .contains("archive digest mismatch"));
+            assert!(!output.exists());
             let error = assemble(&issued, tmp.path(), &output, &platform).unwrap_err();
             assert!(error.to_string().contains("archive digest mismatch"));
             assert!(!output.exists());

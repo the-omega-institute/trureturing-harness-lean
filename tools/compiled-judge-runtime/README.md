@@ -111,6 +111,16 @@ The Reg owner validates host pins and prepares three package overrides in a priv
 
 This path skips the shared installation, Git common lock and managed cache reader. Reg preparation completes before the output guard is acquired. Only one writer may modify the same physical Lake output at a time, including when a Report worker uses that directory. Both new programs hold the checkout directory descriptor while writing, even with different home directories and before the first build creates .lake. The build, Report shard, dependency and archive writers inherit the descriptors so a killed launcher cannot expose live writes. No file is added to the checkout for this purpose. Older workers only honor the existing per-home guard, so mixed releases still require the same home directory. Public builds do not install the judge workspace for later commands. The nested judge and Report entries prepare their own inputs.
 
+### Standalone Lake distribution
+
+For the public Make profile, use the original archive directory described above. Only the pinned #451 file is needed. The packager checks its platform digest, selects the license and 146 Lean and Lake inputs, then adds the source manifest and the current executable. The archive contains no managed files or cache scripts. The compiled judge, Report recovery and reissued profiles retain their own manifests.
+
+```sh
+TRURETURING_RUNTIME_ISSUER="lake/$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$originals" "$binary" "$RUNNER_TEMP/lake-$PLATFORM.tar.gz"
+```
+
+The finite dependency query first asks Make to build `leanInspector/dependencyReadout` with the requested modules. The same profile receives `read-dependencies compiled-dependencies-NAME`. The directory must be an immediate child of the checkout's .lake directory. The launcher runs the compiled reader on request.json through the private Reg Lake environment, then publishes raw.json without replacing any destination. A missing or invalid request fails. Reader failures propagate to the query command, which owns completeness and counts.
+
 ## Report shard inputs
 
 Both Report lanes use the selected checkout. The worker drops the donor

@@ -58,7 +58,14 @@ fn named_target(target: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{read_dependencies, run};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (prefix && single_name && suffix_len > 0),
+))]
+fn request_name(prefix: bool, single_name: bool, suffix_len: usize) -> bool {
+    prefix && single_name && suffix_len > 0
+}
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -167,12 +174,21 @@ mod native {
 
     // The three packages resolve both the root and the shared Lake output
     // two levels up. Keep that depth without ever installing into host/tools.
-    fn stage_inputs(package: &Path, tools: &Path, inspector: bool) -> Result<()> {
+    fn stage_inputs(package: &Path, tools: &Path, task: &Task<'_>) -> Result<()> {
         require_file(&package.join("runtime-files.txt"))?;
-        if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
+        let files = fs::read_to_string(package.join("runtime-files.txt"))?;
+        let inspector = match task {
+            Task::Read(_) => true,
+            Task::Build(groups, _) => groups
+                .iter()
+                .any(|g| matches!(g.workspace, IMPL | DOWNSTREAM)),
+        };
+        if files != crate::lake_inputs::manifest()
+            && (files != RUNTIME_FILES || matches!(task, Task::Read(_)))
+        {
             return Err("package source manifest differs from the runtime executable".into());
         }
-        for name in RUNTIME_FILES.lines().filter(|name| {
+        for name in files.lines().filter(|name| {
             name.starts_with("tools/lean-inspector")
                 && (name.ends_with("/lake-manifest.json")
                     || inspector && (name.ends_with(".lean") || name.ends_with("/lakefile.toml")))
@@ -182,7 +198,18 @@ mod native {
             directories(package, path.parent().unwrap(), false)?;
             require_file(&package.join(path))?;
             directories(tools, relative.parent().unwrap(), true)?;
-            fs::copy(package.join(path), tools.join(relative))?;
+            if name == crate::lake_inputs::MAIN {
+                use sha2::{Digest, Sha256};
+                let main = fs::read(package.join(path))?;
+                if format!("{:x}", Sha256::digest(&main))
+                    != "6a6050a24d9a0140d53352c3341f268b5ebf85e4f1c021334ba77ef1ac57db09"
+                {
+                    return Err("dependency readout source mismatch".into());
+                }
+                fs::write(tools.join(relative), main)?;
+            } else {
+                fs::copy(package.join(path), tools.join(relative))?;
+            }
         }
         Ok(())
     }
@@ -262,6 +289,28 @@ mod native {
             eprintln!("invalid or incomplete Lake invocation plan");
             return Ok(2);
         };
+        run_lake(root, package, Task::Build(groups, full))
+    }
+
+    enum Task<'a> {
+        Build(Vec<Group<'a>>, bool),
+        Read(&'a OsStr),
+    }
+
+    pub(crate) fn read_dependencies(root: &Path, package: &Path, dir: &OsStr) -> Result<u8> {
+        const PREFIX: &[u8] = b"compiled-dependencies-";
+        let name = dir.as_bytes();
+        if !request_name(
+            name.starts_with(PREFIX),
+            !name.contains(&b'/'),
+            name.len().saturating_sub(PREFIX.len()),
+        ) {
+            return Err("expected the name of a compiled-dependencies request directory".into());
+        }
+        run_lake(root, package, Task::Read(dir))
+    }
+
+    fn run_lake(root: &Path, package: &Path, task: Task<'_>) -> Result<u8> {
         let config = reg_config(root)?;
         let interfaces = interface_tools(&config)?;
         let pin = "reg-workspace.toml";
@@ -269,7 +318,7 @@ mod native {
         install_tool(&config, pin, tool)?;
         let owner = which(&config, pin, tool, "trureturing-reg-workspace")?;
         let signals = interrupt::start(interrupt::record)?;
-        let result = execute(root, package, groups, full, &owner, &config, &interfaces);
+        let result = execute(root, package, task, &owner, &config, &interfaces);
         signals.finish().map_or(result, Ok)
     }
 
@@ -403,8 +452,7 @@ mod native {
     fn execute(
         root: &Path,
         package: &Path,
-        groups: Vec<Group<'_>>,
-        full: bool,
+        task: Task<'_>,
         owner: &Path,
         config: &Path,
         interfaces: &[(&'static str, std::path::PathBuf)],
@@ -412,13 +460,7 @@ mod native {
         let stage = tempfile::Builder::new()
             .prefix(".lean-build-")
             .tempdir_in(root)?;
-        stage_inputs(
-            package,
-            stage.path(),
-            groups
-                .iter()
-                .any(|g| matches!(g.workspace, IMPL | DOWNSTREAM)),
-        )?;
+        stage_inputs(package, stage.path(), &task)?;
         if let Some(exit) = interrupt::signal_exit() {
             return Ok(exit);
         }
@@ -430,14 +472,64 @@ mod native {
         let writer = writer(root)?;
         let checkout = crate::guard::checkout(root)
             .map_err(|e| format!("Lake output is busy or unavailable: {e}"))?;
-        for group in groups {
+        let launch = |mut lake: Command| -> Result<u8> {
             if let Some(exit) = interrupt::signal_exit() {
                 return Ok(exit);
             }
+            inherit_guard(&mut lake, &writer);
+            inherit_guard(&mut lake, &checkout);
+            Ok(match spawn(&mut lake) {
+                Ok(child) => exit_status(wait(child)?),
+                Err(error) => exec_error("lake", error),
+            })
+        };
+        let command = |full| {
             let mut lake = build_command("lake", root, full);
-            lake.env(REG_CONFIG, &config)
+            lake.env(REG_CONFIG, config)
                 .envs(interfaces.iter().cloned())
                 .arg("--log-level=error");
+            lake
+        };
+        let (groups, full) = match task {
+            Task::Build(groups, full) => (groups, full),
+            Task::Read(dir) => {
+                let relative = Path::new(".lake").join(dir);
+                directories(root, &relative, false)?;
+                let request = root.join(relative);
+                let input = request.join("request.json");
+                require_file(&input)?;
+                let dest = request.join("raw.json");
+                if kind(&dest)?.is_some() {
+                    return Err("dependency readout destination already exists".into());
+                }
+                let bin = Path::new(".lake/build/lean-inspector/producer/bin");
+                directories(root, bin, false)?;
+                let reader = root.join(bin).join("dependencyReadout");
+                require_file(&reader)?;
+                use std::os::unix::fs::PermissionsExt;
+                if reader.metadata()?.permissions().mode() & 0o111 == 0 {
+                    return Err("dependencyReadout is not executable".into());
+                }
+                // Keep partial output private and never replace a concurrent result.
+                let pending = tempfile::tempdir_in(&request)?;
+                let raw = pending.path().join("raw.json");
+                let mut lake = command(false);
+                lake.arg("-d")
+                    .arg(stage.path().join(TESTS))
+                    .arg("env")
+                    .arg(reader)
+                    .arg(input)
+                    .arg(&raw);
+                let code = launch(lake)?;
+                if code == 0 && interrupt::signal_exit().is_none() {
+                    require_file(&raw)?;
+                    fs::hard_link(raw, dest)?;
+                }
+                return Ok(code);
+            }
+        };
+        for group in groups {
+            let mut lake = command(full);
             match group.workspace {
                 ROOT => (),
                 REG => {
@@ -454,12 +546,7 @@ mod native {
                 _ => unreachable!(),
             }
             lake.arg("build").args(group.names);
-            inherit_guard(&mut lake, &writer);
-            inherit_guard(&mut lake, &checkout);
-            let code = match spawn(&mut lake) {
-                Ok(child) => exit_status(wait(child)?),
-                Err(error) => return Ok(exec_error("lake", error)),
-            };
+            let code = launch(lake)?;
             if code != 0 {
                 return Ok(code);
             }

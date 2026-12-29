@@ -247,6 +247,37 @@ mod worker_fixtures;
 #[path = "../../tests/package_replays.rs"]
 mod package_replays;
 
+#[cfg(test)]
+#[test]
+fn selects_the_numeric_release_operation_budget() {
+    use operation_budget::operation_timeout;
+
+    assert_eq!(operation_timeout(None), Some(1800));
+    for (input, seconds) in [
+        (b"1".as_slice(), 1),
+        (b"00001", 1),
+        (b"21600", 21600),
+        (b"00021600", 21600),
+    ] {
+        assert_eq!(operation_timeout(Some(input)), Some(seconds));
+    }
+    for input in [
+        b"".as_slice(),
+        b"0",
+        b"00000",
+        b"21601",
+        b"99999999999999999999",
+        b"+1",
+        b"1\n",
+        "１".as_bytes(),
+        &[0xff],
+    ] {
+        assert_eq!(operation_timeout(Some(input)), None);
+    }
+    let leading_zeros = format!("{}1", "0".repeat(5000));
+    assert_eq!(operation_timeout(Some(leading_zeros.as_bytes())), Some(1));
+}
+
 use publication_policy as policy;
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -953,12 +984,6 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd] if cmd == "plan-compiler-checkout") {
         return compiler_checkout::runtime::job();
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "fetch-local-compiler")
-    {
-        return module_promotion::runtime::fetch_local(&args[1..]);
     }
     if args
         .first()

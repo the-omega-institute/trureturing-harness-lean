@@ -33,8 +33,3 @@ harness = false
 [[test]]
 name = "compiler_checkout"
 harness = false
-
-[[test]]
-name = "fetch_commands"
-path = "tests/fixtures/fetch_commands.rs"
-harness = false

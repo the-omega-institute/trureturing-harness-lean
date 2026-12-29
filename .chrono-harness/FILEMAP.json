@@ -2698,6 +2698,31 @@
       }
     },
     {
+      "path": "tools/compiled-judge-runtime/cache-prepare/src/sparse.rs",
+      "owner": "compiled-judge-runtime",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-runtime-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/main.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
+            "operation": "verify.cache-prepare"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/compiled-judge-runtime/cache-prepare/src/regenerate.rs",
       "owner": "compiled-judge-runtime",
       "surface": "product",
@@ -8431,6 +8456,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-companion.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/cache-prepare/src/sparse.rs"
         }
       ],
       "verification": {
@@ -8443,6 +8472,10 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
+          },
+          {
+            "path": "tools/compiled-judge-runtime/cache-prepare/src/main.rs",
+            "operation": "verify.cache-prepare"
           }
         ]
       }

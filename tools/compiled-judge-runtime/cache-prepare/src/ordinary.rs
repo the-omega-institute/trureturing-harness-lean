@@ -172,7 +172,12 @@ fn obligations<K: Ord>(
         || (exists|status:T| #[trigger] first.ensures((),Ok::<(u8,T),E>((0u8,status)))
             && second.ensures(((0u8,status),),result)),
 ))]
-fn build_pair<T, E, F: FnOnce() -> Result<(u8, T), E>, G: FnOnce((u8, T)) -> Result<(u8, T), E>>(
+pub(crate) fn build_pair<
+    T,
+    E,
+    F: FnOnce() -> Result<(u8, T), E>,
+    G: FnOnce((u8, T)) -> Result<(u8, T), E>,
+>(
     first: F,
     second: G,
 ) -> Result<(u8, T), E> {
@@ -188,7 +193,7 @@ fn build_pair<T, E, F: FnOnce() -> Result<(u8, T), E>, G: FnOnce((u8, T)) -> Res
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (producer_is_absolute && producer_is_file),
 ))]
-fn reader(producer_is_absolute: bool, producer_is_file: bool) -> bool {
+pub(crate) fn reader(producer_is_absolute: bool, producer_is_file: bool) -> bool {
     producer_is_absolute && producer_is_file
 }
 
@@ -213,16 +218,14 @@ fn advance(code: u8) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{child, requested, run};
 #[cfg(all(test, not(verus_keep_ghost)))]
 use native::{manifest, programs};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::*;
-    use crate::workspace::native::{
-        command, exit_status, inherit_guard, run_driver, Result, CACHE_LAUNCHER,
-    };
+    use crate::workspace::native::{command, exit_status, inherit_guard, Result, CACHE_LAUNCHER};
     use std::collections::BTreeMap;
     use std::env;
     use std::ffi::OsStr;
@@ -238,11 +241,6 @@ mod native {
         "leanInspectorInterface/LeanInformationAuditInterface",
         "reg/Reg",
     ];
-    const TOOLS: [&str; 3] = [
-        "leanInspector/inputDiscovery",
-        "leanInspector/reportInspector",
-        "leanInspector/reportWorkspace",
-    ];
 
     pub(super) fn programs(request: Option<&str>) -> Result<Vec<String>> {
         let names = match request {
@@ -253,7 +251,8 @@ mod native {
         if !names.iter().all(|s| target(s.as_bytes())) {
             return Err("invalid preparation targets".into());
         }
-        let [discover, inspect, workspace] = TOOLS.map(String::from);
+        let [discover, inspect, workspace] =
+            crate::sparse::PROGRAMS.map(|(name, _)| name.to_owned());
         Ok(targets(names, (discover, inspect, workspace))
             .into_iter()
             .collect())
@@ -301,7 +300,7 @@ mod native {
         Ok(format!("[{}]", names.join(", ")))
     }
 
-    fn child(driver: &Command, root: &Path, guard: &File, program: &str) -> Command {
+    pub(crate) fn child(driver: &Command, root: &Path, guard: &File, program: &str) -> Command {
         let mut cmd = command(program);
         cmd.current_dir(root);
         for (key, value) in driver.get_envs() {
@@ -315,6 +314,16 @@ mod native {
         cmd
     }
 
+    pub(crate) fn requested() -> Result<Vec<String>> {
+        let request = env::var_os("STRATALINT_LEAN_BUILD_TARGETS");
+        programs(
+            request
+                .as_deref()
+                .map(|s| s.to_str().ok_or("invalid preparation targets"))
+                .transpose()?,
+        )
+    }
+
     fn compile(
         root: &Path,
         logs: &Path,
@@ -323,13 +332,7 @@ mod native {
         producer: &Path,
         modules: &BTreeMap<String, String>,
     ) -> Result<u8> {
-        let request = env::var_os("STRATALINT_LEAN_BUILD_TARGETS");
-        let names = programs(
-            request
-                .as_deref()
-                .map(|s| s.to_str().ok_or("invalid preparation targets"))
-                .transpose()?,
-        )?;
+        let names = requested()?;
         if !reader(
             producer.is_absolute(),
             producer.is_absolute() && producer.is_file(),
@@ -394,6 +397,8 @@ mod native {
         driver: &mut Command,
         guard: &File,
         producer: &Path,
+        regenerate: bool,
+        profile: crate::cache_profile::Profile,
     ) -> Result<u8> {
         let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
         let plan = env::var_os("LEAN_CACHE_SPARSE_PLAN").unwrap_or_default();
@@ -412,7 +417,7 @@ mod native {
             _ => {}
         }
         let selection = crate::inventory::load_inputs(root, true)?;
-        if normal {
+        let targets = if normal {
             let code = compile(
                 root,
                 &directory,
@@ -424,9 +429,41 @@ mod native {
             if !advance(code) {
                 return Ok(code);
             }
+            vec![":moduleReports".to_owned()]
+        } else {
+            match crate::sparse::prepare(
+                root, &directory, driver, guard, producer, &plan, regenerate,
+            )? {
+                crate::sparse::Outcome::Finished(code) => return Ok(code),
+                crate::sparse::Outcome::Reports(targets) => targets,
+            }
+        };
+        let activity = directory.join("native-work.jsonl");
+        let phases = directory.join("native-phases.jsonl");
+        fs::write(&activity, "")?;
+        fs::write(&phases, "")?;
+        let lake = env::var_os("LAKE_BIN")
+            .filter(|s| !s.is_empty())
+            .or_else(|| crate::sparse::which(root, "lake").map(Into::into))
+            .ok_or("an installed Lake toolchain is required (LAKE_BIN)")?;
+        driver
+            .env("STRATALINT_INSPECTOR_ACTIVITY", activity)
+            .env("STRATALINT_INSPECTOR_PHASES", phases)
+            .arg(lake)
+            .args(["--log-level=error", "-d"])
+            .arg(root.join("tools/lean-inspector-reg"))
+            .arg("build")
+            .args(targets);
+        inherit_guard(driver, guard);
+        let code = crate::sparse::phase(&directory, "report", driver, false)?;
+        if !advance(code) {
+            return Ok(code);
         }
-        driver.env("TRURETURING_PREPARE_LOGS", directory);
-        Ok(run_driver(driver, "python3", guard))
+        if let Err(error) = crate::build_work::record(root, &directory, &work) {
+            eprintln!("{} {error}", crate::work_policy::diagnostic(profile));
+            return Ok(2);
+        }
+        Ok(0)
     }
 }
 

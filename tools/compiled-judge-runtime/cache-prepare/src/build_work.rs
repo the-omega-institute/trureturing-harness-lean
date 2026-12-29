@@ -24,7 +24,7 @@ mod native {
     use serde_json::Value;
     use std::collections::{BTreeMap, HashSet};
     use std::env;
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsStr;
     use std::fs;
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -228,11 +228,7 @@ mod native {
         Ok(Value::Object(result))
     }
 
-    pub fn record(args: &[OsString]) -> Result<()> {
-        let [root, logs, destination] = args else {
-            return Err("expected ROOT LOGS DESTINATION".into());
-        };
-        let logs = Path::new(logs);
+    pub fn record(root: &Path, logs: &Path, destination: &Path) -> Result<()> {
         match observations(logs) {
             Ok(report) => println!("LEAN_INSPECTOR_TIMING {report}"),
             Err(_) => println!("LEAN_INSPECTOR_TIMING_UNAVAILABLE"),
@@ -247,7 +243,6 @@ mod native {
         let id = quoted(&env::var_os("GITHUB_RUN_ID").unwrap_or_default());
         let attempt = quoted(&env::var_os("GITHUB_RUN_ATTEMPT").unwrap_or_default());
         let repository = quoted(root.as_os_str());
-        let destination = Path::new(destination);
         let dir = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -302,7 +297,6 @@ mod native {
             let root = tmp.path();
             let dest = root.join("state/work.json");
             let work = root.join("native-work.jsonl");
-            let args = [root.into(), root.into(), dest.clone().into()];
             for invalid in [
                 r#"{"kind":"extract","count":true}"#,
                 r#"{"kind":"aggregate","count":-1}"#,
@@ -312,11 +306,11 @@ mod native {
                 "not JSON",
             ] {
                 fs::write(&work, invalid)?;
-                assert!(record(&args).is_err());
+                assert!(record(root, root, &dest).is_err());
                 assert!(!dest.exists());
             }
             fs::write(&work, r#"{"kind":"extract","count":0}"#)?;
-            record(&args)?;
+            record(root, root, &dest)?;
             let read = || -> Result<Value> { Ok(serde_json::from_slice(&fs::read(&dest)?)?) };
             assert_eq!(read()?["report"], Value::Null);
             fs::write(root.join("programs.exit.log"), "0\n")?;
@@ -326,7 +320,7 @@ mod native {
             )?;
             fs::write(root.join("programs.stderr.log"), "")?;
             fs::write(&work, r#"{"kind":"aggregate","count":7}"#)?;
-            record(&args)?;
+            record(root, root, &dest)?;
             let value = read()?;
             assert_eq!(value["report"], 7);
             assert_eq!(value["programs"], 0);

@@ -4,22 +4,10 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (matches && executable && imports == 1
-        && regeneration.0 == 1 && regeneration.1 == 0
-        && recording.0 == 1 && recording.1 == 0),
+    ok == (selected && inputs == 0o644 && driver == 0o755 && runtime == 0o755),
 ))]
-fn layout(
-    matches: bool,
-    executable: bool,
-    imports: usize,
-    regeneration: (usize, usize),
-    recording: (usize, usize),
-) -> bool {
-    matches
-        && executable
-        && imports == 1
-        && matches!(regeneration, (1, 0))
-        && matches!(recording, (1, 0))
+fn layout(selected: bool, inputs: u32, driver: u32, runtime: u32) -> bool {
+    selected && inputs == 0o644 && driver == 0o755 && runtime == 0o755
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -37,70 +25,6 @@ mod release {
     const WORK: &str = "tools/lean-inspector/cache_build_work_inputs.py";
     const PREPARE: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const OLD_DRIVER: &str = "tools/lean-inspector/cache_prepare_native.py";
-    const CALL: &str = "        # A released preparer can coexist with an earlier registered native.py in the host.\n        regeneration_driver = os.environ.get('STRATALINT_LEAN_REGENERATION_DRIVER') or 'tools/lean-inspector/native.py'\n        command.extend([sys.executable, '-B', regeneration_driver, 'regenerate', str(ROOT)])\n";
-    const DIRECT: &str = "        command.extend([os.environ['STRATALINT_LEAN_REGENERATION_DRIVER'], 'regenerate', str(ROOT)])\n";
-
-    const IMPORT: &str = "import build_work\n";
-    const PYTHON: &str = "    build_work.record(ROOT, logs, work_file, 'programs', 'report')\n";
-    const OPTIONAL: &str = "    recorder = os.environ.get('TRURETURING_BUILD_WORK_RECORDER')
-    phases = ('programs', 'report')
-    if recorder:
-        build_work.observations(logs, phases)
-        subprocess.run([recorder, 'record-build-work', ROOT, logs, work_file, *phases], check=True)
-    else:
-        build_work.record(ROOT, logs, work_file, *phases)
-";
-    const RECORD: &str = "    subprocess.run([os.environ['TRURETURING_BUILD_WORK_RECORDER'], 'record-build-work', ROOT, logs, work_file], check=True)\n";
-
-    fn bind(source: &str, profile: Profile, matches: bool, executable: bool) -> Result<String> {
-        let previous = match profile {
-            Profile::Work => OPTIONAL,
-            Profile::Prepare => PYTHON,
-        };
-        // The two authenticated inputs differ in how they recorded the same
-        // phases. Leave the shared snapshot used by other commands intact.
-        let calls =
-            |old: &str, new: &str| (source.matches(old).count(), source.matches(new).count());
-        if !super::layout(
-            matches,
-            executable,
-            source.matches(IMPORT).count(),
-            calls(CALL, DIRECT),
-            calls(previous, RECORD),
-        ) {
-            return Err("unexpected cache preparation layout".into());
-        }
-        let caller = source
-            .replacen(CALL, DIRECT, 1)
-            .replacen(IMPORT, "", 1)
-            .replacen(previous, RECORD, 1);
-        if caller.contains("build_work.") {
-            return Err("unexpected remaining work recorder".into());
-        }
-        Ok(caller)
-    }
-
-    // Keep the authenticated sparse and prebuilt paths. The launcher now
-    // owns the log directory, clear-before-selection and ordinary compilation.
-    // The shared build_inputs.py remains untouched for other commands.
-    fn phases(caller: &str) -> Result<String> {
-        let mut text = caller.to_owned();
-        for (start,end,replacement) in [
-            ("def prepare(roots,", "    out = directory / 'programs.stdout.log'",
-                "def prepare(roots, directory):\n    commands = [['bash', 'tools/scripts/worktree/lean-cache-run.sh', '--build-report-scope', roots]]\n"),
-            ("    work_file.unlink(", "    targets = [':moduleReports']", ""),
-            ("    else:\n        prepare('', logs)", "    activity = logs /", ""),
-            ("def compile_scope(", "    parser.add_argument('--regenerate'",
-                "def main():\n    parser = argparse.ArgumentParser(description=__doc__)\n    parser.add_argument('action', choices=['prepare-cache'])\n"),
-            ("    if args.action == 'compile-scope-with-writer':", "if __name__ == '__main__':",
-                "    prepare_cache(Path(os.environ['TRURETURING_PREPARE_LOGS']), args.regenerate)\n\n\n"),
-        ] {
-            let (prefix, rest) = text.split_once(start).ok_or("missing preparation section")?;
-            let suffix = rest.find(end).ok_or("incomplete preparation section")?;
-            text = format!("{prefix}{replacement}{}", &rest[suffix..]);
-        }
-        Ok(text.replace("import tempfile\n", ""))
-    }
 
     pub(crate) fn assemble(
         issued: &Path,
@@ -146,12 +70,15 @@ mod release {
                 .remove(OLD_DRIVER)
                 .ok_or("missing regeneration source")?;
             let (_, runtime_mode) = files.remove(RUNTIME).ok_or("missing original launcher")?;
-            let data = phases(&bind(
-                std::str::from_utf8(&caller)?,
-                profile,
-                selection == Some(profile),
-                old_mode == 0o755 && runtime_mode == 0o755,
-            )?)?;
+            if !super::layout(selection == Some(profile), mode, old_mode, runtime_mode) {
+                return Err("unexpected cache preparation layout".into());
+            }
+            // Bind callbacks to the selected, immutable input set without
+            // installing or rewriting either retired Python driver.
+            let data = format!(
+                "{{\"profile\":\"from.{version}\",\"inputs_sha256\":\"{:x}\"}}\n",
+                Sha256::digest(caller)
+            );
             let (metadata, _) = files
                 .get_mut("provenance.json")
                 .ok_or("missing provenance")?;
@@ -185,34 +112,11 @@ mod release {
     }
 
     #[test]
-    fn both_profiles_require_one_regeneration_and_one_recording_call() -> Result<()> {
-        let sparse = "sys.executable, '-B', 'tools/lean-inspector/native.py', 'prepare'";
-        for (profile, previous, wrong) in [
-            (Profile::Work, OPTIONAL, PYTHON),
-            (Profile::Prepare, PYTHON, OPTIONAL),
-        ] {
-            let source = format!("{IMPORT}{sparse}\n{CALL}{previous}");
-            assert_eq!(
-                bind(&source, profile, true, true)?,
-                format!("{sparse}\n{DIRECT}{RECORD}")
-            );
-            for text in [
-                source.replace(CALL, ""),
-                source.replace(previous, ""),
-                source.replace(previous, wrong),
-                source.replace(IMPORT, ""),
-                format!("{source}{IMPORT}"),
-                format!("{source}{CALL}"),
-                format!("{source}{previous}"),
-                format!("{source}{wrong}"),
-                format!("{source}{DIRECT}"),
-                format!("{source}{RECORD}"),
-            ] {
-                assert!(bind(&text, profile, true, true).is_err());
-            }
-            assert!(bind(&source, profile, false, true).is_err());
-            assert!(bind(&source, profile, true, false).is_err());
-        }
-        Ok(())
+    fn issuer_checks_the_selection_and_each_original_mode() {
+        assert!(super::layout(true, 0o644, 0o755, 0o755));
+        assert!(!super::layout(false, 0o644, 0o755, 0o755));
+        assert!(!super::layout(true, 0o755, 0o755, 0o755));
+        assert!(!super::layout(true, 0o644, 0o644, 0o755));
+        assert!(!super::layout(true, 0o644, 0o755, 0o644));
     }
 }

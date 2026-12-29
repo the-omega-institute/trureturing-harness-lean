@@ -7,13 +7,13 @@ use crate::byte_match::same_bytes;
 use crate::cache_profile::Profile;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(label => ensures
-    (label == "lean-report build:") <==> (profile == Some(Profile::Prepare)),
-    (label == "LEAN_BUILD_WORK_UNKNOWN") <==> (profile != Some(Profile::Prepare)),
+    (label == "lean-report build:") <==> (profile == Profile::Prepare),
+    (label == "LEAN_BUILD_WORK_UNKNOWN") <==> (profile != Profile::Prepare),
 ))]
-pub(crate) fn diagnostic(profile: Option<Profile>) -> &'static str {
+pub(crate) fn diagnostic(profile: Profile) -> &'static str {
     match profile {
-        Some(Profile::Prepare) => "lean-report build:",
-        _ => "LEAN_BUILD_WORK_UNKNOWN",
+        Profile::Prepare => "lean-report build:",
+        Profile::Work => "LEAN_BUILD_WORK_UNKNOWN",
     }
 }
 

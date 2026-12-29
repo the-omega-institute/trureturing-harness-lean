@@ -1302,6 +1302,9 @@ mod controls {
             assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
             // Retry in the same checkout, without discarding partial inputs.
             fs::write(lake.join("partial"), "untouched").unwrap();
+            let mathlib = lake.join("packages/mathlib");
+            fs::create_dir_all(mathlib.join("Mathlib")).unwrap();
+            fs::write(mathlib.join("Mathlib/Partial.lean"), "").unwrap();
             let recovered = launch(lane)
                 .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
                 .output()
@@ -1312,6 +1315,11 @@ mod controls {
                 serde_json::from_slice(line.strip_prefix(b"LEAN_CACHE ").unwrap()).unwrap();
             assert_eq!(receipt["status"], "fetched");
             assert_eq!(receipt["method"], "cache-get");
+            assert_eq!(receipt["mathlib_missing_olean_files"], 1);
+            assert_eq!(
+                receipt["mathlib_missing_olean_samples"],
+                json!(["Mathlib/Partial"])
+            );
             assert_eq!(receipt["clonefile_attempts"], 0);
             assert_eq!(receipt["donor"], serde_json::Value::Null);
             assert_eq!(receipt["cold_build_consent"], true);

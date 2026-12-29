@@ -1,8 +1,10 @@
-//! Lake admission for the Report shard writer.
+//! Lake admission for Actions dependency preparation and the Report shard writer.
 mod admission;
 mod archive;
 mod cache;
 mod command;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use cache::ci::ensure;
 mod dependencies;
 mod guard;
 mod pins;

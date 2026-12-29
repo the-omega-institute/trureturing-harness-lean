@@ -2,6 +2,8 @@
 
 mod interrupt;
 mod lake;
+#[path = "../../shared/maintenance.rs"]
+mod maintenance;
 mod workspace;
 
 #[cfg(verus_keep_ghost)]
@@ -524,6 +526,13 @@ fn main() -> std::process::ExitCode {
         native::proxy(&invoked, &args)
     } else {
         match args.as_slice() {
+            [flag, root, entry]
+                if flag == "--host-root"
+                    && host_argument(root.as_bytes())
+                    && entry == "ensure-cache" =>
+            {
+                return lake::ensure(std::path::Path::new(root)).into();
+            }
             [flag, root, entry, args @ ..]
                 if flag == "--host-root"
                     && host_argument(root.as_bytes())
@@ -532,7 +541,7 @@ fn main() -> std::process::ExitCode {
                 native::run(root, args)
             }
             _ => {
-                eprintln!("Usage: trureturing-report-worker --host-root HOST report-worker prepare | run SCRIPT [ARGS...]");
+                eprintln!("Usage: trureturing-report-worker --host-root HOST (ensure-cache | report-worker prepare | report-worker run SCRIPT [ARGS...])");
                 return 2.into();
             }
         }

@@ -10,8 +10,10 @@ use serde_json::Value;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+pub(super) mod ci;
 mod ensure;
 mod fetch;
+mod observation;
 mod prepared;
 
 #[cfg(not(verus_keep_ghost))]
@@ -231,38 +233,98 @@ pub(super) enum Stamp {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[derive(PartialEq)]
+enum StampFile {
+    Absent,
+    Other(u64, u64, FileType),
+    Regular(u64, u64, Vec<u8>),
+    Unreadable(u64, u64, i64, i64, u64, String),
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl StampFile {
+    // Never follow an exchanged name or wait for a FIFO writer. Classify
+    // the very same bytes used to authorize in-place repair.
+    fn read(lake: &Path) -> io::Result<Self> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let path = lake.join(FILE);
+        let observed = match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::Absent),
+            other => other?,
+        };
+        if !observed.is_file() {
+            return Ok(Self::Other(
+                observed.dev(),
+                observed.ino(),
+                observed.file_type(),
+            ));
+        }
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(Self::Unreadable(
+                    observed.dev(),
+                    observed.ino(),
+                    observed.ctime(),
+                    observed.ctime_nsec(),
+                    observed.len(),
+                    e.to_string(),
+                ))
+            }
+            result => result?,
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || (observed.dev(), observed.ino()) != (meta.dev(), meta.ino()) {
+            return Err(io::Error::other(
+                "cache producer stamp changed while opening",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Self::Regular(meta.dev(), meta.ino(), bytes))
+    }
+
+    fn classify(&self, revision: &str) -> Stamp {
+        let bytes = match self {
+            Self::Absent => return Stamp::Missing,
+            Self::Other(..) => {
+                return Stamp::Corrupt("cache producer stamp is not a regular file".into())
+            }
+            Self::Unreadable(_, _, _, _, _, reason) => {
+                return Stamp::Corrupt(format!("cache producer stamp is unreadable: {reason}"))
+            }
+            Self::Regular(_, _, bytes) => bytes,
+        };
+        let value = match serde_json::from_slice::<Value>(bytes) {
+            Ok(value) => value,
+            Err(e) => return Stamp::Corrupt(format!("cache producer stamp is unreadable: {e}")),
+        };
+        if value["schema"] != SCHEMA
+            || !value["mathlib_revision"]
+                .as_str()
+                .is_some_and(pins::revision)
+            || !value["os"].is_string()
+            || !value["arch"].is_string()
+        {
+            return Stamp::Corrupt("cache producer stamp has an unknown or invalid schema".into());
+        }
+        if value["mathlib_revision"] != revision || value["os"] != OS || value["arch"] != ARCH {
+            Stamp::Mismatch
+        } else {
+            Stamp::Match
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn stamp(lake: &Path, revision: &str) -> Stamp {
-    let path = lake.join(FILE);
-    match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() => (),
-        Ok(_) => return Stamp::Corrupt("cache producer stamp is not a regular file".into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Stamp::Missing,
-        Err(error) => {
-            return Stamp::Corrupt(format!("cache producer stamp is unreadable: {error}"))
-        }
-    }
-    let document = fs::read(path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string()));
-    let value = match document {
-        Ok(value) => value,
-        Err(reason) => {
-            return Stamp::Corrupt(format!("cache producer stamp is unreadable: {reason}"))
-        }
-    };
-    if value["schema"] != SCHEMA
-        || !value["mathlib_revision"]
-            .as_str()
-            .is_some_and(pins::revision)
-        || !value["os"].is_string()
-        || !value["arch"].is_string()
-    {
-        return Stamp::Corrupt("cache producer stamp has an unknown or invalid schema".into());
-    }
-    if value["mathlib_revision"] != revision || value["os"] != OS || value["arch"] != ARCH {
-        Stamp::Mismatch
-    } else {
-        Stamp::Match
+    match StampFile::read(lake) {
+        Ok(file) => file.classify(revision),
+        Err(e) => Stamp::Corrupt(format!("cache producer stamp is unreadable: {e}")),
     }
 }
 

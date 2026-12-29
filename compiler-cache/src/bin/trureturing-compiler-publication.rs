@@ -140,6 +140,8 @@ mod compiler_selection;
 mod compiler_workers;
 #[path = "../compiler_writer.rs"]
 mod compiler_writer;
+#[path = "../../../tools/shared/maintenance.rs"]
+mod maintenance;
 #[path = "../../../tools/shared/scoped_install.rs"]
 mod scoped_install;
 

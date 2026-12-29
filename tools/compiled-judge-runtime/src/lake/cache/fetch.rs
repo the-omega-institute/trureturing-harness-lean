@@ -43,8 +43,12 @@ pub(in crate::lake) struct Failure {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn publish(lake: &Path, revision: &str) -> Result<()> {
-    fs::create_dir_all(lake)?;
+fn publish(lake: &Path, revision: &str, expected: Option<&ci::Partition>) -> Result<()> {
+    if let Some(partition) = expected {
+        partition.check(lake)?;
+    } else {
+        fs::create_dir_all(lake)?;
+    }
     let mut staged = tempfile::Builder::new()
         .prefix(".stratalint-lean-cache-stamp.")
         .suffix(".tmp")
@@ -67,15 +71,22 @@ fn publish(lake: &Path, revision: &str) -> Result<()> {
         },
     )?;
     staged.write_all(b"\n")?;
-    staged
-        .persist_noclobber(lake.join(FILE))
-        .map_err(|e| e.error)?;
+    let path = lake.join(FILE);
+    if let Some(partition) = expected {
+        partition.check(lake)?;
+    }
+    if expected.is_some_and(|p| p.repair_file()) {
+        staged.persist(path).map_err(|e| e.error)?;
+    } else {
+        staged.persist_noclobber(path).map_err(|e| e.error)?;
+    }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn produce(
+pub(super) fn produce(
     lake: &Path,
+    expected: Option<&ci::Partition>,
     revision: &str,
     invoke: impl FnOnce() -> Result<Output>,
 ) -> std::result::Result<Inventory, (FetchFailure, String)> {
@@ -98,8 +109,13 @@ fn produce(
     if let Some(message) = private_directory_error(lake) {
         return Err((Directory, message.into()));
     }
+    if let Some(partition) = expected {
+        partition
+            .after_fetch(lake)
+            .map_err(|e| (Directory, e.to_string()))?;
+    }
     let result = inventory(lake);
-    publish(lake, revision).map_err(|e| {
+    publish(lake, revision, expected).map_err(|e| {
         (
             Publication,
             format!("cache producer stamp publication failed: {e}"),
@@ -142,7 +158,7 @@ impl Admission {
                 safe_to_continue: false,
             });
         }
-        produce(lake, &self.pins.mathlib, invoke).map_err(|(stage, reason)| {
+        produce(lake, None, &self.pins.mathlib, invoke).map_err(|(stage, reason)| {
             // A producer can create a directory even on failure. A competing
             // stamp or failed publication is never permission to use or erase it.
             let own_directory = match lake.symlink_metadata() {
@@ -166,7 +182,7 @@ fn publication_never_overwrites_a_stamp_created_during_fetch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join(FILE);
     fs::write(&path, b"external")?;
-    assert!(publish(dir.path(), &"a".repeat(40)).is_err());
+    assert!(publish(dir.path(), &"a".repeat(40), None).is_err());
     assert_eq!(fs::read(path)?, b"external");
     Ok(())
 }

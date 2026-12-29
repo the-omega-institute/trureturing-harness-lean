@@ -1,0 +1,562 @@
+//! Actions checks dependency completeness without launching a Report shard.
+use super::Stamp;
+use crate::lake::policy::FetchFailure;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(not(verus_keep_ghost), derive(PartialEq))]
+enum Plan {
+    Present,
+    InPlace,
+    Fresh,
+    Replace,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(plan => ensures
+    (plan == Plan::Present) <==> (exists && *stamp == Stamp::Match),
+    (plan == Plan::InPlace) <==> (exists && (*stamp == Stamp::Missing || stamp is Corrupt)),
+    (plan == Plan::Fresh) <==> !exists,
+    (plan == Plan::Replace) <==> (exists && *stamp == Stamp::Mismatch),
+))]
+fn plan(exists: bool, stamp: &Stamp) -> Plan {
+    if !exists {
+        return Plan::Fresh;
+    }
+    match stamp {
+        Stamp::Match => Plan::Present,
+        Stamp::Missing | Stamp::Corrupt(_) => Plan::InPlace,
+        Stamp::Mismatch => Plan::Replace,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed == (private && unchanged && !interrupted &&
+        (failure == FetchFailure::Command || (existing && failure == FetchFailure::Publication)))
+))]
+fn degraded(
+    failure: FetchFailure,
+    existing: bool,
+    private: bool,
+    unchanged: bool,
+    interrupted: bool,
+) -> bool {
+    private
+        && unchanged
+        && !interrupted
+        && match failure {
+            FetchFailure::Command => true,
+            FetchFailure::Publication => existing,
+            FetchFailure::Directory => false,
+        }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (absolute && file && mode & 0o111u32 != 0)
+))]
+fn executable(absolute: bool, file: bool, mode: u32) -> bool {
+    absolute && file && mode & 0o111 != 0
+}
+
+enum ArchiveCheck {
+    Skip,
+    Age,
+    Cold,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route == ArchiveCheck::Age) <==> (*project == super::Warmth::Warm),
+    (route == ArchiveCheck::Cold) <==> (*project == super::Warmth::Cold && success &&
+        *action != Plan::InPlace && (*action != Plan::Present || clear)),
+))]
+fn archive_check(
+    project: &super::Warmth,
+    action: &Plan,
+    success: bool,
+    clear: bool,
+) -> ArchiveCheck {
+    match project {
+        super::Warmth::Warm => ArchiveCheck::Age,
+        super::Warmth::Cold
+            if success
+                && !matches!(action, Plan::InPlace)
+                && (!matches!(action, Plan::Present) || clear) =>
+        {
+            ArchiveCheck::Cold
+        }
+        _ => ArchiveCheck::Skip,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(remove => ensures
+    remove <==> (created && same_directory && stamp_absent)
+))]
+fn cleanup(created: bool, same_directory: bool, stamp_absent: bool) -> bool {
+    created && same_directory && stamp_absent
+}
+
+enum AdmissionStep {
+    PinError,
+    NeedFull,
+    Resolve,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(step => ensures
+    (step == AdmissionStep::PinError) <==> !pins,
+    (step == AdmissionStep::NeedFull) <==> (pins && !full),
+    (step == AdmissionStep::Resolve) <==> (pins && full),
+))]
+fn preflight(pins: bool, full: bool) -> AdmissionStep {
+    if !pins {
+        AdmissionStep::PinError
+    } else if !full {
+        AdmissionStep::NeedFull
+    } else {
+        AdmissionStep::Resolve
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    signal.is_some() ==> code == signal.unwrap(),
+    signal.is_none() ==> code == (if success {0u8} else {2u8}),
+))]
+fn exit_code(success: bool, signal: Option<u8>) -> u8 {
+    match signal {
+        Some(code) => code,
+        None if success => 0,
+        None => 2,
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::ensure;
+#[cfg(not(verus_keep_ghost))]
+pub(super) use native::Partition;
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use super::super::*;
+    use super::{
+        archive_check, cleanup, degraded, executable, exit_code, plan, preflight, AdmissionStep,
+        ArchiveCheck, Plan,
+    };
+    use admission::{Admission, Failure};
+    use archive::Attempt;
+    use observation::Journal;
+    use receipt::Receipt;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::time::SystemTime;
+
+    // Keep the original inode open until the producer and cleanup settle.
+    // The checkout guard serializes cooperative writers. No path check is
+    // an atomic compare-and-swap against unrelated native filesystem writers.
+    pub(in crate::lake::cache) struct Partition {
+        directory: File,
+        stamp: StampFile,
+        created: bool,
+    }
+
+    impl Partition {
+        fn open(lake: &Path, created: bool) -> Result<Self> {
+            let directory = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(lake)?;
+            let stamp = StampFile::read(lake)?;
+            let initial = Self {
+                directory,
+                stamp,
+                created,
+            };
+            if !initial.same_directory(lake) {
+                return Err("Lake partition changed while opening".into());
+            }
+            Ok(initial)
+        }
+
+        fn same_directory(&self, lake: &Path) -> bool {
+            let Ok(original) = self.directory.metadata() else {
+                return false;
+            };
+            lake.symlink_metadata().is_ok_and(|now| {
+                now.is_dir() && (original.dev(), original.ino()) == (now.dev(), now.ino())
+            })
+        }
+
+        pub(in crate::lake::cache) fn check(&self, lake: &Path) -> Result<()> {
+            if !self.same_directory(lake) || StampFile::read(lake)? != self.stamp {
+                return Err("Lake partition or cache producer stamp changed".into());
+            }
+            Ok(())
+        }
+
+        pub(in crate::lake::cache) fn after_fetch(&self, lake: &Path) -> Result<()> {
+            self.check(lake)?;
+            // The empty directory reserved for cleanup is not producer output.
+            if self.created && fs::read_dir(lake)?.next().transpose()?.is_none() {
+                return Err("cache provisioning completed without creating .lake".into());
+            }
+            Ok(())
+        }
+
+        pub(in crate::lake::cache) fn repair_file(&self) -> bool {
+            matches!(
+                self.stamp,
+                StampFile::Regular(..) | StampFile::Unreadable(..)
+            )
+        }
+
+        fn remove(self, lake: &Path) -> Result<()> {
+            let holding = tempfile::Builder::new()
+                .prefix(".replaced-lake-")
+                .tempdir_in(lake.parent().unwrap())?;
+            self.check(lake)?;
+            let moved = holding.path().join("previous");
+            fs::rename(lake, &moved)?;
+            // Never let TempDir silently delete a different directory.
+            let holding = holding.keep();
+            if let Err(e) = self.check(&moved) {
+                return Err(format!("{e}; retained {}", moved.display()).into());
+            }
+            fs::remove_dir_all(&moved)?;
+            fs::remove_dir(holding)?;
+            Ok(())
+        }
+    }
+
+    // Only the three inspector manifests and Lake files come from the package.
+    // Root and Reg inputs always come from the actual checkout.
+    fn private_pins(root: &Path) -> Result<pins::Snapshot> {
+        let exe = env::current_exe()?;
+        let package = exe.parent().ok_or("missing runtime directory")?;
+        let stage = tempfile::Builder::new()
+            .prefix(".lean-build-")
+            .tempdir_in(root)?;
+        for name in RUNTIME_FILES.lines().filter(|name| {
+            name.starts_with("tools/lean-inspector")
+                && (name.ends_with("/lake-manifest.json")
+                    || name.ends_with("/lakefile.toml")
+                    || name.ends_with("/lakefile.lean"))
+        }) {
+            let path = Path::new(name);
+            let relative = path.strip_prefix("tools")?;
+            directories(package, path.parent().unwrap(), false)?;
+            require_file(&package.join(path))?;
+            directories(stage.path(), relative.parent().unwrap(), true)?;
+            fs::copy(package.join(path), stage.path().join(relative))?;
+        }
+        let config = reg_config(root)?;
+        let interfaces = interface_tools(&config)?;
+        let pin = "reg-workspace.toml";
+        let tool = "http:trureturing-reg-workspace";
+        install_tool(&config, pin, tool)?;
+        let owner = which(&config, pin, tool, "trureturing-reg-workspace")?;
+        let mut prepare = reg_command(&owner, root, stage.path(), &config, &interfaces);
+        reg::output(root, "trureturing-reg-workspace", &mut prepare)?;
+        pins::read_private(root, stage.path(), &interfaces)
+    }
+
+    fn resolve(root: &Path) -> std::result::Result<PathBuf, String> {
+        let mut attempts = Vec::new();
+        let usable = |path: &Path| {
+            path.metadata()
+                .is_ok_and(|m| executable(path.is_absolute(), m.is_file(), m.mode()))
+        };
+        match env::var_os("LAKE_BIN").filter(|s| !s.to_string_lossy().trim().is_empty()) {
+            None => attempts.push("LAKE_BIN is unset".into()),
+            Some(p) if usable(Path::new(&p)) => return Ok(p.into()),
+            Some(p) => attempts.push(format!(
+                "LAKE_BIN={} (not an absolute executable file)",
+                p.to_string_lossy()
+            )),
+        }
+        if let Some(path) = env::var_os("PATH").filter(|v| !v.is_empty()) {
+            for dir in env::split_paths(&path).filter(|d| !d.as_os_str().is_empty()) {
+                let p = root.join(dir).join("lake");
+                if usable(&p) {
+                    return Ok(p);
+                }
+                attempts.push(p.display().to_string());
+            }
+        } else {
+            attempts.push("PATH is unset or empty".into());
+        }
+        if let Some(home) = env::var_os("HOME").filter(|s| !s.to_string_lossy().trim().is_empty()) {
+            let p = root.join(home).join(".elan/bin/lake");
+            if usable(&p) {
+                return Ok(p);
+            }
+            attempts.push(p.display().to_string());
+        } else {
+            attempts.push("HOME is unset; cannot try $HOME/.elan/bin/lake".into());
+        }
+        Err(format!(
+            "lake executable could not be resolved; tried {}",
+            attempts.join("; ")
+        ))
+    }
+
+    // The issued archive fetcher explicitly skips Release seeds in Actions.
+    // Keep the same receipt without invoking the shared archive installer.
+    fn archive(root: &Path, project: &Warmth, action: &Plan, success: bool) -> Attempt {
+        let build = if matches!((action, project), (Plan::Present, Warmth::Cold)) {
+            match inspect(&root.join(".lake/build")) {
+                Ok(entry) => entry.is_none(),
+                Err(e) => return Attempt::skipped(format!("content root inspection failed: {e}")),
+            }
+        } else {
+            false
+        };
+        let check = match archive_check(project, action, success, build) {
+            ArchiveCheck::Cold => true,
+            ArchiveCheck::Age => match archive::expired(root, SystemTime::now()) {
+                Err(e) => return Attempt::skipped(format!("cache age unavailable: {e}")),
+                Ok(expired) => expired,
+            },
+            ArchiveCheck::Skip => false,
+        };
+        if check {
+            return archive::budget_failure()
+                .unwrap_or_else(|| Attempt::skipped("CI does not consume Release seeds"));
+        }
+        if *action == Plan::InPlace || !success {
+            return Attempt::not_attempted();
+        }
+        Attempt::skipped(match project {
+            Warmth::Cold => "content root already exists",
+            Warmth::Warm => "project olean state is warm",
+            Warmth::Failed(_) => "project olean state is probe_failed",
+        })
+    }
+
+    fn prepare(
+        admission: &Admission,
+        program: &Path,
+        journal: &Journal,
+    ) -> Result<(bool, Vec<u8>)> {
+        let root = admission.root();
+        let lake = admission.owned_lake()?;
+        let mut receipt = Receipt::new("failed", root, Some(&admission.pins.identity));
+        let mut reason = None;
+        let result = (|| -> Result<_> {
+            let exists = match inspect(lake)? {
+                None => false,
+                Some(kind) if kind.is_dir() => true,
+                Some(_) => {
+                    receipt.stamp_miss = Some("corrupt");
+                    return Err(".lake exists but is not a directory".into());
+                }
+            };
+            let revision = &admission.pins.mathlib;
+            let mut original = exists.then(|| Partition::open(lake, false)).transpose()?;
+            let current = original
+                .as_ref()
+                .map_or(Stamp::Missing, |p| p.stamp.classify(revision));
+            let action = plan(exists, &current);
+            receipt.stamp_miss = match &current {
+                Stamp::Match => None,
+                Stamp::Corrupt(_) => Some("corrupt"),
+                Stamp::Mismatch => Some("mismatch"),
+                Stamp::Missing => exists.then_some("missing"),
+            };
+            let mut project = Warmth::probe(&lake.join("build/lib/lean"));
+            let inventory = if action == Plan::Present {
+                receipt.status = "present";
+                inventory(lake)
+            } else {
+                let cause = match &current {
+                    Stamp::Missing if exists => Some("cache producer stamp is absent"),
+                    Stamp::Corrupt(why) => Some(why.as_str()),
+                    Stamp::Mismatch => {
+                        Some("cache producer stamp mathlib partition or platform does not match")
+                    }
+                    _ => None,
+                };
+                let explain = |message: &str| match cause {
+                    Some(prefix) => format!("{prefix}; {message}"),
+                    None => message.to_owned(),
+                };
+                if let Some(partition) = &original {
+                    if let Err(e) = admission.before_provision() {
+                        receipt.stamp_miss = None;
+                        return Err(e);
+                    }
+                    partition.check(lake)?;
+                }
+                if process::signal_exit().is_some() {
+                    return Err("Lake preparation interrupted".into());
+                }
+                if action == Plan::Replace {
+                    original.take().expect("stale directory").remove(lake)?;
+                    project = Warmth::Cold;
+                }
+                let existing = action == Plan::InPlace;
+                let partition = if let Some(directory) = original {
+                    receipt.method = "cache-get";
+                    directory
+                } else {
+                    fs::create_dir(lake)?;
+                    let created = Partition::open(lake, true)?;
+                    if created.stamp != StampFile::Absent {
+                        return Err("new Lake partition already contains a stamp".into());
+                    }
+                    created
+                };
+                let produced = fetch::produce(lake, Some(&partition), revision, || {
+                    let mut cmd = command(program);
+                    admission.protect(&mut cmd);
+                    journal.child(&mut cmd, root);
+                    cmd.current_dir(root)
+                        .args(["exe", "cache", "get"])
+                        .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY");
+                    Ok(process::run_for(
+                        &mut cmd,
+                        process::Check::Producer,
+                        dependencies::fetch_budget(),
+                    )?)
+                });
+                match produced {
+                    Ok(items) => {
+                        receipt.status = "fetched";
+                        receipt.method = "cache-get";
+                        reason = Some(explain(if existing {
+                            "ran the current-pin producer in place; the pin-identity stamp was published after the producer completed"
+                        } else {
+                            "used lake exe cache get"
+                        }));
+                        items
+                    }
+                    Err((stage, message)) => {
+                        if lake.is_symlink() {
+                            return Ok(Err(Failure::Symlink(admission.pins.identity.clone())));
+                        }
+                        let same = partition.same_directory(lake);
+                        let unchanged = same && partition.check(lake).is_ok();
+                        let failure = if existing {
+                            message
+                        } else {
+                            format!("cache fallback failed ({message})")
+                        };
+                        let message = explain(&failure);
+                        // Failure eligibility and cleanup are independent. Even
+                        // cancellation must clear this invocation's partial tree.
+                        if cleanup(
+                            partition.created,
+                            same,
+                            unchanged && partition.stamp == StampFile::Absent,
+                        ) {
+                            partition
+                                .remove(lake)
+                                .map_err(|e| format!("{message}; cleanup failed: {e}"))?;
+                        }
+                        if !degraded(
+                            stage,
+                            existing,
+                            same,
+                            unchanged,
+                            process::signal_exit().is_some(),
+                        ) {
+                            return Err(message.into());
+                        }
+                        receipt.status = "degraded";
+                        receipt.method = "cache-get";
+                        reason = Some(message);
+                        inventory(lake)
+                    }
+                }
+            };
+            let archive = archive(root, &project, &action, receipt.status != "degraded");
+            admission.retire_project(&mut project)?;
+            let state = State {
+                mathlib: Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean")),
+                project,
+            };
+            Ok(Ok((inventory, archive, state)))
+        })();
+        match result {
+            Ok(Ok(((count, samples), attempt, state))) => {
+                receipt.reason = reason.as_deref();
+                receipt.mathlib_missing_olean_files = count;
+                receipt.mathlib_missing_olean_samples = &samples;
+                receipt.state = Some(&state);
+                attempt.record(&mut receipt);
+                Ok((true, receipt.render()?))
+            }
+            Ok(Err(failure)) => Ok((false, failure.render(root)?)),
+            Err(error) => {
+                receipt.status = "failed";
+                let reason = error.to_string();
+                receipt.reason = Some(&reason);
+                Ok((false, receipt.render()?))
+            }
+        }
+    }
+
+    fn run(root: &Path, journal: &mut Journal) -> Result<u8> {
+        let pins = private_pins(root);
+        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+        let pins = match preflight(pins.is_ok(), full) {
+            AdmissionStep::PinError => {
+                let error = pins.err().expect("pin error");
+                let line = Failure::Pin(error.to_string()).render(root)?;
+                journal.receipt(&line, false);
+                io::stderr().write_all(&line)?;
+                return Ok(2);
+            }
+            AdmissionStep::NeedFull => {
+                eprintln!("ensure-cache requires explicit FULL_BUILD=1; use make lean LEAN_TARGETS for scoped builds");
+                return Ok(2);
+            }
+            AdmissionStep::Resolve => pins?,
+        };
+        let program = match resolve(root) {
+            Ok(path) => path,
+            Err(reason) => {
+                let mut line = Receipt::new("failed", root, Some(&pins.identity));
+                line.reason = Some(&reason);
+                let line = line.render()?;
+                journal.receipt(&line, false);
+                io::stderr().write_all(&line)?;
+                return Ok(2);
+            }
+        };
+        let admitted = admission::actions(root, pins);
+        let (success, line) = match &admitted {
+            Ok(guard) => prepare(guard, &program, journal)?,
+            Err(failure) => (false, failure.render(root)?),
+        };
+        drop(admitted);
+        journal.receipt(&line, success);
+        if success {
+            io::stdout().write_all(&line)?;
+            Ok(0)
+        } else {
+            io::stderr().write_all(&line)?;
+            Ok(2)
+        }
+    }
+
+    pub(crate) fn ensure(host: &Path) -> u8 {
+        let result = (|| -> Result<u8> {
+            if env::var_os("GITHUB_ACTIONS").as_deref() != Some(OsStr::new("true")) {
+                return Err("ensure-cache is an Actions command".into());
+            }
+            let root = host.canonicalize()?;
+            let scope = crate::interrupt::start(crate::interrupt::record)?;
+            let mut journal = Journal::start(&root);
+            let result = run(&root, &mut journal);
+            let signal = scope.finish();
+            let code = exit_code(matches!(&result, Ok(0)), signal);
+            journal.finish(code, signal.is_some());
+            if signal.is_some() {
+                eprintln!("LEAN_CACHE_INTERRUPTED exit={code}");
+                return Ok(code);
+            }
+            result.map(|_| code)
+        })();
+        result.unwrap_or_else(|e| {
+            eprintln!("LEAN_PRODUCER_FAILED {e}");
+            2
+        })
+    }
+}

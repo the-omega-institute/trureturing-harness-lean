@@ -299,7 +299,11 @@ impl Snapshot {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<Snapshot> {
+fn read_with(
+    root: &Path,
+    tools: &Path,
+    verify: impl FnOnce(Vec<u8>) -> Result<()>,
+) -> Result<Snapshot> {
     let toolchain = root.join("lean-toolchain");
     let manifest = root.join(MANIFEST);
     if !toolchain.is_file() || !manifest.is_file() {
@@ -327,14 +331,14 @@ fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<
 
     // Only the two downstream workspaces are conditional on a root Omega pin.
     // Their effective Omega entry is supplied separately by the workspace owner.
-    let host = root.join(HOST);
+    let host = tools.join(HOST.strip_prefix("tools/").unwrap());
     let host_text = optional_text(&host.join(MANIFEST))?.ok_or_else(|| missing(HOST))?;
     let omega = omega(&manifest, rows)?;
     let has_omega = omega.is_some();
     let host_text = required(HOST, Some(&host_text), host.join("lakefile.toml").is_file())?;
     agreement(rows, HOST, host_text, has_omega)?;
     for workspace in [INSPECTOR, INTERFACE] {
-        let dir = root.join(workspace);
+        let dir = tools.join(workspace.strip_prefix("tools/").unwrap());
         let content = optional_text(&dir.join(MANIFEST))?;
         if !has_omega {
             continue;
@@ -358,18 +362,32 @@ fn read_with(root: &Path, verify: impl FnOnce(Vec<u8>) -> Result<()>) -> Result<
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn read(root: &Path) -> Result<Snapshot> {
-    read_with(root, verify_snapshot)
+    read_private(root, &root.join("tools"), &[])
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn verify_snapshot(input: Vec<u8>) -> Result<()> {
-    let program = env::var_os("TRURETURING_REG_MANIFEST")
+pub(super) fn read_private(
+    root: &Path,
+    tools: &Path,
+    interfaces: &[(&str, PathBuf)],
+) -> Result<Snapshot> {
+    read_with(root, tools, |input| verify_snapshot(input, interfaces))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn verify_snapshot(input: Vec<u8>, interfaces: &[(&str, PathBuf)]) -> Result<()> {
+    const VERIFIER: &str = "TRURETURING_REG_MANIFEST";
+    let program = interfaces
+        .iter()
+        .find(|(name, _)| *name == VERIFIER)
+        .map(|(_, path)| path.as_os_str().to_owned())
+        .or_else(|| env::var_os(VERIFIER))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "trureturing-reg-manifest".into());
     let exe = env::current_exe()?;
     let package = exe.parent().ok_or("missing runtime directory")?;
     let managed = package.join("managed");
-    let mut cmd = Command::new(program);
+    let mut cmd = command(program);
     cmd.current_dir(if managed.is_dir() { &managed } else { package });
     let output = process::run(&mut cmd, process::Check::Manifest(&input)).map_err(|e| {
         invalid(format!(
@@ -620,7 +638,7 @@ pub(super) mod tests {
         fs::create_dir_all(root.join(".config/mise/conf.d"))?;
         fs::write(root.join(COMPONENT), "")?;
         fs::write(root.join(REG).join(MANIFEST), "{ }\n")?;
-        read_with(root, |input| {
+        read_with(root, &root.join("tools"), |input| {
             let snapshot: Value = serde_json::from_slice(&input)?;
             assert_eq!(
                 snapshot,
@@ -631,18 +649,23 @@ pub(super) mod tests {
             );
             Ok(())
         })?;
-        let err = read_with(root, |_| Err("REG-MANIFEST-TEST".into())).unwrap_err();
+        let err = read_with(root, &root.join("tools"), |_| {
+            Err("REG-MANIFEST-TEST".into())
+        })
+        .unwrap_err();
         assert_eq!(err.to_string(), "REG-MANIFEST-TEST");
         fs::remove_file(root.join(HOST).join(MANIFEST))?;
-        assert!(read_with(root, |_| Ok(()))
+        assert!(read_with(root, &root.join("tools"), |_| Ok(()))
             .unwrap_err()
             .to_string()
             .contains(HOST));
         fs::remove_file(root.join(REG).join(MANIFEST))?;
-        assert!(read_with(root, |_| panic!("unexpected verifier"))
-            .unwrap_err()
-            .to_string()
-            .starts_with("REG-MANIFEST-MISSING"));
+        assert!(
+            read_with(root, &root.join("tools"), |_| panic!("unexpected verifier"))
+                .unwrap_err()
+                .to_string()
+                .starts_with("REG-MANIFEST-MISSING")
+        );
         Ok(())
     }
 }

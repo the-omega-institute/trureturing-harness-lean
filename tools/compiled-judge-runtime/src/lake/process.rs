@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 pub(super) enum Check<'a> {
     Manifest(&'a [u8]),
     Workspace(&'a str),
+    Producer,
     Archive,
 }
 
@@ -39,6 +40,7 @@ impl Check<'_> {
     fn limit(&self) -> (usize, &'static str) {
         match self {
             Self::Manifest(_) => (64 * 1024, "process output exceeded 65536 bytes"),
+            Self::Producer => (64 * 1024 * 1024, "process output exceeded 67108864 bytes"),
             Self::Workspace(_) => (64 * 1024 * 1024, "Reg workspace output exceeds 64 MiB"),
             Self::Archive => (64 * 1024 * 1024, "process output exceeded 67108864 bytes"),
         }
@@ -153,6 +155,7 @@ fn stop_tree(root: i32) {
 pub(super) struct Validator {
     child: Child,
     reaped: bool,
+    grouped: bool,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -161,10 +164,21 @@ impl Validator {
         Self {
             child,
             reaped: false,
+            grouped: false,
         }
     }
 
     pub(super) fn status(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.grouped && !self.reaped {
+            return match group_exited(&self.child) {
+                Ok(false) => Ok(None),
+                Ok(true) => self.stop_group().map(Some),
+                Err(e) => {
+                    self.reaped = e.raw_os_error() == Some(libc::ECHILD);
+                    Err(e)
+                }
+            };
+        }
         let status = self.child.try_wait();
         self.reaped = match &status {
             Ok(exit) => exit.is_some(),
@@ -173,7 +187,16 @@ impl Validator {
         status
     }
 
+    fn stop_group(&mut self) -> io::Result<ExitStatus> {
+        let result = finish_group(&mut self.child);
+        self.reaped = true;
+        result
+    }
+
     pub(super) fn settle(&mut self) -> io::Result<()> {
+        if self.grouped && !self.reaped {
+            return self.stop_group().map(|_| ());
+        }
         if !self.reaped && self.status()?.is_none() {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             stop_tree(self.child.id() as i32);
@@ -258,14 +281,20 @@ pub(super) fn run_for(
     let (program, mut input, stdin) = match check {
         Check::Manifest(bytes) => ("Reg manifest verifier", bytes, Stdio::piped()),
         Check::Workspace(name) => (name, &[][..], Stdio::null()),
+        Check::Producer => ("lake", &[][..], Stdio::null()),
         Check::Archive => ("/bin/bash", &[][..], Stdio::inherit()),
     };
-    let child = cmd
-        .stdin(stdin)
+    cmd.stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let grouped = matches!(check, Check::Producer);
+    let child = if grouped {
+        spawn_group(cmd)?
+    } else {
+        cmd.spawn()?
+    };
     let mut validator = Validator::new(child);
+    validator.grouped = grouped;
     let mut deadline = budget.map(|duration| Instant::now() + duration);
     let mut settling = false;
     let mut stdin = validator.child.stdin.take().filter(|_| !input.is_empty());
@@ -279,6 +308,11 @@ pub(super) fn run_for(
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut failure = None;
     loop {
+        // A Lake descendant can outlive the leader and retain pipes or the
+        // checkout descriptor. Stop the group before reaping the leader.
+        if validator.grouped && !validator.reaped {
+            validator.status()?;
+        }
         let drained = pipes.iter().all(|p| p.fd < 0);
         // A completed verdict may already be available when the foreground
         // group is interrupted. The caller still owns the signal exit code.

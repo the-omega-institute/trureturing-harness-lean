@@ -253,6 +253,10 @@ mod controls {
                     ]
                     .contains(&name.as_str()));
                 }
+                if name == "trureturing-reg-manifest" && host.join(name).is_file() {
+                    println!("{}", host.join(name).display());
+                    return;
+                }
                 println!(
                     "{}",
                     PathBuf::from(env::var_os("FAKE_BIN").unwrap())
@@ -574,6 +578,12 @@ mod controls {
         if name != "make" {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
+        if name == "lake"
+            && env::var_os("GITHUB_ACTIONS").is_some()
+            && args == ["exe", "cache", "get"]
+        {
+            return mock_lake(&args);
+        }
         if env::var_os("BINDONLY_TEST").is_some() {
             return probe_child(name, &args);
         }
@@ -595,6 +605,11 @@ mod controls {
                     }
                     _ => panic!("unexpected git arguments {args:?}"),
                 }
+            }
+            "trureturing-reg-manifest" => {
+                let request: serde_json::Value = serde_json::from_reader(io::stdin()).unwrap();
+                assert_eq!(request["reg_lakefile"], "name='fixture'");
+                fs::write(host().join("verified"), "").unwrap();
             }
             "mise" => mock_mise(&args),
             "trureturing-reg-workspace" => mock_workspace(&args),
@@ -998,8 +1013,35 @@ mod controls {
         assert!(env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").is_none());
         if args == ["exe", "cache", "get"] {
             let lake = root.join(".lake");
+            if env::var_os("NO_FETCH").is_some() {
+                return;
+            }
             fs::create_dir_all(&lake).unwrap();
             fs::write(lake.join("fetched"), "own checkout").unwrap();
+            if env::var_os("CI_PAUSE").is_some() {
+                wait_for_release(&root);
+            }
+            if env::var_os("CI_ORPHAN").is_some() {
+                Command::new(env::current_exe().unwrap())
+                    .env("CI_DELAYED", "1")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                return;
+            }
+            if env::var_os("SWAP_TREE").is_some() {
+                fs::rename(&lake, root.join("original")).unwrap();
+                fs::create_dir(&lake).unwrap();
+                fs::write(lake.join("foreign"), "keep").unwrap();
+            }
+            if env::var_os("FIFO_STAMP").is_some() {
+                let path = lake.join(".stratalint-lean-cache-stamp.json");
+                fs::remove_file(&path).unwrap();
+                let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: NUL-terminated path in this fixture.
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            }
             if let Some(conflict) = env::var_os("CONFLICT_STAMP") {
                 fs::write(
                     lake.join(".stratalint-lean-cache-stamp.json"),
@@ -1124,33 +1166,8 @@ mod controls {
         result
     }
 
-    fn report_lake() {
+    fn lake_manifests(root: &Path, inputs: &Path) -> String {
         use serde_json::json;
-        let f = Fixture::worker();
-        symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
-        let root = &f.host;
-        let lock = writer_lock(root, root);
-        let launch = |tail: &[&str]| {
-            let mut call = f.launch(tail);
-            call.env("FULL_BUILD", "1")
-                .env("HOME", root)
-                .env("LAKE_EXIT", "0")
-                .env("TEST_WRITER", "1")
-                .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "forbidden")
-                .env_remove(CONFIG);
-            call
-        };
-        let invoke = || launch(WORK).output().unwrap();
-        Fixture::assert_run(
-            launch(WORK).env("CHECK_FORWARDING", "1").output().unwrap(),
-            0,
-            "",
-        );
-        let pin = root.join("lake-manifest.json");
-        fs::remove_file(&pin).unwrap();
-        Fixture::assert_run(invoke(), 2, "pin files are absent");
-        assert!(!lock.exists());
-
         let revision = "a".repeat(40);
         let git = json!({"name":"mathlib","type":"git","url":"https://example.invalid/git",
             "rev":revision,"inputRev":"v1","subDir":null,"configFile":"lakefile.toml",
@@ -1190,7 +1207,12 @@ mod controls {
                 ],
             ),
         ] {
-            let dir = root.join(space);
+            let dir = if space.starts_with("tools/") {
+                inputs
+            } else {
+                root
+            }
+            .join(space);
             fs::create_dir_all(&dir).unwrap();
             let mut packages = paths;
             packages.push(git.clone());
@@ -1199,6 +1221,344 @@ mod controls {
             fs::write(dir.join("lake-manifest.json"), manifest.to_string()).unwrap();
             fs::write(dir.join("lakefile.toml"), "name='fixture'").unwrap();
         }
+        revision
+    }
+
+    fn ci_ensure() {
+        let f = Fixture::report();
+        fs::remove_dir_all(f.package.join("managed")).unwrap();
+        let lake = f.host.join(".lake");
+        let log = f.host.join("logs/lean-cache-ensure.jsonl");
+        let events = || {
+            fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let invoke = || {
+            let mut call = f.runtime();
+            call.arg("ensure-cache")
+                .env("TRURETURING_MAINTENANCE_LOG_DIR", log.parent().unwrap())
+                .env("TRURETURING_MAINTENANCE_RUN_ID", "parent")
+                .env("GITHUB_ACTIONS", "true")
+                .env("HOME", &f.host)
+                .env("FULL_BUILD", "1");
+            call
+        };
+        let receipt = |output: Output, code: i32| {
+            let bytes = if code == 0 {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
+            let line = String::from_utf8_lossy(bytes);
+            assert_eq!(output.status.code(), Some(code), "{output:?}");
+            assert!(
+                if code == 0 {
+                    output.stderr.is_empty()
+                } else {
+                    output.stdout.is_empty()
+                },
+                "{output:?}"
+            );
+            serde_json::from_str::<serde_json::Value>(
+                line.strip_prefix("LEAN_CACHE ")
+                    .unwrap_or_else(|| panic!("{line}")),
+            )
+            .unwrap()
+        };
+        fs::remove_file(f.host.join("lake-manifest.json")).unwrap();
+        assert_eq!(
+            receipt(invoke().env_remove("FULL_BUILD").output().unwrap(), 2)["reason"],
+            "pin files are absent"
+        );
+        lake_manifests(&f.host, &f.package);
+        fs::rename(
+            f.bin.join("trureturing-reg-manifest"),
+            f.host.join("trureturing-reg-manifest"),
+        )
+        .unwrap();
+        let conf = f.host.join(".config/mise/conf.d");
+        fs::create_dir_all(&conf).unwrap();
+        fs::write(conf.join("reg-interface.toml"), "pin").unwrap();
+        Fixture::assert_run(
+            invoke().env_remove("FULL_BUILD").output().unwrap(),
+            2,
+            "requires explicit FULL_BUILD=1",
+        );
+        assert!(f.host.join("verified").exists());
+        let failure = receipt(invoke().output().unwrap(), 2);
+        assert!(failure["reason"]
+            .as_str()
+            .unwrap()
+            .contains("lake executable could not be resolved"));
+        symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
+        let guard = File::open(&f.host).unwrap();
+        guard.try_lock().unwrap();
+        assert_eq!(receipt(invoke().output().unwrap(), 2)["status"], "busy");
+        drop(guard);
+        assert!(!lake.exists());
+        symlink(&f.package, &lake).unwrap();
+        assert_eq!(receipt(invoke().output().unwrap(), 2)["status"], "refused");
+        fs::remove_file(&lake).unwrap();
+        let bounded = |mut child: process::Child| {
+            let stop = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() >= stop {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("CI preparation hung");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            child.wait_with_output().unwrap()
+        };
+        Fixture::assert_run(
+            invoke().env_remove("GITHUB_ACTIONS").output().unwrap(),
+            2,
+            "Actions command",
+        );
+        let cold = receipt(invoke().env("FETCH_FAIL", "1").output().unwrap(), 0);
+        assert_eq!(cold["status"], "degraded");
+        let rows = events();
+        let run = &rows[rows.len() - 3..];
+        assert_eq!(run[0]["event"], "run_started");
+        assert_eq!(run[1]["event"], "operation_finished");
+        assert_eq!(run[2]["event"], "run_finished");
+        for row in run {
+            assert_eq!(row["parent_run_id"], "parent");
+            assert_eq!(row["run_id"], run[0]["run_id"]);
+            assert_eq!(row["run_id"].as_str().unwrap().len(), 32);
+        }
+        assert_eq!(run[1]["status"], "degraded");
+        assert_eq!(run[2]["degraded"], false);
+        assert_eq!(run[2]["cache_fallback"], "none");
+        assert_eq!(run[2]["exit_code"], 0);
+        assert!(!run[2].to_string().contains("dependency unavailable"));
+        assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            cold["reason"],
+            "cache fallback failed (lake exe cache get failed: dependency unavailable)"
+        );
+        assert!(!lake.exists());
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            let mut child = invoke()
+                .env("CI_PAUSE", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stop = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !f.host.join("ready").exists() {
+                if child.try_wait().unwrap().is_some() || std::time::Instant::now() >= stop {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("producer did not start");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(receipt(invoke().output().unwrap(), 2)["status"], "busy");
+            // SAFETY: the launcher is our own unreaped child.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+            Fixture::assert_run(
+                bounded(child),
+                128 + signal,
+                &format!("LEAN_CACHE_INTERRUPTED exit={}", 128 + signal),
+            );
+            assert!(!lake.exists());
+            let rows = events();
+            let interrupted = rows.last().unwrap();
+            assert_eq!(interrupted["status"], "interrupted");
+            assert_eq!(interrupted["exit_code"], 128 + signal);
+            fs::remove_file(f.host.join("ready")).unwrap();
+            File::open(&f.host).unwrap().try_lock().unwrap();
+        }
+        for fail in [false, true] {
+            let mut call = invoke();
+            if fail {
+                call.env("FETCH_FAIL", "1");
+            }
+            let conflict = receipt(call.env("SWAP_TREE", "1").output().unwrap(), 2);
+            assert_eq!(conflict["status"], "failed");
+            assert_eq!(fs::read(lake.join("foreign")).unwrap(), b"keep");
+            assert!(!lake.join(".stratalint-lean-cache-stamp.json").exists());
+            fs::remove_dir_all(&lake).unwrap();
+            fs::remove_dir_all(f.host.join("original")).unwrap();
+        }
+        let empty = receipt(invoke().env("NO_FETCH", "1").output().unwrap(), 2);
+        assert!(empty["reason"]
+            .as_str()
+            .unwrap()
+            .contains("without creating .lake"));
+        assert!(!lake.exists());
+        let malformed = f.bin.join("malformed");
+        fs::write(&malformed, "").unwrap();
+        fs::set_permissions(&malformed, fs::Permissions::from_mode(0o755)).unwrap();
+        let failed = receipt(invoke().env("LAKE_BIN", malformed).output().unwrap(), 0);
+        assert_eq!(failed["status"], "degraded");
+        assert!(!lake.exists());
+        let initial = receipt(invoke().env("CI_ORPHAN", "1").output().unwrap(), 0);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!f.host.join("late").exists());
+        assert_eq!(initial["status"], "fetched");
+        assert_eq!(
+            initial["archive_skip_reason"],
+            "CI does not consume Release seeds"
+        );
+        let stamp = lake.join(".stratalint-lean-cache-stamp.json");
+        let expected = fs::read(&stamp).unwrap();
+        let package = lake.join("packages/mathlib");
+        fs::create_dir_all(package.join("Mathlib")).unwrap();
+        fs::write(package.join("Mathlib/One.lean"), "").unwrap();
+        let output = package.join(".lake/build/lib/lean/Mathlib");
+        fs::create_dir_all(&output).unwrap();
+        let present = || receipt(invoke().env("FETCH_FAIL", "1").output().unwrap(), 0);
+        let missing = present();
+        assert_eq!(missing["status"], "present");
+        assert_eq!(missing["mathlib_missing_olean_files"], 1);
+        fs::write(output.join("One.olean"), "ready").unwrap();
+        let ready = present();
+        assert_eq!(ready["mathlib_missing_olean_files"], 0);
+        assert_eq!(ready["mathlib_olean_state"], "warm");
+        assert_eq!(ready["project_olean_state"], "cold");
+        let unlogged = receipt(
+            invoke()
+                .env("TRURETURING_MAINTENANCE_LOG_DIR", &stamp)
+                .output()
+                .unwrap(),
+            0,
+        );
+        assert_eq!(unlogged, ready);
+        let time = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
+        for (budget, status) in [
+            ("0", "failed"),
+            ("1", "not_attempted"),
+            ("21600", "not_attempted"),
+            ("21601", "failed"),
+        ] {
+            assert_eq!(
+                receipt(invoke().env(time, budget).output().unwrap(), 0)["archive_status"],
+                status
+            );
+        }
+        let rows = events();
+        assert_eq!(rows.last().unwrap()["degraded"], true);
+        assert_eq!(rows.last().unwrap()["cache_fallback"], "build_required");
+        let products = lake.join("build/lib/lean");
+        fs::create_dir_all(&products).unwrap();
+        assert_eq!(
+            present()["archive_skip_reason"],
+            "content root already exists"
+        );
+        fs::write(products.join("Keep.olean"), "keep").unwrap();
+        assert_eq!(
+            present()["archive_skip_reason"],
+            "project olean state is warm"
+        );
+        fs::write(
+            lake.join("build/.release-refreshed-at"),
+            "2000-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let warm = present();
+        assert_eq!(
+            warm["archive_skip_reason"],
+            "CI does not consume Release seeds"
+        );
+        assert_eq!(warm["project_olean_state"], "warm");
+        assert_eq!(fs::read(products.join("Keep.olean")).unwrap(), b"keep");
+        for fail in [false, true] {
+            for fifo in [false, true] {
+                fs::write(&stamp, "{").unwrap();
+                let mut call = invoke();
+                if fail {
+                    call.env("FETCH_FAIL", "1");
+                }
+                if fifo {
+                    call.env("FIFO_STAMP", "1");
+                } else {
+                    call.env("CONFLICT_STAMP", std::str::from_utf8(&expected).unwrap());
+                }
+                let child = call
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                assert_eq!(receipt(bounded(child), 2)["status"], "failed");
+                if fifo {
+                    use std::os::unix::fs::FileTypeExt;
+                    assert!(stamp.symlink_metadata().unwrap().file_type().is_fifo());
+                } else {
+                    assert_eq!(fs::read(&stamp).unwrap(), expected);
+                }
+                fs::remove_file(&stamp).unwrap();
+                fs::write(&stamp, &expected).unwrap();
+            }
+        }
+        if let Some(repaired) = without_read(&stamp, || invoke().output().unwrap()) {
+            let recovered = receipt(repaired, 0);
+            assert_eq!(recovered["stamp_miss"], "corrupt");
+            assert_eq!(recovered["status"], "fetched");
+        }
+        fs::remove_file(&stamp).unwrap();
+        fs::create_dir(&stamp).unwrap();
+        let degraded = receipt(invoke().output().unwrap(), 0);
+        assert_eq!(degraded["status"], "degraded");
+        assert_eq!(degraded["stamp_miss"], "corrupt");
+        fs::remove_dir(&stamp).unwrap();
+        fs::write(&stamp, &expected).unwrap();
+        assert!(ready.get("cold_build_consent").is_none());
+        fs::remove_file(&stamp).unwrap();
+        assert_eq!(present()["status"], "degraded");
+        assert!(!stamp.exists());
+        let retry = receipt(invoke().output().unwrap(), 0);
+        assert_eq!(retry["stamp_miss"], "missing");
+        fs::write(&stamp, "{").unwrap();
+        let retry = receipt(invoke().output().unwrap(), 0);
+        assert_eq!(retry["stamp_miss"], "corrupt");
+        assert_eq!(fs::read(&stamp).unwrap(), expected);
+        assert_eq!(fs::read(output.join("One.olean")).unwrap(), b"ready");
+        let mut other: serde_json::Value = serde_json::from_slice(&expected).unwrap();
+        other["mathlib_revision"] = serde_json::json!("b".repeat(40));
+        fs::write(&stamp, other.to_string()).unwrap();
+        let retry = receipt(invoke().output().unwrap(), 0);
+        assert_eq!(retry["stamp_miss"], "mismatch");
+        assert_eq!(fs::read(&stamp).unwrap(), expected);
+        assert!(!output.exists());
+        assert!(!f.host.join(CACHE).exists());
+        assert!(!f.host.join("tools").exists());
+        assert!(!f.host.join(".cache").exists());
+    }
+
+    fn report_lake() {
+        use serde_json::json;
+        let f = Fixture::worker();
+        symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
+        let root = &f.host;
+        let lock = writer_lock(root, root);
+        let launch = |tail: &[&str]| {
+            let mut call = f.launch(tail);
+            call.env("FULL_BUILD", "1")
+                .env("HOME", root)
+                .env("LAKE_EXIT", "0")
+                .env("TEST_WRITER", "1")
+                .env("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY", "forbidden")
+                .env_remove(CONFIG);
+            call
+        };
+        let invoke = || launch(WORK).output().unwrap();
+        Fixture::assert_run(
+            launch(WORK).env("CHECK_FORWARDING", "1").output().unwrap(),
+            0,
+            "",
+        );
+        let pin = root.join("lake-manifest.json");
+        fs::remove_file(&pin).unwrap();
+        Fixture::assert_run(invoke(), 2, "pin files are absent");
+        assert!(!lock.exists());
+
+        let revision = lake_manifests(root, root);
         fs::create_dir(root.join("input directory")).unwrap();
         fs::write(
             root.join(SHARD[6]),
@@ -4678,6 +5038,11 @@ for line in sys.stdin:
     pub fn run() {
         let invoked = env::args_os().next().unwrap();
         let name = Path::new(&invoked).file_name().unwrap().to_str().unwrap();
+        if env::var_os("CI_DELAYED").is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            fs::write(host().join("late"), "late").unwrap();
+            return;
+        }
         if env::var_os("FAKE_HOST").is_some() {
             mock(name);
             return;
@@ -4685,6 +5050,7 @@ for line in sys.stdin:
         for test in [
             report_prepare,
             report_run,
+            ci_ensure,
             report_lake,
             report_run_snapshot,
             report_host_argument,

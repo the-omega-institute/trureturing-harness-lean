@@ -274,6 +274,10 @@ The project seed covers the checkout, stage and empty target list. The
 dependency seed covers the Git tree entries for the toolchain and Lake
 manifest. The progress reader checks the source and platform before deciding
 whether to skip a checkpoint with different seeds.
+Mark and save take a shared lock on the checkout directory while reading
+Lake outputs. Restore takes an exclusive lock there after the identity and
+seed checks. A conflicting writer fails immediately. The checkpoint command
+does not create a lock file or keep a lock across compiler execution.
 
 A supervisor timeout (124) saves only complete changed groups. With no new
 groups, the next timeout doubles from 900 seconds up to 21,600. A confirmed

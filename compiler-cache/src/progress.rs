@@ -1,6 +1,52 @@
 //! Compiler-layer checkpoints. The manifest is the commit marker for the payload.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+#[derive(Clone, Copy)]
+enum Action {
+    Mark,
+    Save,
+    Restore,
+    Invalid,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(op => ensures
+    (op is Mark) == (name@ == "mark".spec_bytes()),
+    (op is Save) == (name@ == "save".spec_bytes()),
+    (op is Restore) == (name@ == "restore".spec_bytes()),
+    (op is Invalid) == (name@ != "mark".spec_bytes() && name@ != "save".spec_bytes()
+        && name@ != "restore".spec_bytes()),
+))]
+fn action(name: &[u8]) -> Action {
+    use crate::publication_bytes::equal_bytes;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("mark");
+        reveal_strlit("save");
+        reveal_strlit("restore");
+        vstd::string::is_ascii_spec_bytes("mark");
+        vstd::string::is_ascii_spec_bytes("save");
+        vstd::string::is_ascii_spec_bytes("restore");
+        assert("mark".spec_bytes()[0] != "save".spec_bytes()[0]);
+        assert("mark".spec_bytes() != "save".spec_bytes());
+    }
+    if equal_bytes(name, "mark".as_bytes()) {
+        Action::Mark
+    } else if equal_bytes(name, "save".as_bytes()) {
+        Action::Save
+    } else if equal_bytes(name, "restore".as_bytes()) {
+        Action::Restore
+    } else {
+        Action::Invalid
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(shared => ensures
+    shared == (op is Mark || op is Save)
+))]
+fn read_only(op: Action) -> bool {
+    matches!(op, Action::Mark | Action::Save)
+}
 
 enum Restore {
     Refuse,
@@ -25,11 +71,10 @@ fn source(identity: bool, seeds: bool) -> Restore {
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Restore, source};
+    use super::{Action, Restore, action, read_only, source};
     use crate::module_promotion::runtime::Scratch;
     use crate::{progress_archive::runtime as archive, progress_scan::runtime as scan};
     use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
     use std::{
         env, ffi::OsString, fs, os::unix::fs::OpenOptionsExt, path::Path, process::ExitCode,
     };
@@ -56,28 +101,27 @@ pub(crate) mod runtime {
         Ok(row)
     }
 
-    pub(crate) fn guard(lake: &Path, shared: bool) -> Result<fs::File> {
-        let directory = env::home_dir()
-            .ok_or("missing home")?
-            .join(".cache/stratalint-lean-cache-guards");
-        fs::create_dir_all(&directory)?;
-        let key = Sha256::digest(lake.as_os_str().as_encoded_bytes());
+    // Lake holds the checkout directory itself, even before .lake exists.
+    fn guard(root: &Path, op: Action) -> Result<fs::File> {
         let lock = fs::File::options()
-            .create(true)
-            .append(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
-            .open(directory.join(format!("{key:x}.lock")))?;
-        if !lock.metadata()?.is_file() {
-            return Err("expected a regular cache guard".into());
-        }
-        if shared {
-            lock.try_lock_shared()?;
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root)
+            .map_err(|e| format!("cannot open checkout {}: {e}", root.display()))?;
+        let result = if read_only(op) {
+            lock.try_lock_shared()
         } else {
-            lock.try_lock()?;
+            lock.try_lock()
+        };
+        match result {
+            Ok(()) => Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                Err(format!("checkout is busy: {}", root.display()).into())
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                Err(format!("cannot lock checkout {}: {e}", root.display()).into())
+            }
         }
-        Ok(lock)
     }
 
     fn save(
@@ -128,7 +172,12 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn restore(lake: &Path, directory: &Path, seeds: impl FnOnce() -> Result<Value>) -> Result<()> {
+    fn restore(
+        root: &Path,
+        build: &Path,
+        directory: &Path,
+        seeds: impl FnOnce() -> Result<Value>,
+    ) -> Result<()> {
         let record: Value = serde_json::from_reader(fs::File::open(directory.join(RECORD))?)?;
         let identity = coordinates(ID)?;
         let seeds = seeds()?;
@@ -150,23 +199,26 @@ pub(crate) mod runtime {
             .ok_or("invalid checkpoint file count")?;
         let archive = directory.join(ARCHIVE);
         let bytes = archive.symlink_metadata()?.len();
-        let _guard = guard(lake, false)?;
-        let count = archive::restore(&lake.join("build"), &archive, digest, files)?;
+        let _guard = guard(root, Action::Restore)?;
+        let count = archive::restore(build, &archive, digest, files)?;
         println!("LEAN_REPORT_PROGRESS restored={count} bytes={bytes}");
         Ok(())
     }
 
-    pub(crate) fn apply(action: &str, root: &Path, directory: &Path, seeds: &Value) -> Result<()> {
-        execute(action, root, directory, || Ok(seeds.clone()))
+    pub(crate) fn apply(name: &str, root: &Path, directory: &Path, seeds: &Value) -> Result<()> {
+        execute(action(name.as_bytes()), root, directory, || {
+            Ok(seeds.clone())
+        })
     }
 
     fn execute(
-        action: &str,
+        op: Action,
         root: &Path,
         directory: &Path,
         seeds: impl FnOnce() -> Result<Value>,
     ) -> Result<()> {
-        let lake = root.canonicalize()?.join(".lake");
+        let root = root.canonicalize()?;
+        let lake = root.join(".lake");
         let build = lake.join("build");
         if lake.is_symlink() || build.is_symlink() || directory.is_symlink() {
             return Err("unexpected symbolic link in compiler progress path".into());
@@ -174,22 +226,22 @@ pub(crate) mod runtime {
         let directory = std::path::absolute(directory)?;
         let parent = directory.parent().ok_or("missing progress parent")?;
         let baseline = parent.join("report-preparation-baseline.json");
-        match action {
-            "mark" => {
-                let _guard = guard(&lake, true)?;
+        match op {
+            Action::Mark => {
+                let _guard = guard(&root, op)?;
                 let scratch = Scratch::named(parent, ".progress-baseline")?;
                 let file = scratch.0.join("baseline");
                 fs::write(&file, serde_json::to_vec(&scan::mark(&build)?)?)?;
                 fs::rename(file, baseline)?;
             }
-            "save" => {
+            Action::Save => {
                 let before: Value = serde_json::from_reader(fs::File::open(baseline)?)?;
-                let _guard = guard(&lake, true)?;
+                let _guard = guard(&root, op)?;
                 let (groups, paths) = scan::select(&build, &before)?;
                 save(&build, &directory, groups, &paths, seeds)?;
             }
-            "restore" => restore(&lake, &directory, seeds)?,
-            _ => return Err("invalid compiler progress operation".into()),
+            Action::Restore => restore(&root, &build, &directory, seeds)?,
+            Action::Invalid => return Err("invalid compiler progress operation".into()),
         }
         Ok(())
     }
@@ -202,10 +254,11 @@ pub(crate) mod runtime {
         let [op, root, directory] = args else {
             return usage();
         };
-        let Some(action @ ("mark" | "save" | "restore")) = op.to_str() else {
+        let op = action(op.as_encoded_bytes());
+        if matches!(op, Action::Invalid) {
             return usage();
-        };
-        execute(action, Path::new(root), Path::new(directory), || {
+        }
+        execute(op, Path::new(root), Path::new(directory), || {
             coordinates(SEEDS)
         })
         .map(|()| ExitCode::SUCCESS)

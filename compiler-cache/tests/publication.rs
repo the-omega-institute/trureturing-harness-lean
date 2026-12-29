@@ -1823,6 +1823,73 @@ mod compiler_progress {
     }
 
     #[test]
+    fn checkpoint_excludes_writers_in_the_same_checkout_across_homes() -> Result<()> {
+        let f = Progress::new()?;
+        f.checkpoint()?;
+        let before = fs::read(f.baseline())?;
+        let other = Progress::new()?;
+        let different = [("HOME", other.root.to_str().unwrap())];
+        let owner = fs::File::open(&f.root)?;
+        owner.try_lock()?;
+        for op in ["mark", "save", "restore"] {
+            for environment in [&[][..], &different[..]] {
+                let error = f.run(op, 1, environment)?;
+                assert!(error.contains("busy"), "{op}: {error}");
+            }
+        }
+        assert_eq!(before, fs::read(f.baseline())?);
+        assert_eq!(other.run("mark", 0, &[])?, "");
+        assert!(
+            f.run("restore", 1, &[("GITHUB_SHA", OTHER)])?
+                .contains("different source")
+        );
+        assert!(
+            f.run("restore", 0, &[("PROJECT_SEED", "other")])?
+                .contains("native-seed-changed")
+        );
+        owner.unlock()?;
+
+        owner.try_lock_shared()?;
+        assert_eq!(f.run("mark", 0, &different)?, "");
+        assert_eq!(f.run("save", 0, &different)?, EMPTY);
+        f.write(PRODUCTS[0], "untouched", 101)?;
+        assert!(f.run("restore", 1, &different)?.contains("busy"));
+        assert_eq!(fs::read_to_string(f.build.join(PRODUCTS[0]))?, "untouched");
+        owner.unlock()?;
+        assert!(f.run("restore", 0, &different)?.contains("restored=7"));
+        assert_eq!(fs::read_to_string(f.build.join(PRODUCTS[0]))?, PRODUCTS[0]);
+        assert!(!f.root.join(".cache").exists());
+        assert!(!other.root.join(".cache").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_needs_neither_a_home_cache_nor_an_existing_lake_directory() -> Result<()> {
+        let f = Progress::new()?;
+        fs::remove_dir_all(f.root.join(".lake"))?;
+        fs::write(f.root.join(".cache"), "user file")?;
+        for invalid in ["", "Mark", "save ", "restored"] {
+            assert!(f.run(invalid, 2, &[])?.contains("usage: compiler-progress"));
+        }
+        assert!(!f.baseline().exists());
+        assert_eq!(f.run("mark", 0, &[])?, "");
+        assert!(!f.root.join(".lake").exists());
+        f.module()?;
+        assert!(f.run("save", 0, &[])?.contains("files=7"));
+        let archive = f.directory.join("outputs.tar.gz");
+        let bytes = fs::read(&archive)?;
+        fs::write(&archive, "damage")?;
+        assert!(f.run("restore", 1, &[])?.contains("digest mismatch"));
+        let owner = fs::File::open(&f.root)?;
+        owner.try_lock()?;
+        owner.unlock()?;
+        fs::write(archive, bytes)?;
+        assert!(f.run("restore", 0, &[])?.contains("restored=7"));
+        assert_eq!(fs::read(f.root.join(".cache"))?, b"user file");
+        Ok(())
+    }
+
+    #[test]
     fn restores_only_finished_changes_since_mark() -> Result<()> {
         use std::os::unix::fs::MetadataExt;
 

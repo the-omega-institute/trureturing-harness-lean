@@ -105,7 +105,7 @@ pub(super) fn shard_reader(args: &[OsString]) -> Option<(Option<&Path>, &[OsStri
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn shard(root: &Path, donor: Option<&Path>, argv: &[OsString]) -> u8 {
     let result = (|| -> Result<u8> {
-        let signals = process::start()?;
+        let signals = crate::interrupt::start(crate::interrupt::record)?;
         let status = run(root, donor, argv);
         let interrupted = signals.finish();
         if let Some(code) = interrupted {

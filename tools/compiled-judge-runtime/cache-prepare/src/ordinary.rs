@@ -225,13 +225,13 @@ use native::{manifest, programs};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::*;
-    use crate::workspace::native::{command, exit_status, inherit_guard, Result, CACHE_LAUNCHER};
+    use crate::dispatch::{logged, Reader, Task};
+    use crate::workspace::native::{command, exit_status, inherit_guard, Result};
     use std::collections::BTreeMap;
     use std::env;
     use std::ffi::OsStr;
     use std::fs::{self, File};
-    use std::io::{self, ErrorKind};
-    use std::os::unix::process::ExitStatusExt;
+    use std::io::ErrorKind;
     use std::path::Path;
     use std::process::{Command, Stdio};
 
@@ -360,36 +360,20 @@ mod native {
             }
         };
         fs::write(&path, contents)?;
-        let stdout = logs.join("programs.stdout.log");
-        let stderr = logs.join("programs.stderr.log");
-        let out = File::create(&stdout)?;
-        let err = File::create(&stderr)?;
-        let build = |modules| -> io::Result<_> {
-            let mut cmd = child(driver, root, guard, "bash");
-            cmd.arg(CACHE_LAUNCHER);
-            if modules {
-                cmd.arg("--build-report-modules").arg(&path);
-            } else {
-                cmd.arg("--build-report-programs").args(&names);
-            }
-            let status = cmd
-                .stdout(out.try_clone()?)
-                .stderr(err.try_clone()?)
-                .status()?;
-            Ok((exit_status(status), status))
+        let reader = Reader {
+            root,
+            driver,
+            install: guard,
+            producer,
         };
-        let (result, status) = build_pair(|| build(false), |_| build(true))?;
-        let code = status
-            .code()
-            .unwrap_or_else(|| -status.signal().unwrap_or(1));
-        fs::write(logs.join("programs.exit.log"), format!("{code}\n"))?;
-        if !status.success() {
-            let mut diagnostic = io::stderr().lock();
-            for log in [stdout, stderr] {
-                io::copy(&mut File::open(log)?, &mut diagnostic)?;
-            }
-        }
-        Ok(result)
+        logged(logs, "programs", false, |out, err| {
+            let build = |task| reader.run(task, out, err).map(|code| (code, ()));
+            build_pair(
+                || build(Task::Programs(&names, None)),
+                |_| build(Task::Modules(&path)),
+            )
+            .map(|r| r.0)
+        })
     }
 
     pub(crate) fn run(
@@ -454,8 +438,15 @@ mod native {
             .arg(root.join("tools/lean-inspector-reg"))
             .arg("build")
             .args(targets);
-        inherit_guard(driver, guard);
-        let code = crate::sparse::phase(&directory, "report", driver, false)?;
+        let reader = Reader {
+            root,
+            driver,
+            install: guard,
+            producer,
+        };
+        let code = logged(&directory, "report", false, |out, err| {
+            reader.run(Task::Prebuilt, out, err)
+        })?;
         if !advance(code) {
             return Ok(code);
         }

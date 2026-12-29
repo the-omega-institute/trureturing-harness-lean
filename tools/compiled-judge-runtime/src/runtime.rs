@@ -11,7 +11,7 @@ mod native {
     use std::fs::{self, File};
     use std::io::{self, Write};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -20,7 +20,6 @@ mod native {
     const DRIVER: &str = "trureturing-compiled-judge";
     const FROZEN: &str = "trureturing-frozen-refresh";
     const BUILD_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-public-build.sh";
-    const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
     const CACHE_INPUTS: &str = "tools/lean-inspector/cache_prepare_inputs.py";
     const CACHE_NATIVE: &str = "tools/lean-inspector/cache_prepare_native.py";
     const PR_RESTORE: &str = "pr-report-readers/restore_pr_reports.py";
@@ -128,39 +127,8 @@ mod native {
     }
 
     fn managed_reader(root: &Path, package: &Path, config: &Path) -> Result<Command> {
-        let adapter = package.join(GIT_ADAPTER);
-        require_file(&adapter)?;
-        if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
-            return Err(format!(
-                "reader Git adapter is not executable: {}",
-                adapter.display()
-            )
-            .into());
-        }
-        let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
-        let native_git = match env::var_os(READER_GIT).filter(|path| !path.is_empty()) {
-            Some(path) => PathBuf::from(path),
-            None => env::split_paths(&path)
-                .map(|path| root.join(path).join("git"))
-                .find(|git| {
-                    fs::metadata(git)
-                        .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
-                })
-                .ok_or("git is required")?,
-        };
-        let reader_path = env::join_paths(
-            std::iter::once(adapter.parent().unwrap().to_owned()).chain(env::split_paths(&path)),
-        )?;
-        let count = env::var("GIT_CONFIG_COUNT").or_else(|error| match error {
-            env::VarError::NotPresent => Ok(String::from("0")),
-            error => Err(error),
-        })?;
-        let index = count
-            .parse::<i32>()
-            .ok()
-            .filter(|_| count.bytes().all(|byte| byte.is_ascii_digit()))
-            .filter(|count| *count < i32::MAX)
-            .ok_or("invalid GIT_CONFIG_COUNT")?;
+        let mut reader = command("dotnet");
+        crate::reader_git::reader_git(&mut reader, root, package, false)?;
         let dll = env::var_os("STRATALINT_LEAN_PRODUCER_DLL")
             .filter(|dll| !dll.is_empty())
             .map(PathBuf::from);
@@ -184,17 +152,11 @@ mod native {
             }
         };
 
-        let mut reader = command("dotnet");
         reader
             .current_dir(root)
             .env(REG_CONFIG, config)
             .env("FULL_BUILD", "0")
-            .env("PATH", reader_path)
-            .env(READER_GIT, native_git)
             .env("STRATALINT_LEAN_PRODUCER_DLL", &dll)
-            .env(format!("GIT_CONFIG_KEY_{index}"), "diff.autoRefreshIndex")
-            .env(format!("GIT_CONFIG_VALUE_{index}"), "false")
-            .env("GIT_CONFIG_COUNT", (index + 1).to_string())
             .arg(&dll)
             .arg("with-cache-reader");
         Ok(reader)

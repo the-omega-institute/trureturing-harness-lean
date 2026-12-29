@@ -1,0 +1,524 @@
+//! Dispatch only named preparation targets. The input grammar in ordinary.rs
+//! already excludes '+', '@', ':' and empty or unnamed full builds.
+use crate::byte_match::same_bytes;
+#[cfg(verus_keep_ghost)]
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
+enum Group {
+    Root,
+    Inspector,
+    Reg,
+    Downstream,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn starts(s: Seq<u8>, prefix: &str) -> bool {
+        s.len() >= prefix.spec_bytes().len() &&
+            s.take(prefix.spec_bytes().len() as int) == prefix.spec_bytes()
+    }
+
+    spec fn destination(name: &str) -> Group {
+        let s = name.spec_bytes();
+        if starts(s,"LeanInformationAuditRegTests") || starts(s,"LeanInformationAuditRegAnalysis")
+            || starts(s,"regInspector/") { Group::Downstream }
+        else if s == "Reg".spec_bytes() || starts(s,"Reg.") || starts(s,"reg/") { Group::Reg }
+        else if starts(s,"LeanInformationAudit") || starts(s,"leanInspector/")
+            || starts(s,"leanInspectorInterface/") { Group::Inspector }
+        else { Group::Root }
+    }
+
+    spec fn matching(names: Seq<&str>, g: Group) -> Seq<&str> {
+        names.filter(|s:&str| destination(s) == g)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == starts(name@,prefix)))]
+fn begins(name: &[u8], prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    name.len() >= bytes.len() && same_bytes(&name[0..bytes.len()], bytes)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(g => ensures g == destination(name)))]
+fn group(name: &str) -> Group {
+    let bytes = name.as_bytes();
+    if begins(bytes, "LeanInformationAuditRegTests")
+        || begins(bytes, "LeanInformationAuditRegAnalysis")
+        || begins(bytes, "regInspector/")
+    {
+        Group::Downstream
+    } else if same_bytes(bytes, "Reg".as_bytes()) || begins(bytes, "Reg.") || begins(bytes, "reg/")
+    {
+        Group::Reg
+    } else if begins(bytes, "LeanInformationAudit")
+        || begins(bytes, "leanInspector/")
+        || begins(bytes, "leanInspectorInterface/")
+    {
+        Group::Inspector
+    } else {
+        Group::Root
+    }
+}
+
+struct Groups<'a> {
+    root: Vec<&'a str>,
+    inspector: Vec<&'a str>,
+    reg: Vec<&'a str>,
+    downstream: Vec<&'a str>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
+    ensures plan.root@ == matching(names@,Group::Root),
+        plan.reg@ == matching(names@,Group::Reg),
+        ({
+            let d = matching(names@,Group::Downstream);
+            let i = matching(names@,Group::Inspector);
+            if d.len() == 0 { plan.inspector@ == i && plan.downstream@.len() == 0 }
+            else { plan.inspector@.len() == 0 && plan.downstream@ == d + i }
+        }),
+))]
+fn partition<'a>(names: &[&'a str]) -> Groups<'a> {
+    let mut root = Vec::new();
+    let mut inspector = Vec::new();
+    let mut reg = Vec::new();
+    let mut downstream = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= names.len(),
+            root@ == matching(names@.take(i as int),Group::Root),
+            inspector@ == matching(names@.take(i as int),Group::Inspector),
+            reg@ == matching(names@.take(i as int),Group::Reg),
+            downstream@ == matching(names@.take(i as int),Group::Downstream),
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        let name = names[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let seq = names@.take(i+1);
+            assert(seq.drop_last() =~= names@.take(i as int));
+            assert(seq.last() == name);
+            reveal(Seq::filter);
+        }
+        match group(name) {
+            Group::Root => root.push(name),
+            Group::Inspector => inspector.push(name),
+            Group::Reg => reg.push(name),
+            Group::Downstream => downstream.push(name),
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(names@.take(i as int) =~= names@);}
+    if !downstream.is_empty() {
+        downstream.append(&mut inspector);
+    }
+    Groups {
+        root,
+        inspector,
+        reg,
+        downstream,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Programs(bool),
+    Modules,
+    Inputs,
+    Scope,
+    Prebuilt,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.0 == (!skip && (phase is Programs || phase is Modules || phase is Scope)),
+    r.1 == (phase == Phase::Programs(true) || phase is Modules || phase is Prebuilt),
+    r.2 == !(phase is Prebuilt),
+))]
+fn policy(phase: Phase, skip: bool) -> (bool, bool, bool) {
+    match phase {
+        Phase::Programs(full) => (!skip, full, true),
+        Phase::Modules => (!skip, true, true),
+        Phase::Scope => (!skip, false, true),
+        Phase::Inputs => (false, false, true),
+        Phase::Prebuilt => (false, true, false),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::{logged, Reader, Task};
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use super::*;
+    use crate::interrupt::{record, signal_exit, start};
+    use crate::ordinary::{build_pair, child};
+    use crate::workspace::native::{exit_status, inherit_guard, Result};
+    use std::{
+        env,
+        ffi::{OsStr, OsString},
+        fs::{self, File, OpenOptions, TryLockError},
+        io::{self, Read, Seek, Write},
+        os::unix::{ffi::OsStringExt, fs::OpenOptionsExt},
+        path::{Path, PathBuf},
+        process::Command,
+        sync::atomic::{AtomicU8, Ordering},
+        thread,
+        time::Duration,
+    };
+
+    pub(crate) enum Task<'a> {
+        Programs(&'a [String], Option<&'a Path>),
+        Modules(&'a Path),
+        Inputs(&'a Path, &'a Path),
+        Scope(&'a str),
+        Prebuilt,
+    }
+
+    pub(crate) struct Reader<'a> {
+        pub root: &'a Path,
+        pub driver: &'a Command,
+        pub install: &'a File,
+        pub producer: &'a Path,
+    }
+
+    // Build pair and sparse preparation share one log protocol. Keep the two
+    // streams separate across commands and report stdout before stderr.
+    pub(crate) fn logged(
+        logs: &Path,
+        name: &str,
+        announce: bool,
+        run: impl FnOnce(&File, &File) -> Result<u8>,
+    ) -> Result<u8> {
+        let stdout = logs.join(format!("{name}.stdout.log"));
+        let stderr = logs.join(format!("{name}.stderr.log"));
+        if announce {
+            eprintln!("LEAN_INSPECTOR_PHASE phase={name} status=started");
+        }
+        let code = run(&File::create(&stdout)?, &File::create(&stderr)?)?;
+        fs::write(logs.join(format!("{name}.exit.log")), format!("{code}\n"))?;
+        if code != 0 {
+            let mut diagnostic = io::stderr().lock();
+            for path in [stdout, stderr] {
+                io::copy(&mut File::open(path)?, &mut diagnostic)?;
+            }
+        } else if announce {
+            eprintln!("LEAN_INSPECTOR_PHASE phase={name} status=completed exit=0");
+        }
+        Ok(code)
+    }
+
+    fn lock_in(common: &Path, mut log: &File) -> Result<Option<File>> {
+        if !common.is_absolute() {
+            return Err("expected an absolute common Git directory".into());
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(common.join("stratalint-lean-build.lock"))?;
+        if !file.metadata()?.is_file() {
+            return Err("expected a regular build lock".into());
+        }
+        let mut announced = false;
+        while signal_exit().is_none() {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::WouldBlock) => {
+                    if !announced {
+                        writeln!(
+                            log,
+                            "lean-cache-run: waiting for another Lean build to finish"
+                        )?;
+                        announced = true;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    // Preserve the first interruption for the CLI, but continue to forward
+    // pending signals until the child is reaped. An ignored INT must never
+    // swallow a subsequent TERM. Only the waiter can safely use the PID.
+    static PENDING: AtomicU8 = AtomicU8::new(0);
+    const INT: u8 = 1;
+    const TERM: u8 = 2;
+
+    extern "C" fn notify(signal: libc::c_int) {
+        record(signal);
+        PENDING.fetch_or(
+            if signal == libc::SIGINT { INT } else { TERM },
+            Ordering::Relaxed,
+        );
+    }
+
+    // Never replace the caller's fd 9 or the Command exec-error pipe. There
+    // is no numbered-fd consumer. The last close releases the shared inode.
+    fn wait(cmd: &mut Command, mut err: &File) -> Result<u8> {
+        if let Some(code) = signal_exit() {
+            return Ok(code);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                writeln!(
+                    err,
+                    "lean-cache-run: {}: {e}",
+                    cmd.get_program().to_string_lossy()
+                )?;
+                return Ok(if e.kind() == io::ErrorKind::NotFound {
+                    127
+                } else {
+                    126
+                });
+            }
+        };
+        loop {
+            let pending = PENDING.swap(0, Ordering::Relaxed);
+            for (flag, signal) in [(INT, libc::SIGINT), (TERM, libc::SIGTERM)] {
+                if pending & flag != 0 {
+                    // SAFETY: this is our own, still unreaped direct child.
+                    unsafe {
+                        libc::kill(child.id() as libc::pid_t, signal);
+                    }
+                }
+            }
+            if let Some(status) = child.try_wait()? {
+                return Ok(exit_status(status));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    impl Reader<'_> {
+        pub(crate) fn run(&self, task: Task<'_>, out: &File, mut err: &File) -> Result<u8> {
+            PENDING.store(0, Ordering::Relaxed);
+            let interrupts = start(notify)?;
+            let result = self.dispatch(task, out, err);
+            if let Some(code) = interrupts.finish() {
+                return Ok(code);
+            }
+            match result {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    writeln!(err, "lean-cache-run: {error}")?;
+                    Ok(2)
+                }
+            }
+        }
+
+        fn dispatch(&self, task: Task<'_>, out: &File, err: &File) -> Result<u8> {
+            let root = self.root;
+            let phase = match task {
+                Task::Programs(_, lake) => Phase::Programs(lake.is_none()),
+                Task::Modules(_) => Phase::Modules,
+                Task::Inputs(..) => Phase::Inputs,
+                Task::Scope(_) => Phase::Scope,
+                Task::Prebuilt => Phase::Prebuilt,
+            };
+            let skip = env::var_os("LEAN_SKIP_LOCK").as_deref() == Some(OsStr::new("1"));
+            let (locked, full, donor) = policy(phase, skip);
+            let guard = if locked {
+                // Forward cancellation during Git lookup too. A private file
+                // avoids blocking on a full pipe while waiting for the child.
+                let mut output = tempfile::tempfile()?;
+                let mut git = child(self.driver, root, self.install, "git");
+                git.args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+                    .stdout(output.try_clone()?)
+                    .stderr(err.try_clone()?);
+                let code = wait(&mut git, err)?;
+                if code != 0 {
+                    return Ok(code);
+                }
+                let mut path = Vec::new();
+                output.rewind()?;
+                output.read_to_end(&mut path)?;
+                if path.last() == Some(&b'\n') {
+                    path.pop();
+                }
+                let common = PathBuf::from(OsString::from_vec(path));
+                let locked = lock_in(&common, err)?;
+                if let Some(code) = signal_exit() {
+                    return Ok(code);
+                }
+                locked
+            } else {
+                None
+            };
+
+            let mut cmd = child(self.driver, root, self.install, "dotnet");
+            crate::reader_git::reader_git(&mut cmd, root, root, true)?;
+            if !crate::ordinary::reader(self.producer.is_absolute(), self.producer.is_file()) {
+                return Err("candidate producer DLL is absent".into());
+            }
+            cmd.env("FULL_BUILD", if full { "1" } else { "0" })
+                .arg(self.producer)
+                .arg("with-cache-reader");
+            if donor {
+                if let Some(path) =
+                    env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").filter(|p| !p.is_empty())
+                {
+                    cmd.arg("--donor-repository").arg(path);
+                }
+            } else {
+                cmd.arg("--prebuilt");
+            }
+            cmd.arg("--");
+            match task {
+                Task::Programs(names, lake) => {
+                    if let Some(bin) = lake {
+                        cmd.env("LAKE_BIN", bin);
+                    }
+                    let names: Vec<_> = names.iter().map(String::as_str).collect();
+                    let groups = partition(&names);
+                    let launch = |dir: Option<&str>, names: Vec<&str>| -> Result<(u8, ())> {
+                        if names.is_empty() {
+                            return Ok((0, ()));
+                        }
+                        let mut call = child(&cmd, root, self.install, "dotnet");
+                        if let Some(build) = &guard {
+                            inherit_guard(&mut call, build);
+                        }
+                        call.stdout(out.try_clone()?)
+                            .stderr(err.try_clone()?)
+                            .args(cmd.get_args())
+                            .args(["lake", "--log-level=error"]);
+                        if let Some(directory) = dir {
+                            call.arg("-d").arg(root.join(directory));
+                        }
+                        call.arg("build").args(names);
+                        Ok((wait(&mut call, err)?, ()))
+                    };
+                    let (code, ()) = build_pair(
+                        || {
+                            build_pair(
+                                || launch(None, groups.root),
+                                |_| launch(Some("tools/lean-inspector"), groups.inspector),
+                            )
+                        },
+                        |_| {
+                            build_pair(
+                                || launch(Some("Reg"), groups.reg),
+                                |_| launch(Some("tools/lean-inspector-reg"), groups.downstream),
+                            )
+                        },
+                    )?;
+                    return Ok(code);
+                }
+                Task::Modules(path) => {
+                    if !path.is_file() {
+                        return Err(
+                            "--build-report-modules requires FULL_BUILD=1 and a report module list"
+                                .into(),
+                        );
+                    }
+                    cmd.args(["lake", "--log-level=error", "-d"])
+                        .arg(root.join("tools/lean-inspector-reg"))
+                        .args(["script", "run", "leanInspector/compileReportModules"])
+                        .arg(path);
+                }
+                Task::Inputs(python, lake) => {
+                    cmd.env("LAKE_BIN", lake)
+                        .arg(python)
+                        .args(["-B", "tools/lean-inspector/native.py", "prepare"])
+                        .arg(root);
+                }
+                Task::Scope(roots) => {
+                    if roots.is_empty() {
+                        return Err("scoped preparation requires report roots".into());
+                    }
+                    cmd.args(["python3", "-B"])
+                        .arg(root.join("tools/lean-inspector/build_inputs.py"))
+                        .args(["compile-scope-with-writer", "--targets", roots]);
+                }
+                Task::Prebuilt => {
+                    cmd.args(["python3", "-B"])
+                        .arg(root.join("tools/lean-inspector/native.py"))
+                        .arg("prebuilt-workspace")
+                        .arg(root)
+                        .args(self.driver.get_args());
+                }
+            }
+            if let Some(build) = &guard {
+                inherit_guard(&mut cmd, build);
+            }
+            cmd.stdout(out.try_clone()?).stderr(err.try_clone()?);
+            wait(&mut cmd, err)
+        }
+    }
+
+    #[test]
+    fn common_lock_lives_until_last_close_and_never_follows_a_symlink() -> Result<()> {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stratalint-lean-build.lock");
+        let log = tempfile::tempfile()?;
+        assert!(lock_in(Path::new("relative"), &log).is_err());
+        let first = lock_in(dir.path(), &log)?.unwrap();
+        let duplicate = first.try_clone()?;
+        let other = File::open(&path)?;
+        let inode = other.metadata()?.ino();
+        drop(first);
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(duplicate);
+        other.try_lock()?;
+        drop(other);
+        let next = lock_in(dir.path(), &log)?.unwrap();
+        assert_eq!(next.metadata()?.ino(), inode);
+        let linked = tempfile::tempdir()?;
+        symlink(&path, linked.path().join("stratalint-lean-build.lock"))?;
+        assert!(lock_in(linked.path(), &log).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_downstream_absorbs_the_shared_inspector_programs() {
+        let names = [
+            "LeanInformationAudit",
+            "regInspector/R",
+            "Region",
+            "Reg",
+            "LeanInformationAuditRegAnalysisA",
+            "leanInspectorInterface/X",
+            "reg/X",
+            "leanInspector/X",
+            "Reg.Extra",
+            "LeanInformationAuditRegTests",
+        ];
+        let g = partition(&names);
+        assert_eq!(g.root, ["Region"]);
+        assert!(g.inspector.is_empty());
+        assert_eq!(g.reg, ["Reg", "reg/X", "Reg.Extra"]);
+        assert_eq!(
+            g.downstream,
+            [names[1], names[4], names[9], names[0], names[5], names[7]]
+        );
+        let single = partition(&names[5..8]);
+        assert_eq!(single.inspector, [names[5], names[7]]);
+        assert!(single.downstream.is_empty());
+    }
+
+    #[test]
+    fn skip_changes_only_the_shared_build_lock() {
+        for (phase, lock, full, donor) in [
+            (Phase::Programs(true), true, true, true),
+            (Phase::Programs(false), true, false, true),
+            (Phase::Modules, true, true, true),
+            (Phase::Scope, true, false, true),
+            (Phase::Inputs, false, false, true),
+            (Phase::Prebuilt, false, true, false),
+        ] {
+            assert_eq!(policy(phase, false), (lock, full, donor));
+            assert_eq!(policy(phase, true), (false, full, donor));
+        }
+    }
+}

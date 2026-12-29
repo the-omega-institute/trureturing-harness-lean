@@ -14,6 +14,8 @@ mod inspector_rows;
 mod interrupt;
 #[cfg(verus_keep_ghost)]
 mod issued_inputs;
+#[path = "lake/inputs.rs"]
+mod lake_inputs;
 mod lane_distribution;
 mod oom_guard;
 #[cfg(verus_keep_ghost)]

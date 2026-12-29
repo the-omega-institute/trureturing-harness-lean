@@ -582,6 +582,20 @@ mod controls {
                 } else {
                     ("root", &args[1..])
                 };
+                if rest[0] == "env" {
+                    assert_eq!(group, "lean-inspector-reg");
+                    assert_eq!(rest.len(), 4);
+                    assert_eq!(
+                        Path::new(&rest[1]),
+                        host().join(".lake/build/lean-inspector/producer/bin/dependencyReadout")
+                    );
+                    assert_eq!(fs::read(&rest[2]).unwrap(), b"query");
+                    fs::write(&rest[3], "facts").unwrap();
+                    if env::var_os("FAIL_READ").is_some() {
+                        process::exit(47);
+                    }
+                    return;
+                }
                 assert_eq!(rest[0], "build");
                 if env::var_os("FULL_BUILD").unwrap() == "1" {
                     assert_eq!(rest.len(), 1);
@@ -2172,6 +2186,102 @@ exit 72
         assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
         assert_eq!(child.wait().unwrap().code(), Some(128 + signal));
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    fn read_dependencies() {
+        let mut f = Fixture::new();
+        if let Some(package) = env::var_os("LAKE_TEST_PAYLOAD") {
+            f.package = package.into();
+            assert!(!f.package.join("managed").exists());
+            assert!(!f.package.join("tools/scripts").exists());
+            assert!(f
+                .package
+                .join("tools/lean-inspector/DependencyReadoutMain.lean")
+                .is_file());
+        }
+        let dir = "compiled-dependencies-1Abc92";
+        let tmp = f.host.join(".lake").join(dir);
+        fs::create_dir_all(&tmp).unwrap();
+        let read = || {
+            let mut c = f.runtime();
+            c.env("HOME", f.host.parent().unwrap())
+                .arg("read-dependencies");
+            c
+        };
+        Fixture::assert_run(read().output().unwrap(), 2, "Usage:");
+        Fixture::assert_run(read().args([dir, dir]).output().unwrap(), 2, "Usage:");
+        for bad in [
+            "compiled-dependencies-",
+            "compiled-dependencies-a/",
+            "compiled-dependencies-a/..",
+            "other",
+        ] {
+            Fixture::assert_run(read().arg(bad).output().unwrap(), 1, "request directory");
+        }
+        let run = || {
+            let mut c = read();
+            c.arg(dir);
+            c
+        };
+        if env::var_os("LAKE_TEST_PAYLOAD").is_none() {
+            Fixture::assert_run(run().output().unwrap(), 1, "package source manifest");
+            return;
+        }
+        let link = f.host.join(".lake/compiled-dependencies-link");
+        symlink(&tmp, &link).unwrap();
+        Fixture::assert_run(
+            read().arg(link.file_name().unwrap()).output().unwrap(),
+            1,
+            "expected a directory",
+        );
+        let input = tmp.join("request.json");
+        symlink(f.host.join("Makefile"), &input).unwrap();
+        Fixture::assert_run(run().output().unwrap(), 1, "regular file");
+        fs::remove_file(&input).unwrap();
+        fs::write(&input, "query").unwrap();
+        Fixture::assert_run(run().output().unwrap(), 1, "dependencyReadout");
+        let bin = f.host.join(".lake/build/lean-inspector/producer/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let prog = bin.join("dependencyReadout");
+        symlink(f.host.join("Makefile"), &prog).unwrap();
+        Fixture::assert_run(run().output().unwrap(), 1, "regular file");
+        fs::remove_file(&prog).unwrap();
+        fs::write(&prog, "compiled").unwrap();
+        Fixture::assert_run(run().output().unwrap(), 1, "not executable");
+        fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
+        let out = tmp.join("raw.json");
+        Fixture::assert_run(run().env("FAIL_READ", "1").output().unwrap(), 47, "");
+        assert!(!out.exists());
+        Fixture::assert_run(run().output().unwrap(), 0, "");
+        Fixture::assert_run(run().output().unwrap(), 1, "destination already exists");
+        assert_eq!(fs::read(out).unwrap(), b"facts");
+        // Damage only a private fixture, never the supplied release.
+        let broken = Fixture::new();
+        fs::copy(
+            f.package.join("runtime-files.txt"),
+            broken.package.join("runtime-files.txt"),
+        )
+        .unwrap();
+        let try_bad = || {
+            broken
+                .runtime()
+                .env("HOME", broken.host.parent().unwrap())
+                .args(["read-dependencies", dir])
+                .output()
+                .unwrap()
+        };
+        Fixture::assert_run(try_bad(), 1, "DependencyReadoutMain.lean");
+        fs::write(
+            broken
+                .package
+                .join("tools/lean-inspector/DependencyReadoutMain.lean"),
+            "incomplete",
+        )
+        .unwrap();
+        Fixture::assert_run(try_bad(), 1, "readout source mismatch");
+        assert!(!f.host.join("tools").exists());
+        assert!(!f.host.join(CACHE).exists());
     }
 
     fn public_build_entry() {
@@ -4315,6 +4425,7 @@ for line in sys.stdin:
             exits_and_shared_snapshot,
             frozen_entry,
             public_build_entry,
+            read_dependencies,
             cache_ensure_entries,
             cache_root_entries,
             cache_roots_with_issuer,

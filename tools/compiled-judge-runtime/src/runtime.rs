@@ -23,7 +23,7 @@ mod native {
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | read-dependencies REQUEST_DIR | ensure-cache | fetch-mathlib | fetch-mathlib-roots ROOT ... | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
 
     fn check_host(root: &Path, entry: &Entry) -> Result<HostRoute> {
         let issuer =
@@ -379,6 +379,9 @@ mod native {
         }
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
+        if matches!(entry, Entry::ReadDependencies) {
+            return crate::public_build::read_dependencies(&root, package, &targets[0]);
+        }
         if matches!(entry, Entry::Build) {
             return crate::public_build::run(&root, package, targets);
         }
@@ -434,7 +437,9 @@ mod native {
                     DRIVER,
                 )
             }
-            Entry::Build => unreachable!("public builds run before shared installation"),
+            Entry::Build | Entry::ReadDependencies => {
+                unreachable!("public builds run before shared installation")
+            }
             Entry::EnsureCache | Entry::FetchMathlib | Entry::FetchMathlibRoots => {
                 let mut cache = if matches!(entry, Entry::EnsureCache) {
                     let mut ensure = command("/bin/bash");
@@ -547,6 +552,7 @@ mod native {
                 }
                 let requested = match suffix.first().and_then(|arg| arg.to_str()) {
                     Some("build") => Entry::Build,
+                    Some("read-dependencies") => Entry::ReadDependencies,
                     Some("restore-pr-reports") => Entry::RestorePrReports,
                     Some("restore-published-reports") => Entry::RestorePublishedReports,
                     Some("frozen-refresh") => Entry::Frozen,

@@ -532,6 +532,10 @@ mod controls {
                     print!("build\0\0-d\0{root}/tools/lean-inspector\0build\0\0-d\0{root}/Reg\0build\0\0-d\0{root}/tools/lean-inspector-reg\0build\0\0");
                 } else {
                     env_assert("FULL_BUILD", "0");
+                    if targets == ["leanInspector/dependencyReadout", "Example"] {
+                        print!("build\0Example\0\0-d\0{root}/tools/lean-inspector\0build\0leanInspector/dependencyReadout\0\0");
+                        return;
+                    }
                     assert_eq!(targets, TEST_TARGETS);
                     print!("build\0argument with space\0argument with space\0\0-d\0{root}/Reg\0build\0Reg.Example\0\0-d\0{root}/tools/lean-inspector-reg\0build\0regInspector/Y\0LeanInformationAudit.A\0");
                     if env::var_os("TRUNCATE_PLAN").is_none() {
@@ -582,6 +586,22 @@ mod controls {
                 } else {
                     ("root", &args[1..])
                 };
+                if group == "root" && rest == ["build", "Example"] {
+                    fs::write(host().join(".lake/Example.olean"), "module").unwrap();
+                    return;
+                }
+                if group == "lean-inspector" && rest == ["build", "leanInspector/dependencyReadout"]
+                {
+                    assert!(Path::new(&args[2])
+                        .join("DependencyReadoutMain.lean")
+                        .is_file());
+                    assert!(host().join(".lake/Example.olean").is_file());
+                    let prog =
+                        host().join(".lake/build/lean-inspector/producer/bin/dependencyReadout");
+                    fs::write(&prog, "compiled").unwrap();
+                    fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+                    return;
+                }
                 if rest[0] == "env" {
                     assert_eq!(group, "lean-inspector-reg");
                     assert_eq!(rest.len(), 4);
@@ -2248,14 +2268,30 @@ exit 72
         fs::remove_file(&prog).unwrap();
         fs::write(&prog, "compiled").unwrap();
         Fixture::assert_run(run().output().unwrap(), 1, "not executable");
-        fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(&prog).unwrap();
         symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
+        let profile = f.host.join("Meta/lean-build-workspace");
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join("mise.toml"), "planner pin").unwrap();
+        let built = f
+            .runtime()
+            .env("HOME", f.host.parent().unwrap())
+            .args(["build", "leanInspector/dependencyReadout", "Example"])
+            .output()
+            .unwrap();
+        Fixture::assert_run(built, 0, "");
+        assert!(prog.is_file());
         let out = tmp.join("raw.json");
         Fixture::assert_run(run().env("FAIL_READ", "1").output().unwrap(), 47, "");
         assert!(!out.exists());
         Fixture::assert_run(run().output().unwrap(), 0, "");
         Fixture::assert_run(run().output().unwrap(), 1, "destination already exists");
         assert_eq!(fs::read(out).unwrap(), b"facts");
+        assert!(!fs::read_dir(&f.host).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".lean-build-")));
         // Damage only a private fixture, never the supplied release.
         let broken = Fixture::new();
         fs::copy(

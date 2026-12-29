@@ -16,6 +16,9 @@ mod guard;
 mod inventory;
 mod ordinary;
 mod regenerate;
+mod sparse;
+#[path = "../../../../compiler-cache/src/unique_json.rs"]
+mod unique_json;
 mod work_policy;
 // The worker and runtime also use archive admission and reader adapters.
 // Preparation only accepts a checkout without an aggregate issuer.
@@ -62,7 +65,6 @@ mod native {
     use std::process::Command;
 
     const FROZEN: &str = include_str!("../../frozen-inputs.txt");
-    const RECORDER: &str = "TRURETURING_BUILD_WORK_RECORDER";
     const INSTALLED: &str = "TRURETURING_CACHE_PREPARE_INSTALLED_ROOT";
     const REGENERATOR: &str = "STRATALINT_LEAN_REGENERATION_DRIVER";
     const PRODUCER: &str = "STRATALINT_LEAN_PRODUCER_DLL";
@@ -109,16 +111,19 @@ mod native {
     }
 
     fn prepare(root: &Path, exe: &Path, profile: Profile, regenerate: bool) -> Command {
-        let mut driver = command("python3");
+        let mut driver = command("bash");
         driver
             .current_dir(root)
-            .args(["-B", profile.inputs(), "prepare-cache"])
-            .env(RECORDER, exe);
+            .args([CACHE_LAUNCHER, "--prebuilt"]);
         if profile == Profile::Work {
             driver.env_remove(INSTALLED);
         }
         if regenerate {
-            driver.arg("--regenerate").env(REGENERATOR, exe);
+            driver
+                .arg(exe)
+                .arg("regenerate")
+                .arg(root)
+                .env(REGENERATOR, exe);
         }
         driver
     }
@@ -154,10 +159,15 @@ mod native {
         driver.env(REG_CONFIG, &config).envs(interfaces);
         install_snapshot(&root, temp.path(), &paths, &guard, false, snapshot)?;
         Ok(
-            crate::ordinary::run(&root, &mut driver, &guard, &producer).unwrap_or_else(|error| {
-                eprintln!("lean-report build: {error}");
-                2
-            }),
+            crate::ordinary::run(&root, &mut driver, &guard, &producer, regenerate, selected)
+                .unwrap_or_else(|error| {
+                    eprintln!("lean-report build: {error}");
+                    if error.is::<crate::sparse::FieldError>() {
+                        1
+                    } else {
+                        2
+                    }
+                }),
         )
     }
 
@@ -229,16 +239,6 @@ mod native {
                 }
                 return crate::regenerate::run(rest);
             }
-            [op, rest @ ..] if op == "record-build-work" => {
-                if let Err(error) = crate::build_work::record(rest) {
-                    let selected = env::current_exe()
-                        .ok()
-                        .and_then(|exe| profile(exe.parent()?).ok());
-                    eprintln!("{} {error}", crate::work_policy::diagnostic(selected));
-                    return 2;
-                }
-                return 0;
-            }
             [flag, root, op, tail @ ..] if flag == "--host-root" && op == "prepare-cache" => {
                 let regen = tail.first().is_some_and(|arg| arg == "--regenerate");
                 let host = !root.is_empty() && !root.as_bytes().starts_with(b"--");
@@ -262,9 +262,8 @@ mod native {
         #[test]
         fn recording_failures_keep_the_selected_callers_diagnostic() {
             use crate::work_policy::diagnostic;
-            assert_eq!(diagnostic(Some(Profile::Prepare)), "lean-report build:");
-            assert_eq!(diagnostic(Some(Profile::Work)), "LEAN_BUILD_WORK_UNKNOWN");
-            assert_eq!(diagnostic(None), "LEAN_BUILD_WORK_UNKNOWN");
+            assert_eq!(diagnostic(Profile::Prepare), "lean-report build:");
+            assert_eq!(diagnostic(Profile::Work), "LEAN_BUILD_WORK_UNKNOWN");
         }
 
         #[test]
@@ -327,9 +326,14 @@ mod native {
                 assert_eq!(selected, p);
                 for regen in [false, true] {
                     let cmd = prepare(host.path(), &exe, selected, regen);
-                    let mut args = vec!["-B", p.inputs(), "prepare-cache"];
+                    assert_eq!(cmd.get_program(), "bash");
+                    let mut args = vec![OsStr::new(CACHE_LAUNCHER), OsStr::new("--prebuilt")];
                     if regen {
-                        args.push("--regenerate");
+                        args.extend([
+                            exe.as_os_str(),
+                            OsStr::new("regenerate"),
+                            host.path().as_os_str(),
+                        ]);
                     }
                     assert_eq!(cmd.get_args().collect::<Vec<_>>(), args);
                     assert_eq!(cmd.get_current_dir(), Some(host.path()));
@@ -339,7 +343,6 @@ mod native {
                             .map(|(_, v)| v)
                     };
                     assert_eq!(var(REGENERATOR), regen.then_some(Some(exe.as_os_str())));
-                    assert_eq!(var(RECORDER), Some(Some(exe.as_os_str())));
                     assert_eq!(var(INSTALLED), (p == Profile::Work).then_some(None));
                 }
                 fs::remove_file(input)?;

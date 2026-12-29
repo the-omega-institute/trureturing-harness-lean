@@ -26,8 +26,8 @@ impl Profile {
     // New paths can coexist with previously installed, immutable snapshots.
     pub(crate) fn inputs(self) -> &'static str {
         match self {
-            Self::Work => "tools/lean-inspector/cache_work_phases.py",
-            Self::Prepare => "tools/lean-inspector/cache_prepare_phases.py",
+            Self::Work => "tools/lean-inspector/cache_work_profile.json",
+            Self::Prepare => "tools/lean-inspector/cache_prepare_profile.json",
         }
     }
 }

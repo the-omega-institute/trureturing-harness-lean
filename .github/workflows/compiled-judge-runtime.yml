@@ -1,10 +1,10 @@
 name: Compiled Lean judge runtime
 on:
   pull_request:
-    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', 'tools/report-prepare/src/inventory.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', 'tools/report-prepare/src/inventory.rs', 'compiler-cache/src/unique_json.rs', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', 'tools/report-prepare/src/inventory.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', 'tools/report-prepare/src/inventory.rs', 'compiler-cache/src/unique_json.rs', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:

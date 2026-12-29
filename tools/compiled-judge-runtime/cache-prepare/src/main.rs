@@ -3,6 +3,7 @@ mod build_work;
 #[path = "../../src/byte_match.rs"]
 mod byte_match;
 mod dispatch;
+mod interface;
 // The full shard writer is only dispatched by the Report worker.
 #[cfg_attr(
     not(verus_keep_ghost),
@@ -106,7 +107,7 @@ mod native {
 
     const FROZEN: &str = include_str!("../../frozen-inputs.txt");
     const INSTALLED: &str = "TRURETURING_CACHE_PREPARE_INSTALLED_ROOT";
-    const VIEW: &str = "TRURETURING_CACHE_VIEW_DRIVER";
+    pub(crate) const VIEW: &str = "TRURETURING_CACHE_VIEW_DRIVER";
     const REGENERATOR: &str = "STRATALINT_LEAN_REGENERATION_DRIVER";
     const PRODUCER: &str = "STRATALINT_LEAN_PRODUCER_DLL";
 
@@ -242,11 +243,11 @@ mod native {
         Ok(fs::read(installed)? == fs::read(exe.parent().unwrap().join(inputs))?)
     }
 
-    fn full_build() -> bool {
+    pub(crate) fn full_build() -> bool {
         env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"))
     }
 
-    fn locked(root: &Path, exe: &Path, workspace: bool, mode: bool) -> Result<()> {
+    pub(crate) fn locked(root: &Path, exe: &Path, workspace: bool, mode: bool) -> Result<()> {
         let bound = installed(root, exe)?;
         let home = env::home_dir().ok_or("missing writer guard directory")?;
         let (reading, writing) = guards(root, &home)?;
@@ -485,6 +486,15 @@ mod native {
     }
 
     pub(super) fn main(args: &[OsString]) -> u8 {
+        if env::args_os()
+            .next()
+            .is_some_and(|name| Path::new(&name).file_name() == Some(OsStr::new("lake")))
+        {
+            return crate::interface::run(args).unwrap_or_else(|error| {
+                eprintln!("lean-inspector-native: {error}");
+                1
+            });
+        }
         const NAME: &str = "trureturing-compiled-judge-runtime";
         match args {
             [op, rest @ ..]

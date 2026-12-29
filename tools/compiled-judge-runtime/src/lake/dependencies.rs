@@ -163,7 +163,10 @@ pub(super) fn interface(root: &Path, revision: &str, invoke: Runner) -> Result<(
         }
     }
     let program = inventory_program();
-    inventory(root, revision, &program, command(&program).arg(root))
+    inventory(
+        revision,
+        reg::output(root, &program, command(&program).arg(root)),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -175,14 +178,8 @@ pub(super) fn inventory_program() -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn inventory(
-    root: &Path,
-    revision: &str,
-    program: &str,
-    cmd: &mut Command,
-) -> Result<()> {
-    let bytes = reg::output(root, program, cmd)
-        .map_err(|e| format!("Reg interface inventory failed: {e}"))?;
+pub(super) fn inventory(revision: &str, output: Result<Vec<u8>>) -> Result<()> {
+    let bytes = output.map_err(|e| format!("Reg interface inventory failed: {e}"))?;
     let manifest: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Reg interface inventory failed: {e}"))?;
     let actual = manifest.get("revision").ok_or(

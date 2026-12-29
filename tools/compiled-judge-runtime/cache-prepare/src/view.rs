@@ -48,7 +48,7 @@ fn accept(regenerate: bool, count: usize, full: bool, sparse: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{private, run, targets};
+pub(crate) use native::{private, private_dir, project, run, targets};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -152,11 +152,11 @@ mod native {
         }
     }
 
-    fn project(from: &Path, to: &Path, except: &str) -> Result<()> {
+    pub(crate) fn project(from: &Path, to: &Path, except: &[&str]) -> Result<()> {
         for member in fs::read_dir(from)? {
             let member = member?;
             let name = member.file_name();
-            if name != except {
+            if !except.iter().any(|skip| name == *skip) {
                 symlink(member.path(), to.join(name))?;
             }
         }
@@ -188,10 +188,14 @@ mod native {
     }
 
     pub(crate) fn private(root: &Path, view: &Path) -> Result<bool> {
-        if view.parent() != Some(root.join("tools").as_path())
+        private_dir(&root.join("tools"), view, b".report-workspace-")
+    }
+
+    pub(crate) fn private_dir(parent: &Path, view: &Path, prefix: &[u8]) -> Result<bool> {
+        if view.parent() != Some(parent)
             || !view
                 .file_name()
-                .is_some_and(|name| name.as_bytes().starts_with(b".report-workspace-"))
+                .is_some_and(|name| name.as_bytes().starts_with(prefix))
         {
             return Ok(false);
         }
@@ -210,12 +214,12 @@ mod native {
         if !private(root, view)? || fs::read_dir(view)?.next().is_some() {
             return Err("expected an empty private Report workspace".into());
         }
-        project(&host, view, ".lake")?;
+        project(&host, view, &[".lake"])?;
         let cache = view.join(".lake");
         fs::create_dir(&cache)?;
         let original = host.join(".lake");
         if observed(&original, fs::metadata(&original))?.is_some_and(|f| f.is_dir()) {
-            project(&original, &cache, "config")?;
+            project(&original, &cache, &["config"])?;
         }
         let manifest: Manifest =
             serde_json::from_slice(&fs::read(host.join("lake-manifest.json"))?)?;

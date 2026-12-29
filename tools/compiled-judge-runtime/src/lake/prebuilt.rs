@@ -79,8 +79,66 @@ fn package(root: &Path, name: &str, revision: &str) -> Result<()> {
     Ok(())
 }
 
+// The installed inventory owns source and revision checks. Only its Lake
+// child uses a projected Reg. Keep both directories outside the child group.
 #[cfg(not(verus_keep_ghost))]
-fn packages(admission: &Admission) -> Result<()> {
+pub(crate) const REG_VIEW: &str = "TRURETURING_INVENTORY_VIEW";
+
+#[cfg(not(verus_keep_ghost))]
+fn inventory(root: &Path, revision: &str, exe: &Path) -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let program = dependencies::inventory_program();
+    let git = env::var_os("STRATALINT_LEAN_READER_GIT")
+        .filter(|git| !git.is_empty())
+        .ok_or("missing reader Git")?;
+    let adapter = root.join(GIT_ADAPTER);
+    require_file(&adapter)?;
+    if adapter.canonicalize()? != adapter
+        || fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0
+    {
+        return Err("reader Git adapter is unavailable".into());
+    }
+    let bin = tempfile::Builder::new()
+        .prefix("lean-interface-bin-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let shim = bin.path().canonicalize()?;
+    symlink(exe, shim.join("lake"))?;
+    symlink(adapter, shim.join("git"))?;
+    let path = env::var_os("PATH").ok_or("missing reader PATH")?;
+    let path = env::join_paths(std::iter::once(shim).chain(env::split_paths(&path)))?;
+    let view = tempfile::Builder::new()
+        .prefix(".reg-inventory-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)?;
+    let mut cmd = command(&program);
+    local(&mut cmd)
+        .current_dir(root)
+        .arg(root)
+        .env("PATH", path)
+        .env(REG_VIEW, view.path())
+        .env("STRATALINT_LEAN_READER_GIT", root.join(git))
+        .env("STRATALINT_LEAN_INVENTORY_READ_ONLY", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    let output = process::run(&mut cmd, process::Check::Inventory(&program))
+        .map_err(Into::into)
+        .and_then(|out| reg::checked(&program, out));
+    let result = dependencies::inventory(revision, output);
+    let cleanup = view.close().and(bin.close());
+    if let Err(error) = cleanup {
+        if result.is_ok() {
+            return Err(error.into());
+        }
+        eprintln!("cannot remove private interface workspace: {error}");
+    }
+    result
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn packages(admission: &Admission, exe: &Path) -> Result<()> {
     let root = admission.root();
     // Use the exact bytes already admitted under the install lock. A map
     // keyed by name would lose manifest order and repeated dependencies.
@@ -104,20 +162,13 @@ fn packages(admission: &Admission) -> Result<()> {
     {
         dependencies::checkout(root, "leanInspectorInterface")?;
         package(root, "leanInspectorInterface", revision)?;
-        let mut cmd = command("python3");
-        local(&mut cmd)
-            .arg("-B")
-            .arg(root.join("tools/lean-inspector/native.py"))
-            .arg("prebuilt-interface-inventory")
-            .arg(dependencies::inventory_program())
-            .arg(root);
-        dependencies::inventory(root, revision, "python3", &mut cmd)?;
+        inventory(root, revision, exe)?;
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn validate(admission: &Admission) -> Result<()> {
+fn validate(admission: &Admission, exe: &Path) -> Result<()> {
     admission.owned_lake()?;
     let root = admission.root();
     if let Some(revision) = admission.omega_pin()? {
@@ -125,7 +176,7 @@ fn validate(admission: &Admission) -> Result<()> {
             return Err(dependencies::omega_mismatch(root, revision));
         }
     }
-    packages(admission)
+    packages(admission, exe)
         .map_err(|e| format!("{e}. Run make lean-report-prepare for the selected scope.").into())
 }
 
@@ -183,7 +234,7 @@ pub(crate) fn run(
             return Ok(2);
         }
     };
-    if let Err(error) = validate(&admission) {
+    if let Err(error) = validate(&admission, exe) {
         eprintln!("{error}");
         return Ok(2);
     }

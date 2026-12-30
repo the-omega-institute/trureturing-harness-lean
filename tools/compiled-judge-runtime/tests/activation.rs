@@ -2200,6 +2200,24 @@ mod controls {
         let pin = root.join("lake-manifest.json");
         fs::remove_file(&pin).unwrap();
         Fixture::assert_run(invoke(), 2, "pin files are absent");
+        let targets = f.bin.join("targets");
+        symlink(env::current_exe().unwrap(), &targets).unwrap();
+        fs::remove_file(f.bin.join("dotnet")).unwrap();
+        for (args, operation) in [(WORK, "publish"), (FINAL, "finalize-lane")] {
+            for mut child in [facet(args), launch(args)] {
+                Fixture::assert_run(
+                    child
+                        .env("NATIVE_LANE", "1")
+                        .env("INPUT_OPERATION", operation)
+                        .output()
+                        .unwrap(),
+                    2,
+                    "pin files are absent",
+                );
+            }
+        }
+        symlink(env::current_exe().unwrap(), f.bin.join("dotnet")).unwrap();
+        fs::remove_file(targets).unwrap();
         for (count, error) in [
             ("", "pin files are absent"),
             ("-1", "lean-cache-run: invalid GIT_CONFIG_COUNT"),
@@ -2778,7 +2796,14 @@ mod controls {
             ("git", "TRURETURING_SHARD_READER_GIT"),
             ("dotnet", "TRURETURING_SHARD_READER_DOTNET"),
         ] {
-            env_assert(key, bin.join(tool));
+            if tool == "dotnet" && env::var_os("NATIVE_LANE").is_some() {
+                assert_eq!(env::var_os(key), None);
+                // Even an inherited external executable must not receive this request.
+                let miss = Command::new(tool).arg("--version").output().unwrap();
+                Fixture::assert_run(miss, 1, "missing shard reader command");
+            } else {
+                env_assert(key, bin.join(tool));
+            }
             assert_eq!(
                 fs::read_link(stage.join(tool)).unwrap(),
                 package.join(RUNTIME)
@@ -2966,6 +2991,94 @@ mod controls {
         fs::remove_file(&python).unwrap();
         symlink(env::current_exe().unwrap(), python).unwrap();
         Fixture::assert_run(unbound(), 0, "");
+    }
+
+    fn native_report_lanes() {
+        let f = Fixture::worker();
+        let proxy = f.bin.join("dotnet");
+        let reader = f.bin.join("targets");
+        symlink(env::current_exe().unwrap(), &reader).unwrap();
+        let lane = |args: &[&str], operation: &str| {
+            let mut cmd = f.launch(args);
+            cmd.env("NATIVE_LANE", "1")
+                .env("INPUT_OPERATION", operation)
+                .env("FULL_BUILD", "1")
+                .env("TRURETURING_SHARD_READER_DOTNET", f.bin.join("git"));
+            cmd
+        };
+        for (args, operation) in [(WORK, "publish"), (FINAL, "finalize-lane")] {
+            Fixture::assert_run(lane(args, operation).output().unwrap(), 0, "");
+        }
+        fs::remove_file(&proxy).unwrap();
+        for (args, operation) in [(WORK, "publish"), (FINAL, "finalize-lane")] {
+            Fixture::assert_run(lane(args, operation).output().unwrap(), 0, "");
+            let refusal = "dotnet is required";
+            f.refuse(lane(args, operation).env_remove("FULL_BUILD"), refusal);
+            f.refuse(
+                lane(args, operation).env_remove("TRURETURING_REPORT_TARGETS"),
+                refusal,
+            );
+            f.refuse(
+                lane(args, operation).env("TRURETURING_REPORT_TARGETS", "targets"),
+                refusal,
+            );
+            f.refuse(&mut lane(args, "reuse"), refusal);
+            f.refuse(lane(args, operation).env("FULL_BUILD", "0"), refusal);
+            f.refuse(&mut lane(&args[..args.len() - 1], operation), refusal);
+            let mut wrong = args.to_vec();
+            wrong[0] = "extract";
+            f.refuse(&mut lane(&wrong, operation), refusal);
+            f.refuse(lane(args, operation).arg("extra"), refusal);
+            for i in (1..args.len()).step_by(2) {
+                let mut other = args.to_vec();
+                other[i] = "--other";
+                f.refuse(&mut lane(&other, operation), refusal);
+            }
+        }
+        Fixture::assert_run(
+            lane(FINAL, "finalize-lane")
+                .env("NESTED", "1")
+                .output()
+                .unwrap(),
+            0,
+            "",
+        );
+        let publish = || lane(WORK, "publish");
+        let script = f.host.parent().unwrap().join("report_progress.py");
+        fs::rename(&script, script.with_extension("other")).unwrap();
+        symlink(script.with_extension("other"), &script).unwrap();
+        f.refuse(&mut publish(), "dotnet is required");
+        fs::remove_file(&script).unwrap();
+        fs::rename(script.with_extension("other"), &script).unwrap();
+        let python = f.bin.join("python3");
+        fs::remove_file(&python).unwrap();
+        f.refuse(&mut publish(), "dotnet is required");
+        symlink(env::current_exe().unwrap(), &python).unwrap();
+        let issuer = f.host.join("Meta/tools-release.json");
+        fs::write(&issuer, "{}").unwrap();
+        f.refuse(&mut publish(), "dotnet is required");
+        fs::remove_file(issuer).unwrap();
+        let companion = f.package.join(REPORT_COMPANION);
+        fs::remove_file(&companion).unwrap();
+        f.refuse(&mut publish(), "dotnet is required");
+        fs::copy(env::current_exe().unwrap(), &companion).unwrap();
+        fs::remove_file(&reader).unwrap();
+        f.refuse(&mut publish(), "dotnet is required");
+        fs::write(&reader, "not executable").unwrap();
+        f.refuse(&mut publish(), "dotnet is required");
+        fs::remove_file(&reader).unwrap();
+        symlink(env::current_exe().unwrap(), &reader).unwrap();
+        let dll = f.package.join("managed/StrataLint.Lean.dll");
+        let saved = f.package.join("saved");
+        fs::rename(&dll, &saved).unwrap();
+        f.refuse(&mut publish(), "StrataLint.Lean.dll");
+        fs::rename(saved, dll).unwrap();
+        Fixture::assert_run(
+            publish().env("DRIVER_STATUS", "41").output().unwrap(),
+            41,
+            "driver diagnostic",
+        );
+        assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
     }
 
     fn report_run_snapshot() {
@@ -5809,6 +5922,7 @@ for line in sys.stdin:
             ci_preparation_receipts,
             ci_dependencies,
             report_lake,
+            native_report_lanes,
             report_run_snapshot,
             report_host_argument,
             report_refusals,

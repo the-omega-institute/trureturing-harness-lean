@@ -70,6 +70,45 @@ fn facet_stage(full: bool, own_git: bool, own_python: bool) -> bool {
     full && own_git && own_python
 }
 
+// The protected publisher supplies the target reader for these two commands.
+// Leave all operand validation and diagnostics to report_progress.py.
+#[cfg_attr(verus_keep_ghost, verus_spec(native => ensures
+    native == (paired && full && targets && script@ == "report_progress.py".spec_bytes()
+        && ((operation@ == "publish".spec_bytes() && args.len() == 11
+            && args@[0]@ == "work".spec_bytes() && args@[1]@ == "--plan".spec_bytes()
+            && args@[3]@ == "--compiler-plan".spec_bytes() && args@[5]@ == "--lane".spec_bytes()
+            && args@[7]@ == "--parent-run".spec_bytes() && args@[9]@ == "--parent-attempt".spec_bytes())
+        || (operation@ == "finalize-lane".spec_bytes() && args.len() == 5
+            && args@[0]@ == "cache-final-lane".spec_bytes() && args@[1]@ == "--plan".spec_bytes()
+            && args@[3]@ == "--lane".spec_bytes()))),
+))]
+fn native_lane(
+    paired: bool,
+    full: bool,
+    targets: bool,
+    script: &[u8],
+    operation: &[u8],
+    args: &[&[u8]],
+) -> bool {
+    use crate::byte_match::same_bytes;
+    if !paired || !full || !targets || !same_bytes(script, "report_progress.py".as_bytes()) {
+        return false;
+    }
+    (args.len() == 11
+        && same_bytes(operation, "publish".as_bytes())
+        && same_bytes(args[0], "work".as_bytes())
+        && same_bytes(args[1], "--plan".as_bytes())
+        && same_bytes(args[3], "--compiler-plan".as_bytes())
+        && same_bytes(args[5], "--lane".as_bytes())
+        && same_bytes(args[7], "--parent-run".as_bytes())
+        && same_bytes(args[9], "--parent-attempt".as_bytes()))
+        || (args.len() == 5
+            && same_bytes(operation, "finalize-lane".as_bytes())
+            && same_bytes(args[0], "cache-final-lane".as_bytes())
+            && same_bytes(args[1], "--plan".as_bytes())
+            && same_bytes(args[3], "--lane".as_bytes()))
+}
+
 // Compare raw Unix arguments. The companion diagnoses missing or extra
 // operands for native.py. The materials stream has an exact four-word form.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures ({
@@ -490,10 +529,12 @@ mod native {
     fn executable(root: &Path, path: &[PathBuf], name: &str) -> Option<PathBuf> {
         path.iter()
             .map(|dir| root.join(dir).join(name))
-            .find(|file| {
-                fs::metadata(file)
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            })
+            .find(|file| is_executable(file))
+    }
+
+    fn is_executable(file: &Path) -> bool {
+        fs::metadata(file)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     }
 
     fn launch(
@@ -515,7 +556,7 @@ mod native {
         child
             .current_dir(root)
             .arg("-B")
-            .arg(script)
+            .arg(&script)
             .args(tail)
             .env(PRODUCER_DLL, &dll)
             .env(READER_DLL, &dll)
@@ -524,19 +565,36 @@ mod native {
             .env_remove(crate::lake::git::STAGE)
             .env_remove(WORKER_STAGE)
             .env_remove(WORKER_PYTHON);
-        // The private shims pin the original Git and .NET executables for
-        // the entire worker, even if a child later changes directory.
-        for (name, var) in [("git", READER_GIT), ("dotnet", READER_DOTNET)] {
-            let tool =
-                executable(root, &path, name).ok_or_else(|| format!("{name} is required"))?;
-            symlink(exe, stage.path().join(name))?;
-            child.env(var, tool);
-        }
-        if let Some(python) = python.filter(|_| {
+        let git = executable(root, &path, "git").ok_or("git is required")?;
+        symlink(exe, stage.path().join("git"))?;
+        child.env(READER_GIT, git);
+        let paired = python.filter(|_| {
             matches!(source_pin(root), Ok(false)) && require_file(&package.join(COMPANION)).is_ok()
-        }) {
+        });
+        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+        let targets = env::var_os("TRURETURING_REPORT_TARGETS")
+            .map(PathBuf::from)
+            .is_some_and(|file| file.is_absolute() && is_executable(&file));
+        let operation = env::var_os("INPUT_OPERATION").unwrap_or_default();
+        let words: Vec<_> = tail.iter().map(|arg| arg.as_bytes()).collect();
+        if super::native_lane(
+            paired.is_some(),
+            full,
+            targets,
+            script.file_name().unwrap_or_default().as_bytes(),
+            operation.as_bytes(),
+            &words,
+        ) {
+            // Keep the private reader identity but never forward a miss to .NET.
+            child.env_remove(READER_DOTNET);
+        } else {
+            let dotnet = executable(root, &path, "dotnet").ok_or("dotnet is required")?;
+            child.env(READER_DOTNET, dotnet);
+        }
+        symlink(exe, stage.path().join("dotnet"))?;
+        if let Some(python) = paired {
             symlink(exe, stage.path().join("python3"))?;
-            if env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1")) {
+            if full {
                 symlink(exe, stage.path().join("bash"))?;
             }
             child

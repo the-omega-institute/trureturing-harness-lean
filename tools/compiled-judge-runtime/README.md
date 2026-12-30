@@ -123,6 +123,15 @@ The finite dependency query first asks Make to build `leanInspector/dependencyRe
 
 ## Report shard inputs
 
+Run `trureturing-report-worker --host-root HOST report-worker prepare`
+with the full Report package before checking for reusable reports. The
+worker stages the Inspector projects first and runs the selected Reg tool.
+Then it adds the interface sources, reader helpers and remaining producer
+inputs from `runtime-files.txt` and `frozen-inputs.txt`. Both Report lanes
+hash these originals, including C# sources and scripts. Preparation copies
+them as data and checks the entire plan for conflicts before installation.
+The eight-file Actions package alone cannot supply these inputs.
+
 Both Report lanes use the selected checkout. The worker drops the donor
 environment setting. A source argument from an issued launcher is consumed
 without opening the path. Missing inputs use the pinned Mathlib producer.

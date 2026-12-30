@@ -1240,6 +1240,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/runtime.rs"
         }
       ],

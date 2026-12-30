@@ -342,7 +342,11 @@ mod controls {
             let interface = FILES.lines().filter(|s| {
                 s.starts_with("tools/lean-inspector-interface/") && s.ends_with(".lean")
             });
-            for name in [PROBE, GIT_ADAPTER, ROOTS].into_iter().chain(interface) {
+            for name in [PROBE, GIT_ADAPTER, ROOTS, NATIVE, UTILITY]
+                .into_iter()
+                .chain(interface)
+                .chain(FROZEN_INPUTS.lines())
+            {
                 assert!(!stage.join(name).exists(), "{name}");
             }
             if env::var_os("ADD_ISSUER").is_some() {
@@ -3001,7 +3005,12 @@ mod controls {
         shared_snapshot(&f, || f.launch(WORK));
     }
 
+    const NATIVE: &str = "tools/lean-inspector/native.py";
+    const UTILITY: &str = "tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs";
+    const PUBLISH: &str = "tools/scripts/worktree/lean-cache-publish.sh";
+
     fn report_prepare() {
+        use sha2::{Digest, Sha256};
         let f = Fixture::report();
         let readers = f.package.join("tools/scripts/worktree");
         let receipt = f.host.join("output");
@@ -3019,34 +3028,64 @@ mod controls {
             fs::read_to_string(f.package.join("runtime-files.txt")).unwrap(),
             FILES
         );
-        let mut installed = Vec::new();
-        for name in FILES
-            .lines()
-            .chain(RECOVERY.lines())
-            .filter(|s| s.starts_with("tools/"))
+        // The two readers share a package with the worker. Keep the other
+        // commands, reader-only sources and archive inventory out of the host.
+        let excluded = [
+            "tools/lean-inspector/tests/test_native_support.py",
+            "tools/lean-inspector/tests/test_typed_capacity.py",
+            "tools/scripts/workflow/ci_compute.py",
+            "tools/scripts/worktree/lean-cache-ensure.sh",
+            "tools/scripts/worktree/lean_artifact_inventory.py",
+            "tools/scripts/worktree/lean_cache_release.py",
+            "tools/scripts/worktree/lean_cache_release_io.py",
+            "tools/scripts/worktree/lean_cache_topology.py",
+            "tools/scripts/worktree/lean_compile_layers.py",
+            "tools/scripts/worktree/lean_module_shards.py",
+            "tools/scripts/worktree/lean_release_index.py",
+        ];
+        for name in excluded
+            .into_iter()
+            .chain(ARCHIVE_INPUTS.lines())
+            .chain([FACETS])
         {
+            assert!(!f.host.join(name).exists(), "{name}");
+        }
+        let mut names: Vec<_> = FILES
+            .lines()
+            .filter(|s| s.starts_with("tools/") && !excluded.contains(s))
+            .chain(FROZEN_INPUTS.lines())
+            .collect();
+        names.sort_unstable();
+        assert!(names.windows(2).all(|pair| pair[0] != pair[1]));
+        let mut material = Sha256::new();
+        let mut installed = Vec::new();
+        for name in names.into_iter().chain(RECOVERY.lines()) {
             let file = f.host.join(name);
-            if file.exists() {
-                assert_eq!(
-                    fs::read(&file).unwrap(),
-                    fs::read(f.package.join(name)).unwrap(),
-                    "{name}"
-                );
-                installed.push((file.clone(), fs::metadata(file).unwrap().ino()));
+            let source = f.package.join(name);
+            assert!(file.is_file(), "{name}");
+            let data = fs::read(&file).unwrap();
+            let meta = fs::metadata(&file).unwrap();
+            assert_eq!(data, fs::read(&source).unwrap(), "{name}");
+            assert_eq!(
+                meta.mode() & 0o111,
+                fs::metadata(source).unwrap().mode() & 0o111,
+                "{name}"
+            );
+            installed.push((file, meta.ino()));
+            if !RECOVERY.lines().any(|s| s == name) {
+                material.update(name);
+                material.update([0, (meta.mode() & 0o111) as u8]);
+                material.update(Sha256::digest(data));
             }
         }
-        let late = FILES
-            .lines()
-            .filter(|s| s.starts_with("tools/lean-inspector-interface/") && s.ends_with(".lean"));
-        for name in RECOVERY
-            .lines()
-            .chain([PROBE, GIT_ADAPTER, ROOTS])
-            .chain(late)
-        {
-            assert!(f.host.join(name).is_file(), "{name}");
+        assert_eq!(installed.len(), 151 + 183);
+        if env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").is_some() {
+            // #858 and the authenticated runtime have identical originals.
+            assert_eq!(
+                format!("{:x}", material.finalize()),
+                "9e71e08a65345953dfc8c128143ac5b3f1ce379fd278f3abed083c43c3fd4246"
+            );
         }
-        assert_eq!(installed.len(), 140 + 3 + 8);
-        assert!(!f.host.join(FACETS).exists());
         for space in SPACES {
             assert_eq!(
                 fs::read(f.host.join(space).join(".lake/package-overrides.json")).unwrap(),
@@ -3073,6 +3112,58 @@ mod controls {
         );
         Fixture::assert_run(f.prepare().output().unwrap(), 0, "");
         assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
+    }
+
+    fn report_producer_conflicts() {
+        let f = Fixture::report();
+        let source = f.package.join(PUBLISH);
+        let original = f.package.join("saved");
+        fs::rename(&source, &original).unwrap();
+        f.refuse(
+            f.prepare().env("PREPARE_FAIL", "1"),
+            "prepare Reg workspace",
+        );
+        f.refuse(&mut f.prepare(), PUBLISH);
+        symlink(&original, &source).unwrap();
+        f.refuse(&mut f.prepare(), "expected a regular file");
+        fs::remove_file(&source).unwrap();
+        let fifo = std::ffi::CString::new(source.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: NUL-terminated path in this fixture.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        f.refuse(&mut f.prepare(), "expected a regular file");
+        fs::remove_file(&source).unwrap();
+        fs::rename(&original, &source).unwrap();
+        f.refuse(
+            f.prepare().env("INDEXED", PUBLISH),
+            "restore the indexed host path",
+        );
+        assert!(!f.host.join("tools").exists());
+
+        let dest = f.host.join(PUBLISH);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, "local edit").unwrap();
+        f.refuse(&mut f.prepare(), "runtime file collision");
+        assert_eq!(fs::read(&dest).unwrap(), b"local edit");
+        fs::copy(&source, &dest).unwrap();
+        let mode = fs::metadata(&source).unwrap().mode() ^ 0o100;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(mode)).unwrap();
+        f.refuse(&mut f.prepare(), "runtime file collision");
+        assert_eq!(fs::metadata(&dest).unwrap().mode(), mode);
+        assert!(!f.host.join(NATIVE).exists());
+        assert!(!f.host.join(PROBE).exists());
+        fs::remove_file(&dest).unwrap();
+        Fixture::assert_run(f.prepare().output().unwrap(), 0, "");
+        assert_eq!(fs::read(&dest).unwrap(), fs::read(&source).unwrap());
+        fs::remove_file(f.host.join(UTILITY)).unwrap();
+        let guard = File::open(f.host.join(CACHE).join("install.lock")).unwrap();
+        guard.lock_shared().unwrap();
+        f.refuse(
+            &mut f.prepare(),
+            "tools installation guard is busy or unavailable",
+        );
+        guard.unlock().unwrap();
+        Fixture::assert_run(f.prepare().output().unwrap(), 0, "");
+        assert!(f.host.join(UTILITY).is_file());
     }
 
     fn report_host_argument() {
@@ -5713,6 +5804,7 @@ for line in sys.stdin:
         }
         for test in [
             report_prepare,
+            report_producer_conflicts,
             report_run,
             ci_preparation_receipts,
             ci_dependencies,

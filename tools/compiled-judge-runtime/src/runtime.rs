@@ -84,10 +84,8 @@ mod native {
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs;
-    use std::io::{self, Write};
+    use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::symlink;
-    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -145,60 +143,14 @@ mod native {
         Ok(paths)
     }
 
-    fn make_proxy(args: &[OsString]) -> u8 {
-        let nested_lean = matches!(args, [flag, host, target, targets]
-        if flag == "-C" && Some(host.as_os_str()) == env::var_os(MAKE_ROOT).as_deref()
-            && target == "lean"
-            && targets.as_bytes().strip_prefix(b"LEAN_TARGETS=").is_some_and(|names| !names.is_empty()));
-        let original_path = env::var_os(MAKE_PATH);
-        let search_path = original_path
-            .as_deref()
-            .unwrap_or_else(|| OsStr::new("/usr/bin:/bin"));
-        let mut error = io::Error::from(io::ErrorKind::NotFound);
-        for directory in env::split_paths(search_path) {
-            let mut make = command(directory.join("./make"));
-            if let Some(path) = &original_path {
-                make.env("PATH", path);
-            } else {
-                make.env_remove("PATH");
-            }
-            if nested_lean {
-                make.env(MARKER, "1");
-            }
-            let candidate_error = make.arg0("make").args(args).exec();
-            match candidate_error.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {}
-                io::ErrorKind::PermissionDenied => error = candidate_error,
-                _ => return exec_error("make", candidate_error),
-            }
-        }
-        exec_error("make", error)
-    }
-
-    fn judge_command(root: &Path, exe: &Path, stage: &Path, dll: &Path) -> Result<Command> {
-        let bin = stage.join("bin");
-        fs::create_dir(&bin)?;
-        symlink(exe, bin.join("make"))?;
-        let inherited_path = env::var_os("PATH");
-        let path = inherited_path
-            .clone()
-            .unwrap_or_else(|| "/usr/bin:/bin".into());
-        let paths_for_driver =
-            env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
-
+    fn judge_command(root: &Path, dll: &Path) -> Command {
         let mut driver = command(DRIVER);
         driver
             .arg("--host-root")
             .arg(root)
-            .env("PATH", paths_for_driver)
-            .env(MAKE_ROOT, root)
             .env("STRATALINT_LEAN_PRODUCER_DLL", dll)
             .env("STRATALINT_NATIVE_DOTNET_CLI", dll);
-        if let Some(inherited_path) = inherited_path {
-            driver.env(MAKE_PATH, inherited_path);
-        }
-
-        Ok(driver)
+        driver
     }
 
     fn snapshot_report_selection(path: &OsStr) -> Result<tempfile::NamedTempFile> {
@@ -347,12 +299,7 @@ mod native {
                     require_file(&managed.join(file))?;
                 }
                 (
-                    judge_command(
-                        &root,
-                        &exe,
-                        stage.path(),
-                        &managed.join("StrataLint.Lean.dll"),
-                    )?,
+                    judge_command(&root, &managed.join("StrataLint.Lean.dll")),
                     DRIVER,
                 )
             }
@@ -374,12 +321,7 @@ mod native {
     }
 
     pub fn main() -> u8 {
-        let mut args = env::args_os();
-        let name = args.next().unwrap_or_default();
-        let args: Vec<_> = args.collect();
-        if Path::new(&name).file_name() == Some(OsStr::new("make")) {
-            return make_proxy(&args);
-        }
+        let args: Vec<_> = env::args_os().skip(1).collect();
         match args.as_slice() {
             [flag] if flag == "report-archive-checks" => {
                 if let Err(error) = crate::archives::run() {

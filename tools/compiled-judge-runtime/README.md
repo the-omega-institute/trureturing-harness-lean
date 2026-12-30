@@ -14,7 +14,9 @@ trureturing-compiled-judge-runtime --host-root /absolute/host
 
 Use a Git worktree with the normal root Makefile, Lake manifests and Elan toolchain. Relative `TRURETURING_REG_CONFIG_DIR` values resolve from the host root. The default is `.config/mise/conf.d`. The launcher selects `trureturing-reg-workspace` through mise and `reg-workspace.toml`. It preserves existing `TRURETURING_INTERFACE_INVENTORY` and `TRURETURING_REG_MANIFEST` values and resolves missing values through `reg-interface.toml`.
 
-The launcher passes the absolute path of `managed/StrataLint.Lean.dll` as both `STRATALINT_LEAN_PRODUCER_DLL` and `STRATALINT_NATIVE_DOTNET_CLI`. A temporary `make` adapter sets `TRURETURING_COMPILED_JUDGE_RUNTIME=1` on the driver's `make -C HOST lean LEAN_TARGETS=…` call. It then executes the real `make` with the original PATH. The host Makefile uses that marker, the absent aggregate entry and both component pins to bypass aggregate installation for this scoped build. The original launcher still guards the build and compiled judge, and the driver runs typed capacity from its original working directory. Build and test processes see the current D5 and Reg worktree, including changed and untracked files.
+The driver calls the host's public `make lean` with four ordered targets. The launcher preserves the caller's PATH and Make options and clears the inherited Make adapter variables. The default host recipe uses its pinned Lake build. Explicit overrides in MAKEFLAGS can still select an older recipe on hosts that define one.
+
+The compiled test still runs through the cache reader, and the typed-capacity fixture still checks the managed runtime. For those stages the launcher supplies the absolute path of `managed/StrataLint.Lean.dll` as both `STRATALINT_LEAN_PRODUCER_DLL` and `STRATALINT_NATIVE_DOTNET_CLI`. Build and test processes see the current D5 and Reg worktree, including changed and untracked files.
 
 ## Files in the host
 

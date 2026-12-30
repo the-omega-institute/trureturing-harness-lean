@@ -48,6 +48,7 @@ mod report_trace;
 #[path = "../../shared/scoped_install.rs"]
 mod scoped_install;
 mod selection;
+mod units;
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
@@ -60,10 +61,11 @@ fn main() -> std::process::ExitCode {
         Version,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 12] = [
+    let entries: [(&[u8], Entry); 13] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
+        (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
         (b"report-discover-units", Entry::Run(discovery::run)),
         (b"report-deployment", Entry::Run(deployment::run)),

@@ -195,6 +195,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     if r.discovery {
         required.push("report-discover-units");
     }
+    // The three lane planners project compiler receipts with the UNIT_ROW binary.
+    if r.lanes {
+        required.push("report-select-units");
+    }
     let names: Vec<_> = required.iter().map(|s| s.as_bytes()).collect();
     let reply: Value = match first_missing(&names, &words) {
         Some(i) => json!({"missing": required[i]}),

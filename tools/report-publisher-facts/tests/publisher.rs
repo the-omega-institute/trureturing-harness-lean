@@ -3,6 +3,8 @@
 mod catalog;
 #[path = "publisher/deployment.rs"]
 mod deployment;
+#[path = "publisher/units.rs"]
+mod units;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -163,6 +165,7 @@ mod cases {
             "report-publisher-bindings",
             "report-merge-catalog",
             "report-discover-units",
+            "report-select-units",
             "report-observation-retry",
             "report-deployment",
             "report-unit-row",
@@ -330,7 +333,7 @@ mod cases {
                 "coordinate",
                 format!("report-unit-row report-lanes report-owner-lanes {facts} report-dispatch \
                          report-workers report-phase report-plan-job report-plan-source report-session \
-                         report-writer report-plan-artifact report-ready-wave report-group-reads report-merge-catalog"),
+                         report-writer report-plan-artifact report-ready-wave report-group-reads report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 [true, true],
                 false,
@@ -350,7 +353,7 @@ mod cases {
             (
                 "publish",
                 format!("report-unit-row report-unit-writes report-lanes {facts} report-worker-owner \
-                         report-wave report-compose-facts"),
+                         report-wave report-compose-facts report-select-units"),
                 "report-paired-shard",
                 [false, false],
                 false,
@@ -379,7 +382,7 @@ mod cases {
             (
                 "backfill",
                 format!("report-unit-row report-backfill-units report-lanes report-owner-lanes {facts} \
-                         report-compose-facts report-merge-catalog"),
+                         report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 [true, false],
                 true,
@@ -1314,6 +1317,7 @@ mod cases {
         invalid_sibling(root);
         commands(&install);
         super::catalog::check(&install);
+        super::units::check(&install);
         super::deployment::check(root, &install.join(NAME));
         inherited_facts(&install);
         for name in ["lean", "git"] {

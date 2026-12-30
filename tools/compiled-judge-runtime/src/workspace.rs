@@ -94,7 +94,6 @@ pub(crate) mod native {
         "tools/lean-inspector-reg/.lake/package-overrides.json",
         "tools/lean-inspector-interface/.lake/package-overrides.json",
     ];
-    pub(crate) const CACHE_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
     pub(crate) const ISSUER: &str = "Meta/tools-release.json";
 
     pub(crate) fn kind(path: &Path) -> io::Result<Option<FileType>> {

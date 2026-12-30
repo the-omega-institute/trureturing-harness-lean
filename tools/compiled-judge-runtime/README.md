@@ -189,7 +189,7 @@ The fallback retains the checkout descriptor. Its own receipt and Lake output st
 
 Verus checks the production decisions for receipt completeness, fallback count, exit precedence, Git routing, admission, repair, failure, cleanup, archive selection, observation and exit. Native tests cover path and file identity, process groups, signal delivery, JSON and filesystem effects. The directory lock coordinates participating writers. It cannot serialize arbitrary external filesystem changes.
 
-The compile-layer `fetch-mathlib` entry accepts no suffix arguments.
+New generic runtime builds reject `ensure-cache` and `fetch-mathlib` before installation.
 For local work, use the host's targeted build. Lake compiles missing dependencies in the current checkout.
 
 ## Build the high-memory roots

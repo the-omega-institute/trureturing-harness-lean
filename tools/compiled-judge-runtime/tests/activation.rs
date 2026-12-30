@@ -595,6 +595,9 @@ mod controls {
 
     fn mock(name: &str) {
         let args: Vec<_> = env::args().skip(1).collect();
+        if name == "lean" && env::var_os("PACKAGED_READER").is_some() {
+            return mock_hash_reader(&args);
+        }
         if name != "make" {
             assert_eq!(env::var_os(MARKER), None, "{name}");
         }
@@ -4467,10 +4470,6 @@ sys.exit(17)
             json!(["report-traces", [stage, live, ["B"], false]]),
             json!(["report-traces", [stage, live, ["C"], false]]),
             json!(["report-traces", [stage, live, ["A"], true]]),
-            json!(["report-readings",[{"A":key},["B"],[],[key,"valid"]]]),
-            json!(["report-readings",[{"A":key},["B"],[],[key,"invalid"]]]),
-            json!(["report-readings",[{"A":key},["B"],[],[key]]]),
-            json!(["report-readings",[{"A":key},[],[],["abc0123456789dee"]]]),
         ] {
             writeln!(input, "{request}").unwrap();
         }
@@ -4483,7 +4482,7 @@ sys.exit(17)
         Fixture::assert_run(output, 0, "");
         assert_eq!(
             json!(replies),
-            json!([[{"A":key},["A"],["A"]],null,null,[{},["A"],["A"]],[],["B"],null,null])
+            json!([[{"A":key},["A"],["A"]],null,null,[{},["A"],["A"]]])
         );
     }
 
@@ -4572,33 +4571,66 @@ assert worker.returncode == 0
         Fixture::assert_run(output, 0, "");
     }
 
+    fn mock_hash_reader(args: &[String]) {
+        use serde_json::{json, Value};
+        assert_eq!(
+            args,
+            ["--run", &env::var("PACKAGED_READER").unwrap(), "--stream"]
+        );
+        let mut starts = File::options()
+            .create(true)
+            .append(true)
+            .open("starts")
+            .unwrap();
+        writeln!(starts, "start").unwrap();
+        for line in io::stdin().lock().lines() {
+            let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let mut values = Vec::new();
+            for path in request["files"].as_array().unwrap() {
+                let path = path.as_str().unwrap();
+                assert!(path.ends_with(".zip"));
+                values.push(Path::new(path).file_stem().unwrap().to_str().unwrap());
+            }
+            let traces: Vec<_> = request["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| format!("{}.trace", p.as_str().unwrap()))
+                .collect();
+            assert_eq!(request["traces"], json!(traces));
+            for path in request["localTraces"].as_array().unwrap() {
+                let path = path.as_str().unwrap();
+                assert!(path.ends_with(".zip.trace"));
+                values.push(if path.ends_with("/Good.zip.trace") {
+                    "valid"
+                } else {
+                    "invalid"
+                });
+            }
+            match values.first().copied() {
+                Some("Broken") => {
+                    println!("{}", json!("malformed trace"));
+                    return;
+                }
+                Some("Short") => {
+                    values.pop();
+                }
+                Some("Extra") => values.push("extra"),
+                Some("Reverse") => values.reverse(),
+                _ => (),
+            }
+            println!("{}", json!(values));
+        }
+    }
+
     fn report_rows_and_hash_stream() {
         use serde_json::json;
         let f = Fixture::new();
-        let lean = f.bin.join("lean");
-        fs::write(&lean, r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-assert sys.argv[1] == "--run" and sys.argv[3] == "--stream"
-assert sys.argv[2] == os.environ["PACKAGED_READER"]
-with open("starts", "a") as log:
-    print("start",file=log)
-for line in sys.stdin:
-    request = json.loads(line)
-    files = request["files"]
-    assert request["traces"] == [p+".trace" for p in files]
-    assert all(p.endswith(".zip.trace") for p in request["localTraces"])
-    if any(p.endswith("/Broken.zip") for p in files):
-        print('"malformed trace"', flush=True)
-    else:
-        print(json.dumps([Path(p).stem for p in files]+["invalid"]*len(request["localTraces"])),flush=True)
-"#).unwrap();
-        fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(env::current_exe().unwrap(), f.bin.join("lean")).unwrap();
         let mut child = Command::new(f.package.join(RUNTIME))
-            .env(
-                "PATH",
-                format!("{}:{}", f.bin.display(), env::var("PATH").unwrap()),
-            )
+            .env_clear()
+            .env("PATH", &f.bin)
+            .env("FAKE_HOST", &f.host)
             .env(
                 "PACKAGED_READER",
                 f.package
@@ -4618,6 +4650,18 @@ for line in sys.stdin:
             json!(["report-row", ["lib", format!("{prefix}x"), members]]),
             json!(["report-fingerprint", ["lib", members]]),
             json!(["report-hash-stream",[f.host,f.host,f.host,{"B":"B","A":"A"},["C"],["D"]]]),
+            json!([
+                "report-hash-stream",
+                [f.host, f.host, f.host, {}, [], ["D"]]
+            ]),
+            json!([
+                "report-hash-stream",
+                [f.host, f.host, f.host, {}, ["Good", "C"], ["Good", "D"]]
+            ]),
+            json!(["report-hash-stream",[f.host,f.host,f.host,{"Short":"Short"},["Good"],[]]]),
+            json!(["report-hash-stream",[f.host,f.host,f.host,{"Extra":"Extra"},[],[]]]),
+            json!(["report-hash-stream",[f.host,f.host,f.host,{"Z":"Z","Reverse":"Reverse"},[],[]]]),
+            json!(["report-hash-stream",[f.host,f.host,f.host,{"A":"A"},["Good"],[]]]),
             json!(["report-hash-stream",[f.host,f.host,f.host,{"A":"wrong"},[],[]]]),
             json!(["report-hash-stream",[f.package,f.host,f.host,{"Broken":"hash"},[],[]]]),
             json!(["report-hash-stream",[f.package,f.host,f.host,{"A":"A"},[],[]]]),
@@ -4638,7 +4682,21 @@ for line in sys.stdin:
                                        "fingerprint":replies[2],"artifact_kind":"report"})
         );
         assert!(replies[1].is_null());
-        assert_eq!(json!(&replies[3..]), json!([["C", "D"], null, null, []]));
+        assert_eq!(
+            json!(&replies[3..]),
+            json!([
+                ["C", "D"],
+                ["D"],
+                ["C", "D", "Good"],
+                null,
+                null,
+                null,
+                [],
+                null,
+                null,
+                []
+            ])
+        );
         assert_eq!(
             fs::read_to_string(f.host.join("starts")).unwrap(),
             "start\n"

@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (key.len() == 16 && forall|i: int| 0 <= i < key.len() ==>
@@ -24,6 +24,51 @@ pub fn lake_hash(key: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+// Lake returns one hash per staged file in key order, followed by one
+// status per local trace. Never apply a partial answer to the checkout.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_some() == (
+        readings.len() == expected.len() + local
+        && forall|i: int| 0 <= i < expected.len() ==>
+            (#[trigger] expected@[i])@ == readings@[i]@
+    ),
+    match result {
+        Some(bad) => bad.len() == local && (forall|j: int| 0 <= j < local ==>
+            #[trigger] bad@[j] == (readings@[expected.len() + j]@ != "valid".spec_bytes())),
+        None => true,
+    },
+))]
+fn reconcile(expected: &[&[u8]], local: usize, readings: &[&[u8]]) -> Option<Vec<bool>> {
+    use crate::inspector_rows::equal_bytes;
+    if readings.len() < expected.len() || readings.len() - expected.len() != local {
+        return None;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= expected.len(), readings.len() == expected.len() + local,
+            forall|k: int| 0 <= k < i ==> (#[trigger] expected@[k])@ == readings@[k]@,
+        decreases expected.len() - i,
+    ))]
+    while i < expected.len() {
+        if !equal_bytes(expected[i], readings[i]) {
+            return None;
+        }
+        i += 1;
+    }
+    let mut bad = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant bad.len() <= local, readings.len() == expected.len() + local,
+            forall|k: int| 0 <= k < bad.len() ==>
+                #[trigger] bad@[k] == (readings@[expected.len() + k]@ != "valid".spec_bytes()),
+        decreases local - bad.len(),
+    ))]
+    while bad.len() < local {
+        let status = readings[expected.len() + bad.len()];
+        bad.push(!equal_bytes(status, "valid".as_bytes()));
+    }
+    Some(bad)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -94,7 +139,7 @@ mod native {
     }
 
     pub fn read(reader: &mut Option<Reader>, request: Value) -> Result<Value> {
-        let (root, stage, live, expected, local, invalid): (
+        let (root, stage, live, expected, local, mut invalid): (
             PathBuf,
             PathBuf,
             PathBuf,
@@ -131,7 +176,16 @@ mod native {
         };
         let values = stream.readings(request)?;
         *reader = Some(stream);
-        verify(json!([expected, local, invalid, values]))
+        let hashes: Vec<_> = expected.values().map(String::as_bytes).collect();
+        let readings: Vec<_> = values.iter().map(String::as_bytes).collect();
+        let bad = super::reconcile(&hashes, local.len(), &readings)
+            .ok_or("Lake artifact hash mismatch")?;
+        for (name, rejected) in local.into_iter().zip(bad) {
+            if rejected {
+                invalid.insert(name);
+            }
+        }
+        Ok(json!(invalid))
     }
 
     // A plain JSON Value would discard repeated keys, including keys in nested diagnostics.
@@ -244,24 +298,5 @@ mod native {
             }
         }
         Ok(json!([hashes, local, invalid]))
-    }
-
-    pub fn verify(request: Value) -> Result<Value> {
-        let (expected, local, mut invalid, readings): (Hashes, Vec<String>, Names, Vec<String>) =
-            serde_json::from_value(request)?;
-        if readings.len() != expected.len() + local.len()
-            || !expected.values().eq(readings.iter().take(expected.len()))
-        {
-            return Err("Lake artifact hash mismatch".into());
-        }
-        for (name, status) in local
-            .into_iter()
-            .zip(readings.into_iter().skip(expected.len()))
-        {
-            if status != "valid" {
-                invalid.insert(name);
-            }
-        }
-        Ok(json!(invalid))
     }
 }

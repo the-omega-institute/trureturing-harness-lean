@@ -9,11 +9,151 @@ pub fn report_manifest(regular: bool, size: u64) -> bool {
     regular && size > 0 && size <= 134217728
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result <==> (!occupied && !invalid_trace && !different),
+type Names = BTreeSet<String>;
+
+// The filesystem reader observes every file in the original order before
+// allowing any write. Only a missing path can contribute a new link.
+enum LocalFile {
+    Missing(String),
+    Occupied,
+    Trace,
+    Compared(bool),
+}
+
+type Member = (String, Vec<LocalFile>);
+
+struct Installation {
+    restored: Names,
+    install: Names,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn compatible(files: Seq<LocalFile>, invalid: bool) -> bool {
+        !files.contains(LocalFile::Occupied) && !files.contains(LocalFile::Compared(false))
+            && !(invalid && files.contains(LocalFile::Trace))
+    }
+
+    spec fn absent(files: Seq<LocalFile>) -> Set<String>
+        decreases files.len(),
+    {
+        if files.len() == 0 { Set::empty() }
+        else {
+            let rest = absent(files.drop_last());
+            match files.last() {
+                LocalFile::Missing(path) => rest.insert(path),
+                _ => rest,
+            }
+        }
+    }
+
+    spec fn planned(rows: Seq<Member>, end: nat, invalid: Set<String>) -> (Set<String>, Set<String>)
+        recommends end <= rows.len()
+        decreases end,
+    {
+        if end == 0 { (Set::empty(), Set::empty()) }
+        else {
+            let prior = planned(rows, (end - 1) as nat, invalid);
+            let (name, files) = rows[end - 1];
+            if compatible(files@, invalid.contains(name)) {
+                (prior.0.insert(name), prior.1.union(absent(files@)))
+            } else { prior }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == compatible(files@, invalid),
 ))]
-pub fn restore_member(occupied: bool, invalid_trace: bool, different: bool) -> bool {
-    !occupied && !invalid_trace && !different
+fn compatible_files(files: &[LocalFile], invalid: bool) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= files.len(),
+            forall|j: int| 0 <= j < i ==> {
+                let file = #[trigger] files@[j];
+                file != LocalFile::Occupied && file != LocalFile::Compared(false)
+                    && (!invalid || file != LocalFile::Trace)
+            },
+        decreases files.len() - i,
+    ))]
+    while i < files.len() {
+        match &files[i] {
+            LocalFile::Occupied | LocalFile::Compared(false) => return false,
+            LocalFile::Trace if invalid => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<String>(), invalid@.finite(),
+    ensures result.install@.finite(),
+        (result.restored@, result.install@) == planned(rows@, rows.len() as nat, invalid@),
+))]
+fn installation_plan(rows: Vec<Member>, invalid: &Names) -> Installation {
+    let mut plan = Installation {
+        restored: Names::new(),
+        install: Names::new(),
+    };
+    let mut inputs = rows.into_iter();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<String>(), invalid@.finite(),
+            plan.install@.finite(), inputs@.1 == rows@, 0 <= inputs@.0 <= rows.len(),
+            (plan.restored@, plan.install@) == planned(rows@, inputs@.0 as nat, invalid@),
+        decreases rows.len() - inputs@.0,
+    ))]
+    loop {
+        let Some((name, files)) = inputs.next() else {
+            return plan;
+        };
+        if compatible_files(&files, invalid.contains(&name)) {
+            plan.restored.insert(name);
+            plan.include_missing(files);
+        }
+    }
+}
+
+impl Installation {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires obeys_cmp::<String>(), old(self).install@.finite(),
+        ensures self.install@.finite(), self.restored@ == old(self).restored@,
+            self.install@ == old(self).install@.union(absent(files@)),
+    ))]
+    fn include_missing(&mut self, files: Vec<LocalFile>) {
+        let mut pending = files;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                obeys_cmp::<String>(),
+                self.install@.finite(), self.restored@ == old(self).restored@,
+                self.install@.union(absent(pending@)) == old(self).install@.union(absent(files@)),
+            decreases pending.len(),
+        ))]
+        while !pending.is_empty() {
+            if let LocalFile::Missing(path) = pending.pop().unwrap() {
+                self.install.insert(path);
+            }
+        }
+    }
+
+    // Return success only after the entire write has committed.
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires self.install@.finite(), !self.install@.is_empty() ==> write.requires((self.install,)),
+        ensures match result {
+            Ok(names) => names@ == self.restored@ &&
+                (self.install@.is_empty() || write.ensures((self.install,), Ok(()))),
+            Err(e) => !self.install@.is_empty() && write.ensures((self.install,), Err(e)),
+        },
+    ))]
+    fn commit<E, F: FnOnce(Names) -> Result<(), E>>(self, write: F) -> Result<Names, E> {
+        if !self.install.is_empty() {
+            write(self.install)?;
+        }
+        Ok(self.restored)
+    }
 }
 
 // A checkpoint after the last journaled link is the commit decision.
@@ -123,11 +263,12 @@ pub(crate) use native::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
+    use super::{LocalFile, Names};
     use crate::{inputs, policy};
     use flate2::read::GzDecoder;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::error::Error;
     use std::fs::{self, File, OpenOptions, Permissions};
     use std::io::{self, Read, Seek, Write};
@@ -135,7 +276,6 @@ mod native {
     use std::path::{Path, PathBuf};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    type Names = BTreeSet<String>;
     type Request = (PathBuf, u64, String, String, Names, Names, PathBuf);
 
     // Decode exactly the bytes that were hashed, even if the download is replaced.
@@ -330,8 +470,7 @@ mod native {
     pub fn conflicts(request: Value, apply: bool) -> Result<Value> {
         let (root, stage, groups, invalid): (PathBuf, PathBuf, Inventory, Names) =
             serde_json::from_value(request)?;
-        let mut restored = Names::new();
-        let mut install = Names::new();
+        let mut rows = Vec::with_capacity(groups.len());
         for (name, files) in groups {
             if !inputs::report_name(&name) {
                 return Err("invalid report module".into());
@@ -339,10 +478,7 @@ mod native {
             if apply && !member_paths(&name).installable(&files) {
                 return Err("unexpected installation path".into());
             }
-            let mut missing = Names::new();
-            let mut occupied = false;
-            let mut different = false;
-            let mut invalid_trace = false;
+            let mut observations = Vec::with_capacity(files.len());
             for file in files {
                 let relative = Path::new(&file);
                 if relative
@@ -357,37 +493,32 @@ mod native {
                     }
                 }
                 let live = root.join(relative);
-                match fs::symlink_metadata(&live) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        missing.insert(file);
-                    }
+                observations.push(match fs::symlink_metadata(&live) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => LocalFile::Missing(file),
                     Err(e) => return Err(e.into()),
                     Ok(m) if m.is_symlink() => return Err("unsafe local report".into()),
-                    Ok(m) if !m.is_file() => occupied = true,
-                    Ok(_) if file.ends_with(".trace") => invalid_trace |= invalid.contains(&name),
-                    Ok(_) => different |= !same_bytes(&live, &stage.join(relative))?,
+                    Ok(m) if !m.is_file() => LocalFile::Occupied,
+                    Ok(_) if file.ends_with(".trace") => LocalFile::Trace,
+                    Ok(_) => LocalFile::Compared(same_bytes(&live, &stage.join(relative))?),
+                });
+            }
+            rows.push((name, observations));
+        }
+        let plan = super::installation_plan(rows, &invalid);
+        if !apply {
+            return Ok(json!([plan.restored, plan.install]));
+        }
+        let restored = plan.commit(|install| {
+            let mask = InstallMask::block()?;
+            crate::scoped_install::install(&root, &stage, &install, || {
+                #[cfg(test)]
+                if let Some(inject) = AFTER_LINK.get() {
+                    inject();
                 }
-            }
-            if super::restore_member(occupied, invalid_trace, different) {
-                restored.insert(name);
-                install.extend(missing);
-            }
-        }
-        if apply {
-            if !install.is_empty() {
-                let mask = InstallMask::block()?;
-                crate::scoped_install::install(&root, &stage, &install, || {
-                    #[cfg(test)]
-                    if let Some(inject) = AFTER_LINK.get() {
-                        inject();
-                    }
-                    mask.check()
-                })?;
-            }
-            Ok(json!(restored))
-        } else {
-            Ok(json!([restored, install]))
-        }
+                mask.check()
+            })
+        })?;
+        Ok(json!(restored))
     }
 
     pub fn verify(request: Value, projections: bool) -> Result<Value> {
@@ -543,6 +674,80 @@ mod native {
             renameat(&staging, file.as_str(), &area, file.as_str())?;
         }
         Ok(json!(true))
+    }
+
+    #[test]
+    fn restore_only_complete_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("live");
+        let stage = tmp.path().join("stage");
+        let mut groups = Inventory::new();
+        for name in ["A", "B", "C", "D", "E", "F"] {
+            let p = member_paths(name);
+            let mut files = Names::from([p.archive, p.hash, p.trace]);
+            if name == "F" {
+                files.insert(p.facts);
+            }
+            for file in &files {
+                fs::create_dir_all(stage.join(file).parent().unwrap()).unwrap();
+                fs::write(stage.join(file), name).unwrap();
+            }
+            groups.insert(name.to_owned(), files);
+        }
+        let a = member_paths("A");
+        let b = member_paths("B");
+        let c = member_paths("C");
+        let d = member_paths("D");
+        let e = member_paths("E");
+        let f = member_paths("F");
+        fs::create_dir_all(live.join(&a.hash).parent().unwrap()).unwrap();
+        // A's ZIP is missing, but its later conflicting hash vetoes the whole member.
+        fs::write(live.join(&a.hash), "other").unwrap();
+        fs::create_dir(live.join(&b.archive)).unwrap();
+        fs::write(live.join(&c.trace), "C").unwrap();
+        for file in &groups["D"] {
+            fs::write(live.join(file), "D").unwrap();
+        }
+        fs::write(live.join(&e.archive), "E").unwrap();
+        let request = json!([live, stage, groups, ["C", "E"]]);
+        let accepted = json!(["D", "E", "F"]);
+        let mut missing = groups["F"].clone();
+        missing.extend([e.hash.clone(), e.trace.clone()]);
+        // E's trace is absent. Only C has an existing invalid trace.
+        assert_eq!(
+            conflicts(request.clone(), false).unwrap(),
+            json!([accepted, missing])
+        );
+        assert!(!live.join(&e.hash).exists());
+
+        // A conflict must not hide a later I/O error.
+        std::os::unix::fs::symlink("absent", live.join(&a.trace)).unwrap();
+        assert_eq!(
+            conflicts(request.clone(), true).unwrap_err().to_string(),
+            "unsafe local report"
+        );
+        fs::remove_file(live.join(&a.trace)).unwrap();
+
+        // The last staged file is absent. Earlier links must not survive.
+        fs::remove_file(stage.join(&f.facts)).unwrap();
+        assert!(conflicts(request.clone(), true).is_err());
+        assert!(missing.iter().all(|p| !live.join(p).exists()));
+        fs::write(stage.join(&f.facts), "F").unwrap();
+        assert_eq!(conflicts(request.clone(), true).unwrap(), accepted);
+        for file in &missing {
+            assert!(same_bytes(&live.join(file), &stage.join(file)).unwrap());
+        }
+        assert!(!live.join(&a.archive).exists() && !live.join(&a.trace).exists());
+        assert!(!live.join(&b.hash).exists() && !live.join(&c.archive).exists());
+        assert_eq!(fs::read(live.join(&a.hash)).unwrap(), b"other");
+        assert_eq!(
+            conflicts(json!([live, stage, groups, ["C"]]), false).unwrap(),
+            json!([accepted, []])
+        );
+        assert!(super::installation_plan(Vec::new(), &Names::new())
+            .commit::<(), _>(|_| panic!("empty installation attempted a write"))
+            .unwrap()
+            .is_empty());
     }
 
     // Only the selected child process installs this hook. Exercise the real

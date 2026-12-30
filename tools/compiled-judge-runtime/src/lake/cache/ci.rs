@@ -94,27 +94,6 @@ fn cleanup(created: bool, same_directory: bool, stamp_absent: bool) -> bool {
     created && same_directory && stamp_absent
 }
 
-enum AdmissionStep {
-    PinError,
-    NeedFull,
-    Resolve,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(step => ensures
-    (step == AdmissionStep::PinError) <==> !pins,
-    (step == AdmissionStep::NeedFull) <==> (pins && !full),
-    (step == AdmissionStep::Resolve) <==> (pins && full),
-))]
-fn preflight(pins: bool, full: bool) -> AdmissionStep {
-    if !pins {
-        AdmissionStep::PinError
-    } else if !full {
-        AdmissionStep::NeedFull
-    } else {
-        AdmissionStep::Resolve
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
     signal.is_some() ==> code == signal.unwrap(),
     signal.is_none() ==> code == result,
@@ -135,8 +114,7 @@ pub(super) use native::Partition;
 mod native {
     use super::super::*;
     use super::{
-        archive_check, cleanup, degraded, executable, exit_code, plan, preflight, AdmissionStep,
-        ArchiveCheck, Plan,
+        archive_check, cleanup, degraded, executable, exit_code, plan, ArchiveCheck, Plan,
     };
     use admission::{Admission, Failure};
     use archive::Attempt;
@@ -592,32 +570,25 @@ mod native {
     }
 
     struct Prepared {
-        guard: Option<Admission>,
+        guard: Admission,
         line: Vec<u8>,
         owner: Vec<u8>,
         interfaces: Vec<(&'static str, PathBuf)>,
     }
 
-    fn first(root: &Path, journal: &mut Journal, authorized: bool) -> Result<Option<Prepared>> {
-        let pins = private_pins(root);
-        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+    fn first(root: &Path, journal: &mut Journal) -> Result<Option<Prepared>> {
         let Private {
             pins,
             owner,
             interfaces,
-        } = match preflight(pins.is_ok(), full || authorized) {
-            AdmissionStep::PinError => {
-                let error = pins.err().expect("pin error");
+        } = match private_pins(root) {
+            Ok(inputs) => inputs,
+            Err(error) => {
                 let line = Failure::Pin(error.to_string()).render(root)?;
                 journal.receipt(&line, false);
                 command::emit(io::stderr(), &line)?;
                 return Ok(None);
             }
-            AdmissionStep::NeedFull => {
-                command::diagnostic(format_args!("ensure-cache requires explicit FULL_BUILD=1; use make lean LEAN_TARGETS for scoped builds"));
-                return Ok(None);
-            }
-            AdmissionStep::Resolve => pins?,
         };
         let program = match resolve(root) {
             Ok(path) => path,
@@ -641,8 +612,6 @@ mod native {
         };
         match prepare(&guard, &program, Some(journal))? {
             Outcome::Ready(line) => {
-                // Only prepare-dependencies continues under this admission.
-                let guard = authorized.then_some(guard);
                 journal.receipt(&line, true);
                 command::emit(io::stdout(), &line)?;
                 Ok(Some(Prepared {
@@ -662,36 +631,33 @@ mod native {
         }
     }
 
-    fn run(root: &Path, dependencies: bool) -> Result<u8> {
-        let log = dependencies
-            .then(|| fallback::Log::open(root))
-            .transpose()?;
+    fn run(root: &Path) -> Result<u8> {
+        let mut log = fallback::Log::open(root)?;
         let mut journal = Journal::start(root);
-        let first = first(root, &mut journal, dependencies);
+        let first = first(root, &mut journal);
         let signal = process::signal_exit();
         let code = exit_code(if matches!(first, Ok(Some(_))) { 0 } else { 2 }, signal);
         // The maintenance event and runner log belong to preparation alone.
         journal.finish(code, signal.is_some());
         let mut first = first?;
-        let Some(mut log) = log else { return Ok(code) };
         let line = first
             .as_mut()
             .map_or_else(Vec::new, |ready| std::mem::take(&mut ready.line));
         fallback::finish(&mut log, code, &line, |tmp| {
             let ready = first.ok_or("missing prepared checkout")?;
-            let mut guard = ready.guard.ok_or("missing preparation guard")?;
+            let mut guard = ready.guard;
             fetch(&mut guard, tmp, &ready.owner, ready.interfaces)
         })
     }
 
-    pub(crate) fn ensure(host: &Path, dependencies: bool) -> u8 {
+    pub(crate) fn ensure(host: &Path) -> u8 {
         let result = (|| -> Result<u8> {
             if env::var_os("GITHUB_ACTIONS").as_deref() != Some(OsStr::new("true")) {
                 return Err("ensure-cache is an Actions command".into());
             }
             let root = host.canonicalize()?;
             let scope = crate::interrupt::start(crate::interrupt::record)?;
-            let result = run(&root, dependencies);
+            let result = run(&root);
             let signal = scope.finish();
             let code = exit_code(result.as_ref().copied().unwrap_or(2), signal);
             if signal.is_some() {

@@ -185,6 +185,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     bind("ASSIGNED_FACTS", r.assigned, &["report-assigned-facts"]);
     bind("COMPOSER", r.composer, &["report-compose-facts"]);
 
+    // Both catalog writers use the existing UNIT_ROW executable.
+    if r.owners {
+        required.push("report-merge-catalog");
+    }
     let names: Vec<_> = required.iter().map(|s| s.as_bytes()).collect();
     let reply: Value = match first_missing(&names, &words) {
         Some(i) => json!({"missing": required[i]}),

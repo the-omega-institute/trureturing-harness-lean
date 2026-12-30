@@ -50,6 +50,21 @@ fn stop_search(final_lane: bool, status: Option<u16>) -> bool {
     final_lane && matches!(status, Some(403 | 429))
 }
 
+// A redirected GET may keep the inventory header only within the same origin.
+// Once stripped it cannot come back, including on a redirect to the first host.
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    next.is_some() <==> (followed < 20 && (status == 301 || status == 302 ||
+        status == 303 || status == 307 || status == 308)),
+    next.is_some() ==> (next.unwrap() <==> authorized && same_origin),
+))]
+fn redirect_get(status: u16, followed: u8, authorized: bool, same_origin: bool) -> Option<bool> {
+    if followed < 20 && matches!(status, 301 | 302 | 303 | 307 | 308) {
+        Some(authorized && same_origin)
+    } else {
+        None
+    }
+}
+
 // A reservation is not idempotent. Retry a throttled reservation, but reconcile
 // an ambiguous one against the exact key instead of creating a second upload.
 #[cfg_attr(verus_keep_ghost, verus_spec(delay => ensures

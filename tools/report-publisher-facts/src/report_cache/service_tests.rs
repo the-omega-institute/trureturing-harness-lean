@@ -68,7 +68,12 @@ impl Remote for Service {
         if state.mode == "lane-quota" && prefix == "lean-report-facet-v1-" {
             return Ok(json!({"total_count":19000,"actions_caches":[]}));
         }
-        if state.mode == "lane-quota" && state.calls.len() > 18 {
+        if state.mode == "lane-quota"
+            && prefix
+                .strip_prefix("lean-report-facet-v1-")
+                .and_then(|s| s.strip_suffix('-'))
+                .is_some_and(|id| u16::from_str_radix(id, 16).unwrap() >= 16)
+        {
             return Err(Failure::http(429));
         }
         let entries = state
@@ -418,7 +423,7 @@ fn quota_stops_a_final_lane_after_checkpointing_and_preserves_other_readers() {
         let out = root.join(lane);
         let final_lane = lane == "finalize-lane";
         let mut state = remote.0.lock().unwrap();
-        for id in ids.iter().take(if final_lane { 0 } else { 101 }) {
+        for id in ids.iter().take(if final_lane { 16 } else { 101 }) {
             state.entries.insert(
                 format!("lean-report-facet-v1-{id}-{}-1-{SOURCE}", digest(b"x")),
                 b"x".to_vec(),
@@ -441,10 +446,16 @@ fn quota_stops_a_final_lane_after_checkpointing_and_preserves_other_readers() {
         let files = read_json(&out.join("hits.json"));
         assert_eq!(
             files.as_object().unwrap().len(),
-            if final_lane { 0 } else { 101 }
+            if final_lane { 16 } else { 101 }
         );
         match lane {
-            "finalize-lane" => assert!((18..=33).contains(&count)),
+            "finalize-lane" => {
+                assert!((18..=25).contains(&count));
+                for id in &ids[..16] {
+                    assert_eq!(files[id]["source"], SOURCE);
+                    assert_eq!(fs::read(out.join(format!("{id}.tar.gz"))).unwrap(), b"x");
+                }
+            }
             "pull_request" => assert_eq!(count, 129),
             _ => assert_eq!(count, 2),
         }

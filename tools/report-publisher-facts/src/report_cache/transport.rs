@@ -1,13 +1,13 @@
 #![cfg(not(verus_keep_ghost))]
 //! HTTP boundary for the Report cache. Blob requests carry no GitHub headers.
-use super::{retry_ms, Phase};
+use super::{redirect_get, retry_ms, Phase};
 use serde_json::{json, Value};
 use std::{
     env, fmt,
     io::{self, Read},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use ureq::{
     http::{Response, Uri},
@@ -162,8 +162,60 @@ pub(super) fn https(raw: &str) -> Result<Uri> {
     Ok(uri)
 }
 
-fn checked(reply: std::result::Result<Response<Body>, ureq::Error>) -> Result<Body> {
-    let response = reply.map_err(|_| Failure::interrupted())?;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn redirect_destination(current: &Uri, location: &str) -> Result<Uri> {
+    let invalid = |_| Failure::invalid("Invalid cache redirect");
+    let base = current.to_string();
+    let absolute = fluent_uri::Uri::parse(base.as_str()).map_err(invalid)?;
+    let destination = fluent_uri::UriRef::parse(location)
+        .map_err(invalid)?
+        .resolve_against(&absolute)
+        .map_err(|_| Failure::invalid("Invalid cache redirect"))?;
+    https(destination.strip_fragment().as_str())
+}
+
+// Keep one deadline across every hop. RPC and upload never enter this path.
+fn follow_get<T>(
+    mut uri: Uri,
+    mut authorized: bool,
+    mut issue: impl FnMut(Uri, bool, Duration) -> Result<Response<T>>,
+) -> Result<Response<T>> {
+    let start = Instant::now();
+    for followed in 0..=20 {
+        let remaining = REQUEST_TIMEOUT.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(Failure::interrupted());
+        }
+        let response = issue(uri.clone(), authorized, remaining)?;
+        if !response.status().is_redirection() {
+            return Ok(response);
+        }
+        let Some(location) = response.headers().get("location") else {
+            return Ok(response);
+        };
+        let dest = redirect_destination(
+            &uri,
+            location
+                .to_str()
+                .map_err(|_| Failure::invalid("Invalid cache redirect"))?,
+        )?;
+        let same = uri
+            .host()
+            .unwrap()
+            .eq_ignore_ascii_case(dest.host().unwrap())
+            && uri.port_u16().unwrap_or(443) == dest.port_u16().unwrap_or(443);
+        let Some(keep) = redirect_get(response.status().as_u16(), followed, authorized, same)
+        else {
+            return Ok(response);
+        };
+        authorized = keep;
+        uri = dest;
+    }
+    unreachable!("redirect_get limits each GET to twenty redirects")
+}
+
+fn checked<T>(response: Response<T>) -> Result<T> {
     if !response.status().is_success() {
         let delay = response
             .headers()
@@ -183,7 +235,7 @@ fn checked(reply: std::result::Result<Response<Body>, ureq::Error>) -> Result<Bo
     Ok(response.into_body())
 }
 
-fn decoded(reply: std::result::Result<Response<Body>, ureq::Error>) -> Result<Value> {
+fn decoded(reply: Response<Body>) -> Result<Value> {
     let mut bytes = Vec::new();
     checked(reply)?.into_reader().read_to_end(&mut bytes)?;
     serde_json::from_slice(&bytes).map_err(|_| Failure::invalid("invalid cache response"))
@@ -199,13 +251,30 @@ impl Http {
             .https_only(true)
             .max_redirects(0)
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(45)))
+            .timeout_global(Some(REQUEST_TIMEOUT))
             .build()
             .new_agent();
         Self {
             agent,
             requests: Default::default(),
         }
+    }
+    fn read(&self, url: &str, inventory: bool) -> Result<Response<Body>> {
+        follow_get(https(url)?, inventory, |uri, authorized, remaining| {
+            let mut request = self
+                .agent
+                .get(uri)
+                .config()
+                .timeout_global(Some(remaining))
+                .build();
+            if inventory {
+                request = request.header("Accept", "application/vnd.github+json");
+            }
+            if authorized {
+                request = request.header("Authorization", auth("GH_TOKEN")?);
+            }
+            request.call().map_err(|_| Failure::interrupted())
+        })
     }
     pub(super) fn summary(&self) {
         let [api, rpc, download, upload] = self.requests.each_ref().map(|n| n.load(Relaxed));
@@ -228,13 +297,7 @@ impl Remote for Http {
         // Prefixes have already passed the family and digest parser.
         self.requests[0].fetch_add(1, Relaxed);
         let url=format!("https://api.github.com/repos/the-omega-institute/trureturing/actions/caches?ref=refs%2Fheads%2Fdev&key={prefix}&per_page=100&sort=created_at&direction=desc&page={page}");
-        decoded(
-            self.agent
-                .get(&url)
-                .header("Authorization", auth("GH_TOKEN")?)
-                .header("Accept", "application/vnd.github+json")
-                .call(),
-        )
+        decoded(self.read(&url, true)?)
     }
     fn rpc(&self, method: &'static str, args: Value) -> Result<Value> {
         let base = env::var("ACTIONS_RESULTS_URL")
@@ -250,13 +313,13 @@ impl Remote for Http {
                 .post(&dest)
                 .header("Authorization", auth("ACTIONS_RUNTIME_TOKEN")?)
                 .content_type("application/json")
-                .send(args.to_string().as_bytes()),
+                .send(args.to_string().as_bytes())
+                .map_err(|_| Failure::interrupted())?,
         )
     }
     fn get(&self, url: &str) -> Result<Box<dyn Read>> {
-        let uri = https(url)?;
         self.requests[2].fetch_add(1, Relaxed);
-        Ok(Box::new(checked(self.agent.get(uri).call())?.into_reader()))
+        Ok(Box::new(checked(self.read(url, false)?)?.into_reader()))
     }
     fn put(&self, url: &str, size: u64, data: &mut dyn Read) -> Result<()> {
         let uri = https(url)?;
@@ -269,7 +332,8 @@ impl Remote for Http {
                 .header("x-ms-date", httpdate::fmt_http_date(SystemTime::now()))
                 .content_type("application/octet-stream")
                 .header("Content-Length", size.to_string())
-                .send(SendBody::from_reader(data)),
+                .send(SendBody::from_reader(data))
+                .map_err(|_| Failure::interrupted())?,
         )?;
         Ok(())
     }
@@ -278,6 +342,94 @@ impl Remote for Http {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn redirect(status: u16, location: &str) -> Response<&'static str> {
+        Response::builder()
+            .status(status)
+            .header("Location", location)
+            .body("")
+            .unwrap()
+    }
+    #[test]
+    fn signed_download_and_readback_retain_the_final_bytes_and_deadline() {
+        for status in [301, 302, 303, 307, 308] {
+            let start = https("https://blob.invalid/download?sig=first").unwrap();
+            let mut calls = Vec::new();
+            let mut deadline = REQUEST_TIMEOUT;
+            let response = follow_get(start, false, |uri, with_auth, remaining| {
+                assert!(!with_auth);
+                assert!(remaining <= deadline);
+                deadline = remaining;
+                calls.push(uri.to_string());
+                Ok(match calls.len() {
+                    1 => redirect(status, "https://cdn.invalid/dir/blob?sig=next%2Fvalue"),
+                    2 => redirect(status, "../file?sig=final%2Bvalue#section"),
+                    3 => Response::new("payload"),
+                    _ => panic!("unexpected GET"),
+                })
+            })
+            .unwrap();
+            assert_eq!(checked(response).unwrap(), "payload");
+            assert_eq!(
+                calls,
+                [
+                    "https://blob.invalid/download?sig=first",
+                    "https://cdn.invalid/dir/blob?sig=next%2Fvalue",
+                    "https://cdn.invalid/file?sig=final%2Bvalue"
+                ]
+            );
+        }
+    }
+    #[test]
+    fn inventory_authorization_cannot_return_after_an_origin_change() {
+        for next in ["//new.invalid/x", "https://api.invalid:444/x"] {
+            let mut auth = Vec::new();
+            let initial = https("https://api.invalid/a").unwrap();
+            let response = follow_get(initial, true, |_, allowed, _| {
+                auth.push(allowed);
+                Ok(match auth.len() {
+                    1 => redirect(302, "https://API.invalid:443/b"),
+                    2 => redirect(307, next),
+                    3 => redirect(301, "https://api.invalid/c"),
+                    4 => Response::new("data"),
+                    _ => panic!("unexpected GET"),
+                })
+            })
+            .unwrap();
+            assert_eq!(auth, [true, true, false, false]);
+            assert_eq!(checked(response).unwrap(), "data");
+        }
+    }
+    #[test]
+    fn unsafe_or_excessive_redirects_stop_before_the_next_request() {
+        let initial = https("https://blob.invalid/x").unwrap();
+        for target in [
+            "http://other.invalid/x",
+            "https://u:p@other.invalid/?sig=hidden",
+        ] {
+            let mut calls = 0;
+            let failure = follow_get(initial.clone(), false, |_, _, _| {
+                calls += 1;
+                Ok(redirect(307, target))
+            })
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            assert!(!failure.to_string().contains("hidden"));
+        }
+        let mut calls = 0;
+        let looped = follow_get(initial, false, |_, _, _| {
+            calls += 1;
+            Ok(redirect(302, "/loop"))
+        })
+        .unwrap();
+        assert_eq!(calls, 21);
+        assert_eq!(checked(looped).unwrap_err().status, Some(302));
+        // The upload and RPC paths check the initial response directly.
+        assert_eq!(
+            checked(redirect(307, "/write")).unwrap_err().status,
+            Some(307)
+        );
+        assert_eq!(Http::new().agent.config().max_redirects(), 0);
+    }
     #[test]
     fn delay_seconds_and_dates() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(600);

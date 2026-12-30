@@ -24,8 +24,36 @@ fn option_width(option: bool, terminal: bool, takes_argument: bool) -> usize {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+// Preserve the projected inventory's narrow Git command set after global options.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (args.len() > 0 && (
+        args@[0]@ == "rev-parse".spec_bytes() || args@[0]@ == "ls-tree".spec_bytes()
+        || args@[0]@ == "ls-files".spec_bytes() || args@[0]@ == "cat-file".spec_bytes()
+        || (args.len() >= 2 && args@[0]@ == "remote".spec_bytes() && args@[1]@ == "get-url".spec_bytes())
+        || (args.len() == 3 && args@[0]@ == "diff".spec_bytes() && args@[1]@ == "--exit-code".spec_bytes()
+            && args@[2]@ == "HEAD".spec_bytes()))),
+))]
+fn inventory_command(args: &[&[u8]]) -> bool {
+    use crate::byte_match::same_bytes;
+    !args.is_empty()
+        && (same_bytes(args[0], "rev-parse".as_bytes())
+            || same_bytes(args[0], "ls-tree".as_bytes())
+            || same_bytes(args[0], "ls-files".as_bytes())
+            || same_bytes(args[0], "cat-file".as_bytes())
+            || (args.len() >= 2
+                && same_bytes(args[0], "remote".as_bytes())
+                && same_bytes(args[1], "get-url".as_bytes()))
+            || (args.len() == 3
+                && same_bytes(args[0], "diff".as_bytes())
+                && same_bytes(args[1], "--exit-code".as_bytes())
+                && same_bytes(args[2], "HEAD".as_bytes())))
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{proxy, Reader};
+pub(crate) use native::{configure_report, proxy, Reader, STAGE};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::workspace::native::{command, exit_status, Result};
@@ -42,7 +70,20 @@ mod native {
         process::{Command, Stdio},
     };
 
-    const STAGE: &str = "TRURETURING_CI_GIT_STAGE";
+    pub(crate) const STAGE: &str = "TRURETURING_CI_GIT_STAGE";
+
+    // Called only at entry to the dedicated, single-threaded shard process,
+    // before signal handlers or child threads start. Pins, Reg, Lake and
+    // their children must see the same Git settings and the original producer.
+    pub(crate) fn configure_report(stage: &Path) -> Result<()> {
+        let count = env::var_os("GIT_CONFIG_COUNT").unwrap_or_default();
+        let (index, next) = crate::reader_git::report_index(count.as_bytes())?;
+        env::set_var(STAGE, stage);
+        env::set_var(format!("GIT_CONFIG_KEY_{index}"), "diff.autoRefreshIndex");
+        env::set_var(format!("GIT_CONFIG_VALUE_{index}"), "false");
+        env::set_var("GIT_CONFIG_COUNT", next.to_string());
+        Ok(())
+    }
 
     #[derive(Debug)]
     pub(crate) struct Reader {
@@ -115,8 +156,21 @@ mod native {
     }
 
     fn run(stage: &Path, exe: &Path, args: &[OsString]) -> Result<u8> {
-        let git =
-            PathBuf::from(env::var_os("STRATALINT_LEAN_READER_GIT").ok_or("missing reader Git")?);
+        let report = env::var_os(crate::native::WORKER_STAGE).as_deref() == Some(stage.as_os_str());
+        // Keep explicit Git overrides. The automatically selected Git belongs
+        // to this worker alone, so never export it as a caller override.
+        let configured = env::var_os("STRATALINT_LEAN_READER_GIT").filter(|p| !p.is_empty());
+        let git = PathBuf::from(
+            configured
+                .or_else(|| {
+                    if report {
+                        env::var_os(crate::native::READER_GIT)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or("missing reader Git")?,
+        );
         if !git.is_absolute()
             || git.canonicalize()? == exe
             || fs::read_link(stage.join("git"))? != exe
@@ -124,6 +178,13 @@ mod native {
             return Err("invalid reader Git".into());
         }
         let (prefix, tail) = split(args);
+        if report
+            && env::var_os("STRATALINT_LEAN_INVENTORY_READ_ONLY").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            && !super::inventory_command(&tail.iter().map(|s| s.as_bytes()).collect::<Vec<_>>())
+        {
+            return Err("prebuilt interface inventory requires read-only Git".into());
+        }
         let diff = tail.first().is_some_and(|s| s == "diff");
         let no_index = tail.iter().any(|s| s == "--no-index");
         let forward = || command(&git).args(args).exec();

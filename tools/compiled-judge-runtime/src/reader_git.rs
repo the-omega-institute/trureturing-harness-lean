@@ -37,7 +37,7 @@ fn extend(index: u32) -> Option<u32> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::configure;
+pub(crate) use native::{configure, report_index};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::workspace::native::Result;
@@ -47,7 +47,19 @@ mod native {
         path::{Path, PathBuf},
         process::Command,
     };
+    // Only the issued shard launcher treats an explicitly empty count as zero.
+    pub(crate) fn report_index(count: &[u8]) -> Result<(u32, u32)> {
+        parse(
+            if count.is_empty() { b"0" } else { count },
+            "GIT_CONFIG_COUNT cannot be extended",
+        )
+    }
+
     fn config_index(count: &[u8]) -> Result<(u32, u32)> {
+        parse(count, "invalid GIT_CONFIG_COUNT")
+    }
+
+    fn parse(count: &[u8], overflow: &'static str) -> Result<(u32, u32)> {
         if !super::decimal(count) {
             return Err("invalid GIT_CONFIG_COUNT".into());
         }
@@ -56,7 +68,7 @@ mod native {
             .parse::<u32>()
             .ok()
             .and_then(|n| super::extend(n).map(|next| (n, next)))
-            .ok_or_else(|| "invalid GIT_CONFIG_COUNT".into())
+            .ok_or_else(|| overflow.into())
     }
 
     // Resolve Git before adding the reader's private-index adapter.

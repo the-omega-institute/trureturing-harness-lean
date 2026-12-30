@@ -664,6 +664,12 @@ mod controls {
             }
         }
         if name == "git" && env::var_os("TRURETURING_CI_GIT_STAGE").is_some() {
+            if let Some(expected) = env::var_os("EXPECT_GIT") {
+                assert_eq!(
+                    env::current_exe().unwrap(),
+                    PathBuf::from(expected).canonicalize().unwrap()
+                );
+            }
             let root = host();
             let index = root.join("index");
             assert_eq!(&args[..2], ["-C", root.to_str().unwrap()]);
@@ -1183,6 +1189,7 @@ mod controls {
                 ] {
                     assert_eq!(
                         Command::new("git")
+                            .env("STRATALINT_LEAN_INVENTORY_READ_ONLY", "1")
                             .arg("-C")
                             .arg(&root)
                             .args(args)
@@ -1259,6 +1266,65 @@ mod controls {
             "shard ran under a foreign stamp"
         );
         assert_eq!(args, &SHARD[1..]);
+        if env::var_os("CHECK_PRIVATE_GIT").is_some() {
+            if let Some(git) = env::var_os("EXPECT_GIT") {
+                env_assert("STRATALINT_LEAN_READER_GIT", git);
+            }
+            env_assert("GIT_CONFIG_COUNT", "2");
+            env_assert("GIT_CONFIG_VALUE_0", "original");
+            env_assert("GIT_CONFIG_KEY_1", "diff.autoRefreshIndex");
+            env_assert("GIT_CONFIG_VALUE_1", "false");
+            env_assert(
+                "STRATALINT_LEAN_PRODUCER_DLL",
+                env::var_os("TRURETURING_SHARD_READER_DLL").unwrap(),
+            );
+            let index = root.join("index");
+            fs::write(&index, b"original").unwrap();
+            if env::var_os("EXPECT_GIT").is_none() {
+                // Enter a second checkout with its own Git while the outer
+                // shard is live. An automatic choice must stay local.
+                let b = Fixture::worker();
+                fs::remove_file(b.bin.join("git")).unwrap();
+                fs::copy(env::current_exe().unwrap(), b.bin.join("git")).unwrap();
+                let path = env::join_paths(
+                    std::iter::once(b.bin.clone())
+                        .chain(env::split_paths(&env::var_os("PATH").unwrap())),
+                )
+                .unwrap();
+                let result = Command::new(b.package.join(RUNTIME))
+                    .arg("--host-root")
+                    .arg(&b.host)
+                    .args(["report-worker", "run"])
+                    .arg(b.host.parent().unwrap().join("report_progress.py"))
+                    .args(WORK)
+                    .env("FAKE_HOST", &b.host)
+                    .env("FAKE_BIN", &b.bin)
+                    .env("FAKE_PACKAGE", &b.package)
+                    .env("TRURETURING_REPORT_TARGETS", b.bin.join("targets"))
+                    .env("PATH", path)
+                    .env("INNER_GIT", "1")
+                    .env_remove("TEST_WRITER")
+                    .output()
+                    .unwrap();
+                Fixture::assert_run(result, 0, "");
+            }
+            let read = |args: &[&str]| {
+                Command::new("git")
+                    .env("STRATALINT_LEAN_INVENTORY_READ_ONLY", "1")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            Fixture::assert_run(
+                read(&["fetch"]),
+                2,
+                "prebuilt interface inventory requires read-only Git",
+            );
+            Fixture::assert_run(read(&["diff", "--exit-code", "HEAD"]), 19, "");
+            assert_eq!(fs::read(index).unwrap(), b"original");
+        }
         assert_eq!(
             fs::read_to_string(&args[5]).unwrap(),
             r#"{"reports":["A"],"inputs":["A"],"prebuilt":true}"#
@@ -1292,6 +1358,48 @@ mod controls {
                 .arg(env::var_os("SOURCE_ARG").unwrap_or_else(|| "donor with spaces".into()));
         }
         cmd.arg("--").args(SHARD);
+        if env::var_os("FACET_LAUNCH").is_some() {
+            let launcher = "tools/scripts/worktree/lean-cache-run.sh";
+            cmd = Command::new("bash");
+            cmd.arg(launcher).args(SHARD);
+            if env::var_os("REPLACED_GUARD").is_some() {
+                let guard = host().join(CACHE).join("install.lock");
+                let saved = guard.with_extension("saved");
+                fs::rename(&guard, &saved).unwrap();
+                symlink(&saved, &guard).unwrap();
+                let result = cmd.env("GIT_CONFIG_COUNT", "-1").output().unwrap();
+                fs::remove_file(&guard).unwrap();
+                fs::rename(saved, guard).unwrap();
+                assert!(!String::from_utf8_lossy(&result.stderr).contains("GIT_CONFIG_COUNT"));
+                Fixture::assert_run(result, 2, "tools installation guard is busy or unavailable");
+                process::exit(0);
+            }
+            if env::var_os("CHECK_FORWARDING").is_some() {
+                for original in [
+                    Command::new("bash").arg(launcher).args(&SHARD[..6]),
+                    Command::new("bash").arg(launcher).args(SHARD).arg("extra"),
+                    Command::new("bash")
+                        .arg(launcher)
+                        .args(SHARD)
+                        .env("FULL_BUILD", "0"),
+                    Command::new("bash")
+                        .arg(launcher)
+                        .args(SHARD)
+                        .env("STRATALINT_LEAN_PRODUCER_DLL", "override"),
+                    Command::new("bash")
+                        .arg(launcher)
+                        .args(SHARD)
+                        .current_dir(host().join("Reg")),
+                    Command::new("bash").arg("-c").arg("one argument"),
+                ] {
+                    let result = original.output().unwrap();
+                    let echoed: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+                    assert_eq!(result.status.code(), Some(36));
+                    assert!(original.get_args().eq(echoed.iter().map(OsStr::new)));
+                }
+                process::exit(0);
+            }
+        }
         // Every non-shard invocation must reach the original process unchanged.
         if env::var_os("CHECK_FORWARDING").is_some() {
             for case in [
@@ -2066,6 +2174,17 @@ mod controls {
                 .env_remove(CONFIG);
             call
         };
+        symlink(env::current_exe().unwrap(), f.bin.join("bash")).unwrap();
+        let facet = |lane: &[&str]| {
+            let mut cmd = launch(lane);
+            cmd.env("FACET_LAUNCH", "1");
+            cmd
+        };
+        Fixture::assert_run(
+            facet(WORK).env("CHECK_FORWARDING", "1").output().unwrap(),
+            0,
+            "",
+        );
         let invoke = || launch(WORK).output().unwrap();
         for lane in [WORK, FINAL] {
             Fixture::assert_run(
@@ -2077,8 +2196,34 @@ mod controls {
         let pin = root.join("lake-manifest.json");
         fs::remove_file(&pin).unwrap();
         Fixture::assert_run(invoke(), 2, "pin files are absent");
+        for (count, error) in [
+            ("", "pin files are absent"),
+            ("-1", "lean-cache-run: invalid GIT_CONFIG_COUNT"),
+            (
+                "0002147483647",
+                "lean-cache-run: GIT_CONFIG_COUNT cannot be extended",
+            ),
+        ] {
+            Fixture::assert_run(
+                facet(WORK).env("GIT_CONFIG_COUNT", count).output().unwrap(),
+                2,
+                error,
+            );
+        }
         assert!(!cache.exists());
 
+        let config = f.bin.join("guard-config");
+        fs::create_dir(&config).unwrap();
+        fs::write(config.join("reg-workspace.toml"), "pin").unwrap();
+        Fixture::assert_run(
+            facet(WORK)
+                .env(CONFIG, config)
+                .env("REPLACED_GUARD", "1")
+                .output()
+                .unwrap(),
+            0,
+            "",
+        );
         let revision = lake_manifests(root, root);
         fs::create_dir(root.join("input directory")).unwrap();
         fs::write(
@@ -2178,6 +2323,25 @@ mod controls {
         let products = lake.join("build/lib/lean");
         fs::create_dir_all(&products).unwrap();
         fs::write(products.join("A.olean"), "warm").unwrap();
+        let git = f.bin.join("alternate").join("git");
+        fs::create_dir(git.parent().unwrap()).unwrap();
+        fs::copy(env::current_exe().unwrap(), &git).unwrap();
+        for lane in [WORK, FINAL] {
+            let mut call = facet(lane);
+            if lane == FINAL {
+                call.env("STRATALINT_LEAN_READER_GIT", &git)
+                    .env("EXPECT_GIT", &git);
+            }
+            let out = call
+                .env("GIT_CONFIG_COUNT", "0001")
+                .env("GIT_CONFIG_KEY_0", "test.key")
+                .env("GIT_CONFIG_VALUE_0", "original")
+                .env("CHECK_PRIVATE_GIT", "1")
+                .env("LAKE_EXIT", "39")
+                .output()
+                .unwrap();
+            Fixture::assert_run(out, 39, "lake diagnostic");
+        }
         let old = products.join("A.zip");
         fs::write(&old, "original").unwrap();
         let (reader, writer) = io::pipe().unwrap();
@@ -2189,21 +2353,26 @@ mod controls {
             .output()
             .unwrap();
         Fixture::assert_run(closed, 39, "lake diagnostic");
-        for signal in [libc::SIGINT, libc::SIGTERM] {
-            let out = launch(FINAL)
-                .env("WAIT_FOR_SIGNAL", signal.to_string())
-                .output()
-                .unwrap();
-            fs::remove_file(root.join("ready")).unwrap();
-            let code = 128 + signal;
-            Fixture::assert_run(out, code, &format!("LEAN_CACHE_INTERRUPTED exit={code}"));
-            guard.try_lock().unwrap();
-            guard.unlock().unwrap();
+        for mut entry in [launch(FINAL), facet(FINAL)] {
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                let out = entry
+                    .env("WAIT_FOR_SIGNAL", signal.to_string())
+                    .output()
+                    .unwrap();
+                fs::remove_file(root.join("ready")).unwrap();
+                let code = 128 + signal;
+                Fixture::assert_run(out, code, &format!("LEAN_CACHE_INTERRUPTED exit={code}"));
+                guard.try_lock().unwrap();
+                guard.unlock().unwrap();
+            }
         }
         // Kill only the Report proxy. Its live Lake process must still
         // exclude a build with a different HOME until the last write.
-        for inventory in [false, true] {
-            let mut writer = launch(WORK);
+        for (mut writer, inventory) in [
+            (launch(WORK), false),
+            (launch(WORK), true),
+            (facet(WORK), false),
+        ] {
             if inventory {
                 writer
                     .env("NESTED_INVENTORY", "1")
@@ -2473,7 +2642,7 @@ mod controls {
             }
             return;
         }
-        if name == "dotnet" && env::var_os("FORWARDED").is_some() {
+        if name == "bash" || (name == "dotnet" && env::var_os("FORWARDED").is_some()) {
             println!("{}", serde_json::to_string(args).unwrap());
             process::exit(36);
         }
@@ -2495,6 +2664,13 @@ mod controls {
         if name != "python3" {
             assert!(matches!(name, "git" | "dotnet"));
             assert_eq!(args, ["--version"]);
+            if env::var_os("INNER_GIT").is_some() {
+                // The second checkout's Git is a distinct executable.
+                assert_eq!(
+                    env::current_exe().unwrap(),
+                    bin.join("git").canonicalize().unwrap()
+                );
+            }
             println!("{name}");
             return;
         }
@@ -2520,7 +2696,15 @@ mod controls {
         }
         let path: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap()).collect();
         let stage = &path[0];
+        assert!(env::var_os("TRURETURING_CI_GIT_STAGE").is_none());
         assert_eq!(stage.parent().unwrap(), root.join(CACHE));
+        if env::var_os("INNER_GIT").is_some() {
+            assert!(env::var_os("STRATALINT_LEAN_READER_GIT").is_none());
+            env_assert("TRURETURING_SHARD_READER_GIT", bin.join("git"));
+            let git = Command::new("git").arg("--version").output().unwrap();
+            Fixture::assert_run(git, 0, "");
+            return;
+        }
         assert_eq!(path[1..], [bin.clone()]);
         for (tool, key) in [
             ("git", "TRURETURING_SHARD_READER_GIT"),
@@ -2558,6 +2742,7 @@ mod controls {
                 .arg(&args[1])
                 .args(FINAL)
                 .env_remove("NESTED")
+                .env("TRURETURING_CI_GIT_STAGE", stage)
                 .env_remove("TRURETURING_REPORT_WORKER_PYTHON")
                 .env_remove("TRURETURING_REPORT_WORKER_STAGE")
                 .status()
@@ -2672,7 +2857,12 @@ mod controls {
         Fixture::assert_run(output.clone(), 0, "");
         assert_eq!(output.stdout, b"work\n");
         assert!(!receipt.exists());
-        let output = f.launch(FINAL).env("NESTED", "1").output().unwrap();
+        let output = f
+            .launch(FINAL)
+            .env("NESTED", "1")
+            .env("FULL_BUILD", "1")
+            .output()
+            .unwrap();
         Fixture::assert_run(output.clone(), 0, "");
         assert_eq!(output.stdout, b"cache-final-lane\ncache-final-lane\n");
         Fixture::assert_run(

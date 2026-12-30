@@ -4,6 +4,7 @@
 #[path = "../../compiled-judge-runtime/src/archives.rs"]
 mod archives;
 mod bindings;
+mod cache;
 mod catalog;
 #[path = "../../compiled-judge-runtime/src/composition.rs"]
 mod composition;
@@ -35,6 +36,7 @@ mod prebuilt;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/publisher.rs"]
 mod publisher_tests;
+mod report_cache;
 #[path = "../../compiled-judge-runtime/src/report_inventory.rs"]
 mod report_inventory;
 #[path = "../../compiled-judge-runtime/src/report_ready.rs"]
@@ -61,10 +63,11 @@ fn main() -> std::process::ExitCode {
         Version,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 13] = [
+    let entries: [(&[u8], Entry); 14] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
+        (b"report-cache", Entry::Run(report_cache::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
         (b"report-discover-units", Entry::Run(discovery::run)),

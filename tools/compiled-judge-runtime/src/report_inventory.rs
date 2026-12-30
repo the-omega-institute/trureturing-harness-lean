@@ -4,7 +4,7 @@ use vstd::prelude::*;
 
 // The deployed Report reader processes one page at a time. A short page
 // always replaces the listing, even if its last row crosses the cursor.
-enum AddressPage {
+pub(crate) enum AddressPage {
     Next,
     Merge,
     Replace,
@@ -15,7 +15,7 @@ enum AddressPage {
     (page == AddressPage::Merge) <==> (rows >= 100 && has_cursor && older),
     (page == AddressPage::Next) <==> (rows >= 100 && !(has_cursor && older)),
 ))]
-fn address_page(rows: usize, has_cursor: bool, older: bool) -> AddressPage {
+pub(crate) fn address_page(rows: usize, has_cursor: bool, older: bool) -> AddressPage {
     if rows < 100 {
         AddressPage::Replace
     } else if has_cursor && older {
@@ -28,7 +28,7 @@ fn address_page(rows: usize, has_cursor: bool, older: bool) -> AddressPage {
 #[cfg_attr(verus_keep_ghost, verus_spec(accept => ensures
     accept <==> (dev && version && size),
 ))]
-fn address_matches(dev: bool, version: bool, size: bool) -> bool {
+pub(crate) fn address_matches(dev: bool, version: bool, size: bool) -> bool {
     dev && version && size
 }
 
@@ -37,13 +37,20 @@ pub(crate) use native::addresses;
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod native {
-    use crate::policy::report_digest;
+    use crate::policy::{report_digest, report_hex};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
 
     pub(crate) struct Domain {
         pub(crate) prefix: &'static str,
         pub(crate) version: String,
+    }
+
+    pub(crate) struct Address<'a> {
+        pub(crate) id: &'a str,
+        pub(crate) sha256: &'a str,
+        pub(crate) size: &'a str,
+        pub(crate) source: &'a str,
     }
 
     impl Domain {
@@ -53,6 +60,10 @@ pub(crate) mod native {
             } else {
                 ("lean-report-facet-v1-", "raw-singleton-tar.gz")
             };
+            Self::with_format(prefix, format)
+        }
+
+        pub(crate) fn with_format(prefix: &'static str, format: &str) -> Self {
             let wire = format!("{}/{format}", prefix.trim_end_matches('-'));
             Self {
                 prefix,
@@ -61,20 +72,25 @@ pub(crate) mod native {
         }
 
         pub(crate) fn parts<'a>(&self, key: &'a str) -> Option<(&'a str, &'a str)> {
+            self.address(key).map(|row| (row.id, row.size))
+        }
+
+        pub(crate) fn address<'a>(&self, key: &'a str) -> Option<Address<'a>> {
             let mut parts = key.strip_prefix(self.prefix)?.split('-');
-            let (identity, digest, size, source) =
-                (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+            let row = Address {
+                id: parts.next()?,
+                sha256: parts.next()?,
+                size: parts.next()?,
+                source: parts.next()?,
+            };
             (parts.next().is_none()
-                && report_digest(identity.as_bytes())
-                && report_digest(digest.as_bytes())
-                && source.len() == 40
-                && source
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                && !size.is_empty()
-                && !size.starts_with('0')
-                && size.bytes().all(|b| b.is_ascii_digit()))
-            .then_some((identity, size))
+                && report_digest(row.id.as_bytes())
+                && report_digest(row.sha256.as_bytes())
+                && report_hex(row.source.as_bytes(), 40)
+                && !row.size.is_empty()
+                && !row.size.starts_with('0')
+                && row.size.bytes().all(|b| b.is_ascii_digit()))
+            .then_some(row)
         }
     }
 

@@ -59,9 +59,11 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/compiled-judge-runtime-target
           PLATFORM: ${{ matrix.platform }}
+          PACKAGE_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PACKAGE_SOURCE"
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
           project=tools/compiled-judge-runtime
           manifest="$project/Cargo.toml"
@@ -107,6 +109,16 @@ jobs:
           tar -xzf "$dependencies" -C "$DEPENDENCIES_TEST_PAYLOAD"
           cmp "$worker" "$DEPENDENCIES_TEST_PAYLOAD/trureturing-report-worker"
           test -x "$DEPENDENCIES_TEST_PAYLOAD/trureturing-report-worker"
+          # Keep the worker in the existing archive. Capture Cargo's release inputs before tests.
+          receipt="$RUNNER_TEMP/report-worker-inputs"
+          mkdir "$receipt"
+          printf '%s\n' "$PACKAGE_SOURCE" > "$receipt/SOURCE_COMMIT"
+          test -s "$worker.d"
+          cp "$worker.d" "$receipt/"
+          {
+            shasum -a 256 "$project/Cargo.lock"
+            (cd "$RUNNER_TEMP" && shasum -a 256 "dependencies-$PLATFORM.tar.gz" dependencies/trureturing-report-worker)
+          } > "$receipt/SHA256SUMS"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-report-worker --test activation
       - name: Build and verify the pinned restore distribution
@@ -190,6 +202,12 @@ jobs:
           name: dependencies-${{ matrix.platform }}
           path: ${{ runner.temp }}/dependencies-${{ matrix.platform }}.tar.gz
           compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: report-worker-inputs-${{ matrix.platform }}
+          path: ${{ runner.temp }}/report-worker-inputs/
           if-no-files-found: error
           retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -22,8 +22,8 @@
       "title": "Typed capacity for the compiled Lean judge",
       "behavior": "The matching runtime calls the Rust driver for typed capacity after the compiled check succeeds. Hosted cache selection reads the target list in its own package.",
       "acceptance": [
-        "Run the capacity suite under the host Inspector tests directory with inherited streams. Respect the compute allowance and propagate failure. Reject the former full-judge arguments and any missing, unlocked or mismatched checkout descriptor before launching a child.",
-        "Verus verifies argument and checkout admission, compute-wrapper selection, child status and launch failures.",
+        "Use the same Reg outputs and a runtime-owned directory. Require nonempty discovery and source-bound typed records. Compare reports and material archives at limits 100 and 1, check generated-index transfer, preserve the previous publication and index on conflict and retry. Reject the former full-judge arguments and any missing, unlocked or mismatched checkout descriptor before launching a child.",
+        "Verus verifies argument and checkout admission, case order and requests, binding and collision decisions, split-index requirements, child status and launch failures.",
         "The PR workflow exercises native binaries on Linux x86-64, Linux ARM64 and macOS ARM64. Those tested binaries form the PR prerelease."
       ],
       "requires": [],
@@ -47,7 +47,7 @@
         "The standalone Lake archive contains the native launcher, the manifest, the license and only the Inspector Lean and Lake inputs from the pinned #451 release. The same selected runtime builds the dependency reader and serves read-dependencies in a private Reg environment. A failed read leaves no partial raw.json and cannot replace an existing result.",
         "Activate missing unindexed files, preserve matching and unrelated files, and refuse owned collisions or a different source root. Hold the installation read lock and one checkout lock across build, compiled judge and capacity.",
         "Accept a single ordered Reg group for the Reg tests, compiled judge, report Inspector and input discovery. Reject links in the Inspector Lean libraries. Run the compiled judge directly with Lake and the checked Reg overrides. Preserve working directory, streams and named errors. Stop the active process group on cancellation.",
-        "Verus verifies the ordered group comparison, stage transitions, first failure and signal precedence. Complete only after typed capacity succeeds. The existing capacity fixture still needs its managed inputs and can create a separate session.",
+        "Verus verifies the ordered group comparison, stage transitions, first failure and signal precedence. Complete only after typed capacity succeeds. Activate only Lean and Lake inputs for this entry. The runtime reserves a non-nested allowance before spawning the capacity group, charges elapsed time, and returns 124 on exhaustion. The Rust driver keeps Lake, discovery and Inspector in that group. Route the pinned Inspector material stream to the Rust writer for both the compiled and capacity checks without executing Python.",
         "Linux x86-64, Linux ARM64 and macOS ARM64 CI package the pinned tools blobs, the native runtime and the 39 managed files, verify archive repeatability and exercise the archived executable.",
         "The frozen-refresh invocation resolves the host's fixed frozen driver and runs it from the live root under the same shared install lock. It preserves the frozen driver's producer selection and exit status."
       ],

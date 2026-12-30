@@ -159,8 +159,6 @@ tools/lean-inspector/publication.py
 tools/lean-inspector/report_trace.py
 tools/lean-inspector/report_workspace.py
 tools/lean-inspector/scoped.py
-tools/lean-inspector/tests/test_native_support.py
-tools/lean-inspector/tests/test_typed_capacity.py
 tools/scripts/lib/resource-observation-lib.sh
 tools/scripts/report/lean-report-input.sh
 tools/scripts/report/lean-report-selection.py

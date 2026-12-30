@@ -256,7 +256,7 @@ pub(crate) mod runtime {
                     .filter(|c| *c != Component::CurDir))
     }
 
-    fn produce_batch(
+    pub(crate) fn produce_batch(
         mut rows: Vec<Row>,
         limit: usize,
         scratch: Option<&Path>,

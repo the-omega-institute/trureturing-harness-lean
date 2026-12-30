@@ -29,7 +29,7 @@ pub(crate) mod runtime {
     use crate::inspector_module::runtime::{self as module, projection};
     use crate::inspector_rows::canonical_bytes;
     use crate::inspector_spool::runtime::Row;
-    use crate::report_selection::runtime::{BatchInputs, batch_inputs};
+    use crate::report_selection::runtime::batch_inputs;
     use crate::report_shard_verify::runtime::{digest, executable_digest, io_message};
     use serde_json::{Value, json};
     use std::{
@@ -222,16 +222,32 @@ pub(crate) mod runtime {
     ) -> Result<()> {
         let first = requests.first().ok_or(INCOMPLETE)?;
         let root = Path::new(&first[0]);
-        let BatchInputs {
-            root: owner,
-            dependencies,
-            fingerprint,
-        } = batch_inputs(root)?;
+        let inputs = batch_inputs(root)?;
+        let inventory = inventory.get_or_insert(inputs.dependencies);
+        inspect_inputs(
+            requests,
+            check_constants,
+            generated_index,
+            &inputs.root,
+            &inputs.fingerprint,
+            inventory,
+        )
+    }
+
+    pub(crate) fn inspect_inputs(
+        requests: &[Vec<String>],
+        check_constants: bool,
+        generated_index: Option<&Path>,
+        owner: &Path,
+        fingerprint: &str,
+        inventory: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        let first = requests.first().ok_or(INCOMPLETE)?;
+        let root = Path::new(&first[0]);
         let origin = json!({
             "producer_sources_sha256":fingerprint,
             "inspector_executable_sha256":executable_digest(Path::new(&first[4]))?
         });
-        let inventory = inventory.get_or_insert(dependencies);
         let scratch = optional("STRATALINT_NATIVE_WINDOW_SCRATCH")
             .unwrap_or_else(|| root.join(".lake/build/lean-inspector"));
         let directory =
@@ -245,7 +261,7 @@ pub(crate) mod runtime {
             directory: &directory,
             spool: directory.join("spool"),
             origin,
-            owner,
+            owner: owner.to_owned(),
             log: optional("STRATALINT_INSPECTOR_PHASES"),
         };
         let result = (|| {

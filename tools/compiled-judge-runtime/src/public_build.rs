@@ -136,6 +136,47 @@ fn judge_plan(groups: usize, downstream: bool, actual: &[&[u8]], expected: &[&[u
     true
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(accept => ensures
+    accept == (regular && executable),
+))]
+fn usable_driver(regular: bool, executable: bool) -> bool {
+    regular && executable
+}
+
+// As for execve search in workspace, a non-directory PATH entry is a miss.
+#[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
+    skip == (missing || not_directory),
+))]
+fn absent_driver(missing: bool, not_directory: bool) -> bool {
+    missing || not_directory
+}
+
+// Only the owner charges the child. Signed zero also means exhausted.
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (bits <= 0x40d5180000000000u64 || bits == 0x8000000000000000u64),
+))]
+fn valid_allowance(bits: u64) -> bool {
+    bits <= 0x40d5180000000000 || bits == 0x8000000000000000
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(charge => ensures
+    charge == (present && !active),
+))]
+fn charge_capacity(present: bool, active: bool) -> bool {
+    present && !active
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.0 == (if child == 0 && !remaining { 124u8 } else { child }),
+    result.1 == (remaining && child != 124 && child != 137 && !interrupted),
+))]
+fn settlement(child: u8, remaining: bool, interrupted: bool) -> (u8, bool) {
+    (
+        if child == 0 && !remaining { 124 } else { child },
+        remaining && child != 124 && child != 137 && !interrupted,
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::*;
@@ -145,11 +186,12 @@ mod native {
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
-    use std::io;
+    use std::io::{self, Read, Seek, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
 
     const ROOT: u8 = 1;
     const IMPL: u8 = 2;
@@ -351,6 +393,7 @@ mod native {
         config: &Path,
         interfaces: &[(&'static str, std::path::PathBuf)],
         installer: &File,
+        private: &Path,
         mut capacity: Command,
     ) -> Result<u8> {
         let targets = [
@@ -375,9 +418,7 @@ mod native {
                 eprintln!("expected the ordered four-target Reg judge plan");
                 return Ok(2);
             }
-            // The capacity fixture still reads the activated tree. Use precisely
-            // those checked Reg overrides for both Lake calls, without a second
-            // installation or a second acquisition of the checkout lock.
+            // All three stages share the checked Reg overrides and the output lock.
             let signals = interrupt::start(interrupt::record)?;
             let result = (|| {
                 let checkout = checked_checkout(root)?;
@@ -414,7 +455,18 @@ mod native {
                             let program = require_program(root, REG_BIN, "compiledJudgeTests")?;
                             require_program(root, PRODUCER_BIN, "reportInspector")?;
                             check_lean_outputs(root, true)?;
-                            launch(reg().arg("env").arg(program))?
+                            let path = match writer_path(root, private, capacity.get_program()) {
+                                Ok(path) => path,
+                                Err(e) => {
+                                    return Ok(exec_error(
+                                        &capacity.get_program().to_string_lossy(),
+                                        e,
+                                    ))
+                                }
+                            };
+                            // Restrict the Inspector's search *after* Lake has
+                            // constructed its environment, including package bins.
+                            launch(reg().args(["env", "/usr/bin/env"]).arg(path).arg(program))?
                         }
                         Stage::TypedCapacity => {
                             require_program(root, PRODUCER_BIN, "inputDiscovery")?;
@@ -422,7 +474,7 @@ mod native {
                                 "TRURETURING_JUDGE_CHECKOUT_FD",
                                 checkout.as_raw_fd().to_string(),
                             );
-                            launch(&mut capacity)?
+                            launch_capacity(&mut capacity, &checkout, installer)?
                         }
                     };
                     match advance(stage, observed_status(code, interrupt::signal_exit())) {
@@ -513,7 +565,137 @@ mod native {
         lake
     }
 
+    // The pinned Inspector starts a writer by this command name, including
+    // inside compiledJudgeTests. Bind it privately to the matching Rust driver.
+    // The driver accepts only the Inspector stream protocol under that name.
+    fn writer_path(root: &Path, private: &Path, program: &OsStr) -> io::Result<OsString> {
+        use rustix::fs::{access, Access};
+        use std::os::unix::fs::symlink;
+        let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let name = Path::new(program)
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut failure = io::ErrorKind::NotFound;
+        for dir in env::split_paths(&path) {
+            let driver = root.join(dir).join(name);
+            match fs::metadata(&driver) {
+                Ok(m) if usable_driver(m.is_file(), access(&driver, Access::EXEC_OK).is_ok()) => {
+                    let bin = private.join("writer");
+                    let mut binding = OsString::from("PATH=");
+                    binding.push(env::join_paths([&bin]).map_err(io::Error::other)?);
+                    fs::create_dir(&bin)?;
+                    // Both invocations use the very same selected file. No
+                    // second PATH search for the driver or interpreter fallback.
+                    symlink(&driver, program)?;
+                    symlink(name, bin.join("python3"))?;
+                    if env::var_os("STRATALINT_INSPECTOR_PROFILE").as_deref()
+                        == Some(OsStr::new("1"))
+                    {
+                        symlink("/bin/ps", bin.join("ps"))?;
+                    }
+                    return Ok(binding);
+                }
+                Ok(_) => failure = io::ErrorKind::PermissionDenied,
+                Err(e)
+                    if absent_driver(
+                        e.kind() == io::ErrorKind::NotFound,
+                        e.kind() == io::ErrorKind::NotADirectory,
+                    ) =>
+                {
+                    ()
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => failure = e.kind(),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(failure.into())
+    }
+
+    fn launch_capacity(cmd: &mut Command, checkout: &File, installer: &File) -> Result<u8> {
+        const ACTIVE: &str = "STRATALINT_CI_COMPUTE_ACTIVE";
+        let path = env::var_os("STRATALINT_CI_COMPUTE_BUDGET").unwrap_or_default();
+        if !charge_capacity(
+            !path.is_empty(),
+            env::var_os(ACTIVE).as_deref() == Some(OsStr::new("1")),
+        ) {
+            return guarded_launch(cmd, checkout, Some(installer));
+        }
+        // Reserve the balance before starting. An interrupted owner cannot
+        // leave a reusable allowance. No timeout wrapper or nested group.
+        let reserve = || -> Result<(File, String)> {
+            let mut file = File::options().read(true).write(true).open(path)?;
+            file.try_lock()?;
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Ok((file, text))
+        };
+        let (mut file, text) = match reserve() {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("CI_COMPUTE_ERROR {e}");
+                return Ok(2);
+            }
+        };
+        let Some(seconds) = text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|s| valid_allowance(s.to_bits()))
+        else {
+            eprintln!("CI_COMPUTE_ERROR invalid remaining compute allowance");
+            return Ok(2);
+        };
+        if seconds == 0.0 {
+            eprintln!("CI_COMPUTE_BUDGET_EXHAUSTED");
+            return Ok(124);
+        }
+        let mut save = |n: f64| -> io::Result<()> {
+            file.rewind()?;
+            file.set_len(0)?;
+            write!(file, "{n}")?;
+            file.flush()
+        };
+        if let Err(e) = save(0.0) {
+            eprintln!("CI_COMPUTE_ERROR {e}");
+            return Ok(2);
+        }
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs_f64(seconds);
+        let status = launch_until(
+            cmd.env(ACTIVE, "1"),
+            checkout,
+            Some(installer),
+            Some(deadline),
+        )?;
+        let elapsed = start.elapsed().as_secs_f64();
+        let (code, refund) = settlement(
+            status,
+            elapsed < seconds,
+            interrupt::signal_exit().is_some(),
+        );
+        let left = if refund { seconds - elapsed } else { 0.0 };
+        if refund {
+            if let Err(e) = save(left) {
+                eprintln!("CI_COMPUTE_ERROR {e}");
+                return Ok(2);
+            }
+        }
+        eprintln!(
+            "CI_COMPUTE elapsed_seconds={elapsed:.3} remaining_seconds={left:.3} exit={code}"
+        );
+        Ok(code)
+    }
+
     fn guarded_launch(cmd: &mut Command, checkout: &File, installer: Option<&File>) -> Result<u8> {
+        launch_until(cmd, checkout, installer, None)
+    }
+
+    fn launch_until(
+        cmd: &mut Command,
+        checkout: &File,
+        installer: Option<&File>,
+        deadline: Option<Instant>,
+    ) -> Result<u8> {
         if let Some(exit) = interrupt::signal_exit() {
             return Ok(exit);
         }
@@ -522,7 +704,10 @@ mod native {
             inherit_guard(cmd, guard);
         }
         Ok(match spawn_group(cmd) {
-            Ok(child) => exit_status(wait(child)?),
+            Ok(child) => match wait(child, deadline)? {
+                Some(status) => exit_status(status),
+                None => 124,
+            },
             Err(error) => exec_error(&cmd.get_program().to_string_lossy(), error),
         })
     }
@@ -563,7 +748,7 @@ mod native {
         inherit_guard(&mut lake, &checkout);
         inherit_guard(&mut lake, flight);
         let signals = interrupt::start(interrupt::record)?;
-        let status = wait(spawn_group(&mut lake)?)?;
+        let status = wait(spawn_group(&mut lake)?, None)?.ok_or("unexpected probe timeout")?;
         // Only a completed search can establish that the goal is still open.
         if let Some(exit) = signals.finish() {
             return Err(format!("probe interrupted (exit {exit})").into());
@@ -603,7 +788,7 @@ mod native {
         signals.finish().map_or(result, Ok)
     }
 
-    fn wait(mut child: Child) -> io::Result<ExitStatus> {
+    fn wait(mut child: Child, deadline: Option<Instant>) -> io::Result<Option<ExitStatus>> {
         loop {
             match group_exited(&child) {
                 Ok(true) => break,
@@ -614,10 +799,21 @@ mod native {
                     return Err(error);
                 }
                 Ok(false) if interrupt::signal_exit().is_some() => break,
-                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Ok(false) => {
+                    let mut pause = Duration::from_millis(10);
+                    if let Some(end) = deadline {
+                        let left = end.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            finish_group(&mut child)?;
+                            return Ok(None);
+                        }
+                        pause = pause.min(left);
+                    }
+                    std::thread::sleep(pause)
+                }
             }
         }
-        finish_group(&mut child)
+        finish_group(&mut child).map(Some)
     }
 
     fn execute(
@@ -636,7 +832,8 @@ mod native {
             return Ok(exit);
         }
         let mut prepare = reg_command(owner, root, stage.path(), config, interfaces);
-        let status = wait(spawn_group(&mut prepare)?)?;
+        let status =
+            wait(spawn_group(&mut prepare)?, None)?.ok_or("unexpected preparation timeout")?;
         if !status.success() {
             return Err(format!("prepare Reg workspace: {status}").into());
         }

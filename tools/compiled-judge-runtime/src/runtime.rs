@@ -120,6 +120,9 @@ mod native {
             .chain(frozen_inputs.lines())
             .filter(|name| name.starts_with("tools/"))
             .chain(archive_inputs.lines())
+            .filter(|name| {
+                !matches!(entry, Entry::Judge) || crate::lake_inputs::included(name, false)
+            })
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
@@ -143,8 +146,8 @@ mod native {
         Ok(paths)
     }
 
-    fn judge_command(root: &Path, dll: &Path) -> Command {
-        let mut driver = command(DRIVER);
+    fn judge_command(root: &Path, stage: &Path) -> Command {
+        let mut driver = command(stage.join("writer").join(DRIVER));
         driver
             .current_dir(root)
             .arg("--typed-capacity-root")
@@ -153,8 +156,9 @@ mod native {
             .env_remove("STRATALINT_NATIVE_SOURCE_ROOT")
             .env_remove("LEAN_PATH")
             .env_remove("LEAN_SRC_PATH")
-            .env("STRATALINT_LEAN_PRODUCER_DLL", dll)
-            .env("STRATALINT_NATIVE_DOTNET_CLI", dll);
+            .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
+            .env_remove("STRATALINT_NATIVE_DOTNET_CLI")
+            .env("TRURETURING_JUDGE_SCRATCH", stage.join("capacity"));
         driver
     }
 
@@ -300,21 +304,7 @@ mod native {
                     "python3",
                 )
             }
-            Entry::Judge => {
-                directories(package, Path::new("managed"), false)?;
-                let managed = package.join("managed");
-                for file in [
-                    "StrataLint.Lean.dll",
-                    "StrataLint.Lean.deps.json",
-                    "StrataLint.Lean.runtimeconfig.json",
-                ] {
-                    require_file(&managed.join(file))?;
-                }
-                (
-                    judge_command(&root, &managed.join("StrataLint.Lean.dll")),
-                    DRIVER,
-                )
-            }
+            Entry::Judge => (judge_command(&root, stage.path()), DRIVER),
             Entry::Build | Entry::ReadDependencies => {
                 unreachable!("public builds run before shared installation")
             }
@@ -332,7 +322,14 @@ mod native {
             .envs(interfaces.iter().cloned());
         install_snapshot(&root, stage.path(), &paths, &guard, false, check_host)?;
         if matches!(entry, Entry::Judge) {
-            return crate::public_build::judge(&root, &config, &interfaces, &guard, driver);
+            return crate::public_build::judge(
+                &root,
+                &config,
+                &interfaces,
+                &guard,
+                stage.path(),
+                driver,
+            );
         }
         Ok(run_driver(&mut driver, name, &guard))
     }

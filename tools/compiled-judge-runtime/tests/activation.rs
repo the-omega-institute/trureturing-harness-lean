@@ -408,6 +408,18 @@ mod controls {
         writeln!(order, "{name}").unwrap();
     }
 
+    fn assert_writer(root: &Path, bin: &Path, private: &Path) {
+        assert!(private.starts_with(root.join(CACHE)));
+        assert_eq!(
+            fs::read_link(private.join("python3")).unwrap(),
+            Path::new(DRIVER)
+        );
+        assert_eq!(
+            fs::read_link(private.join(DRIVER)).unwrap(),
+            bin.join(DRIVER)
+        );
+    }
+
     fn judge_lake(args: &[String]) {
         let root = host();
         assert_eq!(args[0], "-d");
@@ -460,8 +472,11 @@ mod controls {
             }
             "env" => {
                 record_judge_stage("compiled");
-                assert_eq!(args.len(), 4);
-                assert_eq!(Path::new(&args[3]), program);
+                assert_eq!(args.len(), 6);
+                assert_eq!(args[3], "/usr/bin/env");
+                let private = Path::new(args[4].strip_prefix("PATH=").unwrap());
+                assert_writer(&root, Path::new(&env::var_os("FAKE_BIN").unwrap()), private);
+                assert_eq!(Path::new(&args[5]), program);
                 assert_eq!(fs::read(program).unwrap(), source);
                 assert_eq!(
                     fs::read(root.join(JUDGE_LIBRARY).join("Fixture.olean")).unwrap(),
@@ -504,11 +519,34 @@ mod controls {
         // SAFETY: fcntl only checks that the runtime kept its descriptor open.
         assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
         let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
-        let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
-        let managed = package.join("managed/StrataLint.Lean.dll");
-        env_assert("PATH", &bin);
-        env_assert("STRATALINT_LEAN_PRODUCER_DLL", &managed);
-        env_assert("STRATALINT_NATIVE_DOTNET_CLI", &managed);
+        let invoked = PathBuf::from(env::args_os().next().unwrap());
+        assert_writer(&host, &bin, invoked.parent().unwrap());
+        for key in [
+            "STRATALINT_LEAN_PRODUCER_DLL",
+            "STRATALINT_NATIVE_DOTNET_CLI",
+        ] {
+            assert!(env::var_os(key).is_none());
+        }
+        let scratch = PathBuf::from(env::var_os("TRURETURING_JUDGE_SCRATCH").unwrap());
+        assert!(scratch.starts_with(host.join(CACHE)));
+        fs::create_dir(&scratch).unwrap();
+        if env::var_os("EXPECT_BUDGET").is_some() {
+            env_assert("STRATALINT_CI_COMPUTE_ACTIVE", "1");
+            let allowance = env::var_os("STRATALINT_CI_COMPUTE_BUDGET").unwrap();
+            assert_eq!(fs::read_to_string(&allowance).unwrap(), "0");
+            assert!(File::open(allowance).unwrap().try_lock().is_err());
+            if env::var_os("CANCEL_CAPACITY").is_some() {
+                let mut descendant = Command::new("lake").env("CI_DELAYED", "1").spawn().unwrap();
+                println!("root");
+                io::stdout().flush().unwrap();
+                descendant.wait().unwrap();
+                panic!("unsettled capacity reader");
+            }
+            if env::var_os("OVER_BUDGET").is_some() {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                panic!("budget was not enforced");
+            }
+        }
         env_assert(CONFIG, host.join("custom mise/config"));
         env_assert(
             "TRURETURING_INTERFACE_INVENTORY",
@@ -1162,9 +1200,7 @@ mod controls {
     const FACETS: &str = "tools/scripts/worktree/lean_generation_facets.py";
     const ROOTS: &str = "tools/lean-inspector/cached_roots.py";
 
-    const EXCLUDED_FROM_REPORT: [&str; 11] = [
-        "tools/lean-inspector/tests/test_native_support.py",
-        "tools/lean-inspector/tests/test_typed_capacity.py",
+    const EXCLUDED_FROM_REPORT: [&str; 9] = [
         "tools/scripts/workflow/ci_compute.py",
         "tools/scripts/worktree/lean-cache-ensure.sh",
         "tools/scripts/worktree/lean_artifact_inventory.py",
@@ -3611,19 +3647,28 @@ mod controls {
         Fixture::assert_run(f.prepare().output().unwrap(), 0, "");
     }
 
+    const JUDGE_SOURCE: &str = "tools/lean-inspector/Inspector.lean";
+
     fn cold_warm_clean() {
         let f = Fixture::judge();
+        fs::remove_dir_all(f.package.join("managed")).unwrap();
+        for name in FILES
+            .lines()
+            .filter(|p| p.ends_with(".cs") || p.ends_with(".sh") || p.ends_with(".py"))
+        {
+            fs::remove_file(f.package.join(name)).unwrap();
+        }
         fs::create_dir_all(f.host.join("tools/local")).unwrap();
         fs::write(f.host.join("tools/local/notes"), "unrelated").unwrap();
         symlink("notes", f.host.join("tools/local/reference")).unwrap();
-        let exact = f.host.join(PROBE);
+        let exact = f.host.join(JUDGE_SOURCE);
         fs::create_dir_all(exact.parent().unwrap()).unwrap();
-        fs::copy(f.package.join(PROBE), &exact).unwrap();
+        fs::copy(f.package.join(JUDGE_SOURCE), &exact).unwrap();
         let inode = fs::metadata(&exact).unwrap().ino();
         for _ in 0..2 {
             Fixture::assert_run(
                 f.runtime()
-                    .env("INDEXED", PROBE)
+                    .env("INDEXED", JUDGE_SOURCE)
                     .env("EXPECT_INVENTORY", "/caller inventory")
                     .env("TRURETURING_INTERFACE_INVENTORY", "/caller inventory")
                     .env("_TRURETURING_COMPILED_JUDGE_MAKE_PATH", "/stale")
@@ -3644,6 +3689,15 @@ mod controls {
         fs::remove_file(&exact).unwrap();
         Fixture::assert_run(f.invoke(), 0, "");
         assert!(exact.exists());
+        for name in [
+            PROBE,
+            GIT_ADAPTER,
+            NATIVE,
+            UTILITY,
+            "tools/lean-inspector/tests",
+        ] {
+            assert!(!f.host.join(name).exists(), "{name}");
+        }
         assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
     }
 
@@ -3696,22 +3750,22 @@ mod controls {
             "prepare Reg workspace: exit status: 56",
         );
         Fixture::assert_run(
-            f.runtime().env("INDEXED", PROBE).output().unwrap(),
+            f.runtime().env("INDEXED", JUDGE_SOURCE).output().unwrap(),
             1,
             "restore the indexed host path",
         );
         assert!(!f.host.join("tools").exists());
 
-        let owned = f.host.join(PROBE);
+        let owned = f.host.join(JUDGE_SOURCE);
         fs::create_dir_all(owned.parent().unwrap()).unwrap();
         fs::write(&owned, "user change").unwrap();
         Fixture::assert_run(f.invoke(), 1, "runtime file collision");
         assert_eq!(fs::read(&owned).unwrap(), b"user change");
         fs::remove_file(&owned).unwrap();
-        symlink(f.package.join(PROBE), &owned).unwrap();
+        symlink(f.package.join(JUDGE_SOURCE), &owned).unwrap();
         Fixture::assert_run(f.invoke(), 1, "runtime file collision");
         fs::remove_file(&owned).unwrap();
-        fs::copy(f.package.join(PROBE), &owned).unwrap();
+        fs::copy(f.package.join(JUDGE_SOURCE), &owned).unwrap();
         let mode = fs::metadata(&owned).unwrap().permissions().mode();
         fs::set_permissions(&owned, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
         Fixture::assert_run(f.invoke(), 1, "runtime file collision");
@@ -4161,6 +4215,86 @@ mod controls {
         assert!(!f.host.join("late").exists());
     }
 
+    fn capacity_budget() {
+        let f = Fixture::judge();
+        let path = f.host.join("compute budget");
+        let invoke = || {
+            let mut cmd = f.runtime();
+            cmd.env("STRATALINT_CI_COMPUTE_BUDGET", &path);
+            cmd
+        };
+        Fixture::assert_run(invoke().output().unwrap(), 2, "CI_COMPUTE_ERROR");
+        for invalid in ["NaN", "inf", "-1", "21601", ""] {
+            fs::write(&path, invalid).unwrap();
+            Fixture::assert_run(invoke().output().unwrap(), 2, "invalid remaining");
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        fs::write(&path, "0").unwrap();
+        Fixture::assert_run(invoke().output().unwrap(), 124, "BUDGET_EXHAUSTED");
+        let lock = File::open(&path).unwrap();
+        lock.try_lock().unwrap();
+        Fixture::assert_run(invoke().output().unwrap(), 2, "CI_COMPUTE_ERROR");
+        Fixture::assert_run(
+            invoke()
+                .env("STRATALINT_CI_COMPUTE_ACTIVE", "1")
+                .output()
+                .unwrap(),
+            0,
+            "",
+        );
+        drop(lock);
+        let left = || fs::read_to_string(&path).unwrap().parse::<f64>().unwrap();
+        for status in [0, 41, 124, 137] {
+            fs::write(&path, "21600").unwrap();
+            Fixture::assert_run(
+                invoke()
+                    .env("STRATALINT_CI_COMPUTE_ACTIVE", "01")
+                    .env("EXPECT_BUDGET", "1")
+                    .env("DRIVER_STATUS", status.to_string())
+                    .output()
+                    .unwrap(),
+                status,
+                "CI_COMPUTE ",
+            );
+            assert!(left() < 21600.0);
+            assert_eq!(left() == 0.0, matches!(status, 124 | 137));
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            fs::write(&path, "90").unwrap();
+            let mut cmd = invoke()
+                .env("EXPECT_BUDGET", "1")
+                .env("CANCEL_CAPACITY", "1")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            wait_for_root(&mut cmd);
+            cancel(&mut cmd, signal);
+            assert_eq!(
+                BufReader::new(cmd.stdout.take().unwrap())
+                    .read_line(&mut String::new())
+                    .unwrap(),
+                0
+            );
+            assert_eq!(left(), 0.);
+            assert!(!f.host.join("late").exists());
+            File::open(&f.host).unwrap().try_lock().unwrap();
+            assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
+        }
+        fs::write(&path, "0.25").unwrap();
+        Fixture::assert_run(
+            invoke()
+                .env("EXPECT_BUDGET", "1")
+                .env("OVER_BUDGET", "1")
+                .output()
+                .unwrap(),
+            124,
+            "CI_COMPUTE ",
+        );
+        assert_eq!(left(), 0.);
+        assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
+        File::open(&f.host).unwrap().try_lock().unwrap();
+    }
+
     fn exits_and_shared_snapshot() {
         let f = Fixture::judge();
         Fixture::assert_run(
@@ -4172,10 +4306,25 @@ mod controls {
 
         shared_snapshot(&f, || f.runtime(), true);
 
+        let shadow = f.host.join("shadow");
+        fs::create_dir(&shadow).unwrap();
+        let denied = shadow.join(DRIVER);
+        fs::write(&denied, "wrong executable").unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o001)).unwrap();
+        // A privileged process can execute a file with just the other bit.
+        if rustix::fs::access(&denied, rustix::fs::Access::EXEC_OK).is_err() {
+            let path = env::join_paths([&shadow, &f.bin]).unwrap();
+            Fixture::assert_run(f.runtime().env("PATH", path).output().unwrap(), 0, "");
+        }
+
         fs::remove_file(f.bin.join(DRIVER)).unwrap();
+        let path = env::join_paths([f.bin.clone(), f.bin.join("git")]).unwrap();
+        let with_file = || f.runtime().env("PATH", &path).output().unwrap();
         Fixture::assert_run(f.invoke(), 127, DRIVER);
+        Fixture::assert_run(with_file(), 127, DRIVER);
         fs::write(f.bin.join(DRIVER), "unexecutable").unwrap();
         Fixture::assert_run(f.invoke(), 126, DRIVER);
+        Fixture::assert_run(with_file(), 126, DRIVER);
     }
 
     fn shared_snapshot(f: &Fixture, launch: impl Fn() -> Command, judge: bool) {
@@ -6270,6 +6419,7 @@ assert worker.returncode == 0
             cold_warm_clean,
             refusals_and_recovery,
             judge_batch,
+            capacity_budget,
             exits_and_shared_snapshot,
             frozen_entry,
             bindonly_probe,

@@ -422,6 +422,8 @@ mod release {
                     "tools/lean-inspector/cache_prepare_inputs.py"
                         | "tools/lean-inspector/cache_prepare_native.py"
                         | "tools/scripts/worktree/lean-cache-public-build.sh"
+                        | "tools/lean-inspector/tests/test_native_support.py"
+                        | "tools/lean-inspector/tests/test_typed_capacity.py"
                 ) {
                     assert!(!payload.join(name).try_exists()?, "{name}");
                     continue;
@@ -444,7 +446,7 @@ mod release {
                 );
                 total += 1;
             }
-            assert_eq!(total, 363);
+            assert_eq!(total, 361);
             assert_eq!(digest(&fs::read(payload.join(FETCH))?), FROZEN_FETCH);
             assert_eq!(
                 digest(&fs::read(stage.path().join("source").join(FETCH))?),

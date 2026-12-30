@@ -17,7 +17,7 @@ GitHub Actions 依赖默认每日检查。频率、更新范围和自动合并�
 
 模板维护者在功能 PR 中更新相应条款。可按稳定 ID 查阅依赖及已登记的版本记录。[产品规范](spec/catalog.json) · [版本与发布规范](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/versions.md)
 
-Lean 宿主可调用 Rust 命令列出四个 Lake 目标并运行编译判官和 typed-capacity 检查。[命令与发布说明](tools/compiled-judge/README.md)
+Lean 宿主用配套的 Rust 运行时和驱动构建四个 Lake 目标，依次执行编译判官和容量检查。[命令与发布说明](tools/compiled-judge/README.md)
 
 ## Re-pin selected research ledger owners
 

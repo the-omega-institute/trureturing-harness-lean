@@ -63,26 +63,97 @@ fn bound(checkout: bool, stage: bool, own_reader: bool, unpinned: bool, companio
     checkout && stage && own_reader && unpinned && companion
 }
 
-enum Inspector {
-    Prepare,
-    Batch,
-    Stream,
-    Python,
+// Compare raw Unix arguments. The companion diagnoses missing or extra
+// operands for native.py. The materials stream has an exact four-word form.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures ({
+    let native = args.len() >= 2 && args@[0]@ == native_path@;
+    let stream = args.len() == 4 && args@[0]@ == "-I".spec_bytes()
+        && (args@[1]@ == "tools/lean-inspector/materials.py".spec_bytes()
+            || args@[1]@ == materials_path@)
+        && args@[2]@ == "stream".spec_bytes();
+    &&& result == if native && args@[1]@ == "prepare".spec_bytes() {
+        Some(("inspector-prepare", 2usize))
+    } else if native && args@[1]@ == "batch".spec_bytes() {
+        Some(("inspector-batch", 2usize))
+    } else if !native && stream {
+        Some(("inspector-materials-stream", 3usize))
+    } else {
+        None
+    }
+    &&& result matches Some((_, start)) ==> start <= args.len()
+})))]
+fn inspector(
+    args: &[&[u8]],
+    native_path: &[u8],
+    materials_path: &[u8],
+) -> Option<(&'static str, usize)> {
+    use crate::byte_match::same_bytes;
+    if args.len() >= 2 && same_bytes(args[0], native_path) {
+        if same_bytes(args[1], "prepare".as_bytes()) {
+            return Some(("inspector-prepare", 2));
+        }
+        if same_bytes(args[1], "batch".as_bytes()) {
+            return Some(("inspector-batch", 2));
+        }
+    } else if args.len() == 4
+        && same_bytes(args[0], "-I".as_bytes())
+        && (same_bytes(args[1], "tools/lean-inspector/materials.py".as_bytes())
+            || same_bytes(args[1], materials_path))
+        && same_bytes(args[2], "stream".as_bytes())
+    {
+        return Some(("inspector-materials-stream", 3));
+    }
+    None
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    (r == Inspector::Prepare) <==> (native && prepare),
-    (r == Inspector::Batch) <==> (native && !prepare && batch),
-    (r == Inspector::Stream) <==> (!native && stream),
-    (r == Inspector::Python) <==> ((native && !prepare && !batch) || (!native && !stream)),
-))]
-fn inspector(native: bool, prepare: bool, batch: bool, stream: bool) -> Inspector {
-    match (native, prepare, batch, stream) {
-        (true, true, _, _) => Inspector::Prepare,
-        (true, _, true, _) => Inspector::Batch,
-        (false, _, _, true) => Inspector::Stream,
-        _ => Inspector::Python,
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn inspector_keeps_the_original_operands_and_fallback() {
+    let native = b"/root \xff/tools/lean-inspector/native.py".as_slice();
+    let absolute = b"/root \xff/tools/lean-inspector/materials.py".as_slice();
+    let relative = b"tools/lean-inspector/materials.py".as_slice();
+    let route = |args: &[&[u8]]| inspector(args, native, absolute);
+    for (action, command) in [
+        (b"prepare".as_slice(), "inspector-prepare"),
+        (b"batch".as_slice(), "inspector-batch"),
+    ] {
+        for operands in [
+            &[][..],
+            &[b"\xff".as_slice()],
+            &[b"first".as_slice(), b"extra"],
+        ] {
+            let mut args = vec![native, action];
+            args.extend_from_slice(operands);
+            let (name, start) = route(&args).unwrap();
+            assert_eq!(name, command);
+            assert_eq!(&args[start..], operands);
+        }
     }
+    for script in [absolute, relative] {
+        let args: [&[u8]; 4] = [b"-I", script, b"stream", b"\xff"];
+        assert_eq!(route(&args), Some(("inspector-materials-stream", 3)));
+        for n in 0..args.len() {
+            assert_eq!(route(&args[..n]), None);
+        }
+        assert_eq!(route(&[b"-I", script, b"stream", b"x", b"extra"]), None);
+        assert_eq!(route(&[b"-B", script, b"stream", b"x"]), None);
+        assert_eq!(route(&[b"-I", script, b"stream\xff", b"x"]), None);
+    }
+    assert_eq!(route(&[native]), None);
+    assert_eq!(route(&[native, b"batch\xff"]), None);
+    assert_eq!(
+        route(&[b"tools/lean-inspector/native.py", b"prepare"]),
+        None
+    );
+    assert_eq!(
+        route(&[
+            b"-I",
+            b"./tools/lean-inspector/materials.py",
+            b"stream",
+            b"x"
+        ]),
+        None
+    );
 }
 
 // The Reg owner needs the Inspector projects first. Reader helpers and
@@ -397,26 +468,16 @@ mod native {
         invoked: &OsStr,
         args: &[OsString],
     ) -> Option<std::process::Command> {
-        const MATERIALS: &str = "tools/lean-inspector/materials.py";
-        // Compare argv bytes, not normalized paths. Only three Inspector
-        // operations originate in the worker's Python transport.
-        let native = args
-            .first()
-            .is_some_and(|arg| arg == root.join("tools/lean-inspector/native.py").as_os_str());
-        let stream = matches!(args, [flag, script, action, _] if flag == "-I" && action == "stream"
-            && (script == MATERIALS || script == root.join(MATERIALS).as_os_str()));
-        let action = args.get(1).map(OsString::as_os_str);
-        let (name, tail) = match super::inspector(
-            native,
-            action == Some(OsStr::new("prepare")),
-            action == Some(OsStr::new("batch")),
-            stream,
-        ) {
-            super::Inspector::Prepare => ("inspector-prepare", &args[2..]),
-            super::Inspector::Batch => ("inspector-batch", &args[2..]),
-            super::Inspector::Stream => ("inspector-materials-stream", &args[3..]),
-            super::Inspector::Python => return None,
-        };
+        let words: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
+        let (name, start) = super::inspector(
+            &words,
+            root.join("tools/lean-inspector/native.py")
+                .as_os_str()
+                .as_bytes(),
+            root.join("tools/lean-inspector/materials.py")
+                .as_os_str()
+                .as_bytes(),
+        )?;
         let stage = PathBuf::from(env::var_os(WORKER_STAGE)?);
         let shim = stage.join("python3");
         let path: Vec<_> = env::split_paths(&env::var_os("PATH")?).collect();
@@ -444,7 +505,7 @@ mod native {
             return None;
         }
         let mut child = command(companion);
-        child.arg(name).args(tail);
+        child.arg(name).args(&args[start..]);
         Some(child)
     }
 

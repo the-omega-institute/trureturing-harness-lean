@@ -1031,6 +1031,30 @@ mod controls {
     const FACETS: &str = "tools/scripts/worktree/lean_generation_facets.py";
     const ROOTS: &str = "tools/lean-inspector/cached_roots.py";
 
+    const EXCLUDED_FROM_REPORT: [&str; 11] = [
+        "tools/lean-inspector/tests/test_native_support.py",
+        "tools/lean-inspector/tests/test_typed_capacity.py",
+        "tools/scripts/workflow/ci_compute.py",
+        "tools/scripts/worktree/lean-cache-ensure.sh",
+        "tools/scripts/worktree/lean_artifact_inventory.py",
+        "tools/scripts/worktree/lean_cache_release.py",
+        "tools/scripts/worktree/lean_cache_release_io.py",
+        "tools/scripts/worktree/lean_cache_topology.py",
+        "tools/scripts/worktree/lean_compile_layers.py",
+        "tools/scripts/worktree/lean_module_shards.py",
+        "tools/scripts/worktree/lean_release_index.py",
+    ];
+
+    // The package still has its readers and license. The host only installs
+    // the workspace files listed here, the recovery and frozen inputs.
+    fn report_manifest() -> String {
+        FILES
+            .lines()
+            .filter(|name| name.starts_with("tools/") && !EXCLUDED_FROM_REPORT.contains(name))
+            .map(|name| format!("{name}\n"))
+            .collect()
+    }
+
     impl Fixture {
         fn report() -> Self {
             let f = Self::new();
@@ -1038,6 +1062,7 @@ mod controls {
             fs::remove_file(f.package.join(RUNTIME)).unwrap();
             fs::copy(worker, f.package.join(RUNTIME)).unwrap();
             fs::write(f.package.join("recovery-sources.txt"), RECOVERY).unwrap();
+            fs::write(f.package.join("runtime-files.txt"), report_manifest()).unwrap();
             for name in RECOVERY.lines() {
                 let path = f.package.join(name);
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3128,6 +3153,11 @@ mod controls {
         let readers = f.package.join("tools/scripts/worktree");
         let receipt = f.host.join("output");
         fs::write(&receipt, "x=1\n").unwrap();
+        fs::remove_file(
+            f.package
+                .join("tools/scripts/worktree/lean-cache-ensure.sh"),
+        )
+        .unwrap();
         let cold = f.prepare().env("GITHUB_OUTPUT", &receipt).output().unwrap();
         assert!(cold.status.success(), "{cold:?}");
         let line = format!("{}\n", readers.display());
@@ -3137,37 +3167,19 @@ mod controls {
             format!("x=1\ntest_tools={line}")
         );
         assert!(readers.join("lean_module_remote.py").is_file());
-        assert_eq!(
-            fs::read_to_string(f.package.join("runtime-files.txt")).unwrap(),
-            FILES
-        );
+        let manifest = fs::read_to_string(f.package.join("runtime-files.txt")).unwrap();
+        assert_eq!(manifest, report_manifest());
+        assert_eq!(manifest.lines().count(), 169);
         // The two readers share a package with the worker. Keep the other
         // commands, reader-only sources and archive inventory out of the host.
-        let excluded = [
-            "tools/lean-inspector/tests/test_native_support.py",
-            "tools/lean-inspector/tests/test_typed_capacity.py",
-            "tools/scripts/workflow/ci_compute.py",
-            "tools/scripts/worktree/lean-cache-ensure.sh",
-            "tools/scripts/worktree/lean_artifact_inventory.py",
-            "tools/scripts/worktree/lean_cache_release.py",
-            "tools/scripts/worktree/lean_cache_release_io.py",
-            "tools/scripts/worktree/lean_cache_topology.py",
-            "tools/scripts/worktree/lean_compile_layers.py",
-            "tools/scripts/worktree/lean_module_shards.py",
-            "tools/scripts/worktree/lean_release_index.py",
-        ];
-        for name in excluded
+        for name in EXCLUDED_FROM_REPORT
             .into_iter()
             .chain(ARCHIVE_INPUTS.lines())
             .chain([FACETS])
         {
             assert!(!f.host.join(name).exists(), "{name}");
         }
-        let mut names: Vec<_> = FILES
-            .lines()
-            .filter(|s| s.starts_with("tools/") && !excluded.contains(s))
-            .chain(FROZEN_INPUTS.lines())
-            .collect();
+        let mut names: Vec<_> = manifest.lines().chain(FROZEN_INPUTS.lines()).collect();
         names.sort_unstable();
         assert!(names.windows(2).all(|pair| pair[0] != pair[1]));
         let mut material = Sha256::new();
@@ -3341,7 +3353,26 @@ mod controls {
         f.refuse(&mut f.prepare(), "package recovery source manifest differs");
         fs::write(&recovery, RECOVERY).unwrap();
         f.refuse(&mut f.prepare(), "package source manifest differs");
-        fs::write(&files, FILES).unwrap();
+        let manifest = report_manifest();
+        let mut reordered: Vec<_> = manifest.lines().collect();
+        reordered.swap(0, 1);
+        for wrong in [
+            FILES.to_owned(),
+            manifest.trim_end().to_owned(),
+            manifest.split_once('\n').unwrap().1.to_owned(),
+            format!("{manifest}{ROOTS}\n"),
+            format!("{manifest}{RECOVERY}"),
+            format!("{manifest}tools/scripts/worktree/lean-cache-ensure.sh\n"),
+            format!("{}\n", reordered.join("\n")),
+        ] {
+            fs::write(&files, wrong).unwrap();
+            f.refuse(
+                f.prepare().env("PREPARE_FAIL", "1"),
+                "package source manifest differs",
+            );
+            assert!(!f.host.join("tools").exists());
+        }
+        fs::write(&files, manifest).unwrap();
         let late = f.package.join(ROOTS);
         let saved = fs::read(&late).unwrap();
         fs::remove_file(&late).unwrap();

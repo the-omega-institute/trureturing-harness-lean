@@ -127,7 +127,12 @@ Run `trureturing-report-worker --host-root HOST report-worker prepare`
 with the full Report package before checking for reusable reports. The
 worker stages the Inspector projects first and runs the selected Reg tool.
 Then it adds the interface sources, reader helpers and remaining producer
-inputs from `runtime-files.txt` and `frozen-inputs.txt`. Both Report lanes
+inputs. The Report package's `runtime-files.txt` must list exactly the
+selected workspace files in registration order, one path per line with a
+final LF. The worker derives this list from the shared runtime registration.
+Package-only readers and the license stay outside the workspace list.
+`recovery-sources.txt` and the frozen fingerprint inputs remain separate
+so the target reader sees the original Inspector module set. Both Report lanes
 hash these originals, including C# sources and scripts. Preparation copies
 them as data and checks the entire plan for conflicts before installation.
 The eight-file Actions package alone cannot supply these inputs.

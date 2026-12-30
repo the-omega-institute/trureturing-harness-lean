@@ -202,6 +202,16 @@ fn inspector_keeps_the_original_operands_and_fallback() {
     );
 }
 
+// Each registered input belongs to one installation stage. Recovery
+// sources bypass this choice and never enter the host target inventory.
+enum Stage {
+    BeforeReg,
+    Reader,
+    Interface,
+    Producer,
+    Omit,
+}
+
 // The Reg owner needs the Inspector projects first. Reader helpers and
 // interface sources are copied only after that owner has returned.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
@@ -222,13 +232,34 @@ fn after_reg(interface: bool, lean: bool) -> bool {
     interface && lean
 }
 
-// Only exact paths in the Report producer registration are eligible.
+#[cfg_attr(verus_keep_ghost, verus_spec(stage => ensures
+    (stage is BeforeReg) == early,
+    (stage is Reader) == (!early && reader),
+    (stage is Interface) == (!early && !reader && interface),
+    (stage is Producer) == (!early && !reader && !interface && producer),
+    (stage is Omit) == !(early || reader || interface || producer),
+))]
+fn stage_for(early: bool, reader: bool, interface: bool, producer: bool) -> Stage {
+    if early {
+        Stage::BeforeReg
+    } else if reader {
+        Stage::Reader
+    } else if interface {
+        Stage::Interface
+    } else if producer {
+        Stage::Producer
+    } else {
+        Stage::Omit
+    }
+}
+
+// Reader helpers and producers require exact registered paths.
 // Neither a shared prefix nor a file extension selects a runtime helper.
 #[cfg_attr(verus_keep_ghost, verus_spec(found => ensures
     found == (exists|i: int| 0 <= i < names.len()
         && #[trigger] names@[i].spec_bytes() == path@),
 ))]
-fn producer_input(path: &[u8], names: &[&str]) -> bool {
+fn registered_input(path: &[u8], names: &[&str]) -> bool {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= names.len(),
@@ -274,7 +305,7 @@ const CLEAR_CACHE_ENV: [&str; 0] = [];
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{after_reg, before_reg, output, request, Output, Request};
+    use super::{output, request, Output, Request, Stage};
     use crate::workspace::native::*;
     use std::env;
     use std::ffi::{OsStr, OsString};
@@ -317,6 +348,52 @@ mod native {
         "tools/scripts/worktree/lean-cache-input.sh",
         "tools/scripts/worktree/lean_cache.py",
     ];
+
+    const READER_INPUTS: [&str; 3] = [
+        CACHE_LAUNCHER,
+        GIT_ADAPTER,
+        "tools/lean-inspector/cached_roots.py",
+    ];
+
+    #[derive(Default)]
+    struct ReportInputs {
+        manifest: String,
+        projects: Vec<&'static str>,
+        interfaces: Vec<&'static str>,
+        producers: Vec<&'static str>,
+    }
+
+    // The target reader consumes names in registration order. The installer
+    // consumes the same selection in stage order, including the three reader
+    // helpers in their original order immediately after Reg.
+    fn report_inputs() -> ReportInputs {
+        let mut inputs = ReportInputs::default();
+        for name in RUNTIME_FILES.lines() {
+            let lean = name.ends_with(".lean");
+            let early = super::before_reg(
+                name.starts_with("tools/lean-inspector/"),
+                lean,
+                name.ends_with("lake-manifest.json"),
+                name.starts_with("tools/lean-inspector-reg/"),
+                name.starts_with("tools/lean-inspector-interface/lake"),
+            );
+            match super::stage_for(
+                early,
+                super::registered_input(name.as_bytes(), &READER_INPUTS),
+                super::after_reg(name.starts_with("tools/lean-inspector-interface/"), lean),
+                super::registered_input(name.as_bytes(), PRODUCER_INPUTS),
+            ) {
+                Stage::BeforeReg => inputs.projects.push(name),
+                Stage::Reader => (),
+                Stage::Interface => inputs.interfaces.push(name),
+                Stage::Producer => inputs.producers.push(name),
+                Stage::Omit => continue,
+            }
+            inputs.manifest.push_str(name);
+            inputs.manifest.push('\n');
+        }
+        inputs
+    }
 
     fn installed_archive(root: &Path) -> Result<()> {
         let stamp = root.join(ARCHIVE_STAMP);
@@ -395,41 +472,23 @@ mod native {
             .prefix(".compile-layer-workspace-")
             .tempdir_in(cache)?;
         let stage = stage.path();
-        if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
+        let inputs = report_inputs();
+        if !crate::byte_match::same_bytes(
+            &fs::read(package.join("runtime-files.txt"))?,
+            inputs.manifest.as_bytes(),
+        ) {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
-        for name in RUNTIME_FILES.lines().chain(RECOVERY.lines()) {
-            if before_reg(
-                name.starts_with("tools/lean-inspector/"),
-                name.ends_with(".lean"),
-                name.ends_with("lake-manifest.json"),
-                name.starts_with("tools/lean-inspector-reg/"),
-                name.starts_with("tools/lean-inspector-interface/lake"),
-            ) {
-                paths.push(stage_file(package, stage, name)?);
-            }
+        for name in inputs.projects.into_iter().chain(RECOVERY.lines()) {
+            paths.push(stage_file(package, stage, name)?);
         }
         prepare_reg(&workspace, root, stage, &config, &interfaces)?;
-        let interfaces = RUNTIME_FILES.lines().filter(|name| {
-            after_reg(
-                name.starts_with("tools/lean-inspector-interface/"),
-                name.ends_with(".lean"),
-            )
-        });
-        for name in [
-            CACHE_LAUNCHER,
-            GIT_ADAPTER,
-            "tools/lean-inspector/cached_roots.py",
-        ]
-        .into_iter()
-        .chain(interfaces)
-        .chain(
-            RUNTIME_FILES
-                .lines()
-                .filter(|name| super::producer_input(name.as_bytes(), PRODUCER_INPUTS)),
-        )
-        .chain(FROZEN_INPUTS.lines())
+        for name in READER_INPUTS
+            .into_iter()
+            .chain(inputs.interfaces)
+            .chain(inputs.producers)
+            .chain(FROZEN_INPUTS.lines())
         {
             paths.push(stage_file(package, stage, name)?);
         }

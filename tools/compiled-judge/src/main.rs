@@ -8,25 +8,18 @@ mod policy;
 mod driver_tests;
 
 #[cfg(not(verus_keep_ghost))]
-const TARGETS: [&str; 4] = [
-    "regInspector/LeanInformationAuditRegTests",
-    "regInspector/compiledJudgeTests",
-    "leanInspector/reportInspector",
-    "leanInspector/inputDiscovery",
-];
-
-#[cfg(not(verus_keep_ghost))]
 mod driver {
-    use crate::policy::{self, advance, Entry, Stage, Transition};
+    use crate::policy::{self, Entry};
     use std::io;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::{env, fs};
 
-    use super::TARGETS;
     const CAPACITY_ARGS: [&str; 5] = ["-B", "-m", "unittest", "test_typed_capacity", "-v"];
-    const USAGE: &str = "Usage: trureturing-compiled-judge --host-root ROOT\n       trureturing-compiled-judge --help | --version";
+    const USAGE: &str = "Usage: trureturing-compiled-judge --typed-capacity-root ROOT\n       trureturing-compiled-judge --help | --version";
 
     fn diagnostic(subject: &str, error: io::Error) {
         eprintln!("trureturing-compiled-judge: {subject}: {error}");
@@ -46,17 +39,6 @@ mod driver {
         }
     }
 
-    fn caller_pwd() -> io::Result<PathBuf> {
-        let physical = env::current_dir()?;
-        if let Some(logical) = env::var_os("PWD").map(PathBuf::from) {
-            if logical.is_absolute() && fs::canonicalize(&logical).ok().as_ref() == Some(&physical)
-            {
-                return Ok(logical);
-            }
-        }
-        Ok(physical)
-    }
-
     fn in_directory(command: &mut Command, directory: &Path, previous: &Path) -> u8 {
         // Change directory before resolving the executable, including relative PATH entries.
         if let Err(error) = env::set_current_dir(directory) {
@@ -66,41 +48,43 @@ mod driver {
         status(command.env("PWD", directory).env("OLDPWD", previous))
     }
 
-    fn run_stage(stage: &Stage, root: &Path, caller: &Path, charge_capacity: bool) -> u8 {
-        match stage {
-            Stage::Build => status(
-                Command::new("make")
-                    .arg("-C")
-                    .arg(root)
-                    .arg("lean")
-                    .arg(format!("LEAN_TARGETS={}", TARGETS.join(" "))),
-            ),
-            Stage::CompiledJudge => in_directory(
-                Command::new("bash").args([
-                    "tools/scripts/worktree/lean-cache-run.sh",
-                    "lake",
-                    "-d",
-                    "tools/lean-inspector-reg",
-                    "env",
-                    ".lake/build/lean-inspector/reg/bin/compiledJudgeTests",
-                ]),
-                root,
-                caller,
-            ),
-            Stage::TypedCapacity => {
-                let mut command = Command::new("python3");
-                if charge_capacity {
-                    command
-                        .arg(root.join("tools/scripts/workflow/ci_compute.py"))
-                        .args(["run", "--", "python3"]);
-                }
-                in_directory(
-                    command.args(CAPACITY_ARGS),
-                    &root.join("tools/lean-inspector/tests"),
-                    root,
-                )
-            }
+    const CHECKOUT_FD: &str = "TRURETURING_JUDGE_CHECKOUT_FD";
+
+    fn inherited_checkout(root: &Path) -> io::Result<bool> {
+        let Some(fd) = env::var(CHECKOUT_FD)
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|fd| *fd > 2)
+        else {
+            return Ok(false);
+        };
+        // SAFETY: duplicate first. An invalid or stale descriptor fails without
+        // taking ownership of a descriptor named by the environment.
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if copy < 0 {
+            return Err(io::Error::last_os_error());
         }
+        // SAFETY: fcntl returned a fresh owned descriptor.
+        let inherited = unsafe { fs::File::from_raw_fd(copy) };
+        let actual = inherited.metadata()?;
+        let probe = fs::File::open(root)?;
+        let expected = probe.metadata()?;
+        // An independent reader must be excluded. Only the same open file
+        // description can then confirm the existing exclusive flock without
+        // blocking. Never convert or unlock the runtime's descriptor.
+        let exclusive = matches!(probe.try_lock_shared(), Err(fs::TryLockError::WouldBlock));
+        let owner = exclusive
+            && actual.dev() == expected.dev()
+            && actual.ino() == expected.ino()
+            && inherited.try_lock().is_ok();
+        Ok(policy::checkout(
+            actual.dev(),
+            actual.ino(),
+            expected.dev(),
+            expected.ino(),
+            exclusive,
+            owner,
+        ))
     }
 
     fn run(root: PathBuf) -> u8 {
@@ -118,13 +102,17 @@ mod driver {
                 return 1;
             }
         };
-        let caller = match caller_pwd() {
-            Ok(caller) => caller,
-            Err(error) => {
-                diagnostic("resolve caller directory", error);
+        match inherited_checkout(&root) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("trureturing-compiled-judge: missing or mismatched checkout guard");
                 return 1;
             }
-        };
+            Err(error) => {
+                diagnostic("checkout guard", error);
+                return 1;
+            }
+        }
         let charge_capacity = policy::charge_capacity(
             env::var_os("STRATALINT_CI_COMPUTE_BUDGET")
                 .unwrap_or_default()
@@ -133,15 +121,21 @@ mod driver {
                 .unwrap_or_default()
                 .as_encoded_bytes(),
         );
-        let mut stage = Stage::Build;
-        loop {
-            let status = run_stage(&stage, &root, &caller, charge_capacity);
-            match advance(stage, status) {
-                Transition::Run(next) => stage = next,
-                Transition::Failed(status) => return status,
-                Transition::Complete => return 0,
-            }
+        // The runtime owns the checkout from Lake build through this last read.
+        let mut command = Command::new("python3");
+        command
+            .env_remove("STRATALINT_NATIVE_SOURCE_ROOT")
+            .env_remove(CHECKOUT_FD);
+        if charge_capacity {
+            command
+                .arg(root.join("tools/scripts/workflow/ci_compute.py"))
+                .args(["run", "--", "python3"]);
         }
+        in_directory(
+            command.args(CAPACITY_ARGS),
+            &root.join("tools/lean-inspector/tests"),
+            &root,
+        )
     }
 
     pub fn main() -> u8 {

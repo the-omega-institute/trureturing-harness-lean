@@ -1,4 +1,4 @@
-//! Run the installed Lake plan without activating the host's shared tools tree.
+//! Run a checked Lake plan and protect the checkout until its last reader exits.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -58,13 +58,82 @@ fn named_target(target: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{build_command, probe, read_dependencies, run};
+pub(crate) use native::{build_command, judge, probe, read_dependencies, run};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (prefix && single_name && suffix_len > 0),
 ))]
 fn request_name(prefix: bool, single_name: bool, suffix_len: usize) -> bool {
     prefix && single_name && suffix_len > 0
+}
+
+enum Stage {
+    Build,
+    CompiledJudge,
+    TypedCapacity,
+}
+
+enum Transition {
+    Run(Stage),
+    Failed(u8),
+    Complete,
+}
+
+/// Decide what can run after the current stage's observed exit status.
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    status != 0 ==> next == Transition::Failed(status),
+    status == 0 ==> match stage {
+        Stage::Build => next == Transition::Run(Stage::CompiledJudge),
+        Stage::CompiledJudge => next == Transition::Run(Stage::TypedCapacity),
+        Stage::TypedCapacity => next == Transition::Complete,
+    },
+))]
+fn advance(stage: Stage, status: u8) -> Transition {
+    if status != 0 {
+        return Transition::Failed(status);
+    }
+    match stage {
+        Stage::Build => Transition::Run(Stage::CompiledJudge),
+        Stage::CompiledJudge => Transition::Run(Stage::TypedCapacity),
+        Stage::TypedCapacity => Transition::Complete,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    signal.is_some() ==> result == signal.unwrap(),
+    signal.is_none() ==> result == code,
+))]
+fn observed_status(code: u8, signal: Option<u8>) -> u8 {
+    match signal {
+        Some(exit) => exit,
+        None => code,
+    }
+}
+
+// parse() deliberately accepts permutations within a general build group.
+// The judge consumes exactly one ordered group in the Reg test workspace.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (groups == 1 && downstream && expected.len() == 4 && actual.len() == 4
+        && forall|i: int| 0 <= i < 4 ==> #[trigger] actual@[i]@ == expected@[i]@),
+))]
+fn judge_plan(groups: usize, downstream: bool, actual: &[&[u8]], expected: &[&[u8]]) -> bool {
+    if groups != 1 || !downstream || actual.len() != 4 || expected.len() != 4 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= 4, actual.len() == 4, expected.len() == 4,
+            forall|j: int| 0 <= j < i ==> #[trigger] actual@[j]@ == expected@[j]@,
+        decreases 4 - i,
+    ))]
+    while i < 4 {
+        if !crate::runtime::byte_match::same_bytes(actual[i], expected[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -77,6 +146,7 @@ mod native {
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::process::{Child, Command, ExitStatus, Stdio};
@@ -237,6 +307,16 @@ mod native {
     }
 
     pub(crate) fn run(root: &Path, package: &Path, targets: &[OsString]) -> Result<u8> {
+        planned(root, targets, |groups, full| {
+            run_lake(root, package, Task::Build(groups, full))
+        })
+    }
+
+    fn planned(
+        root: &Path,
+        targets: &[OsString],
+        consume: impl FnOnce(Vec<Group<'_>>, bool) -> Result<u8>,
+    ) -> Result<u8> {
         let full = targets.is_empty();
         if full && env::var_os("FULL_BUILD").as_deref() != Some(OsStr::new("1")) {
             eprintln!("full build requires explicit FULL_BUILD=1");
@@ -263,7 +343,188 @@ mod native {
             eprintln!("invalid or incomplete Lake invocation plan");
             return Ok(2);
         };
-        run_lake(root, package, Task::Build(groups, full))
+        consume(groups, full)
+    }
+
+    pub(crate) fn judge(
+        root: &Path,
+        config: &Path,
+        interfaces: &[(&'static str, std::path::PathBuf)],
+        installer: &File,
+        mut capacity: Command,
+    ) -> Result<u8> {
+        let targets = [
+            "regInspector/LeanInformationAuditRegTests",
+            "regInspector/compiledJudgeTests",
+            "leanInspector/reportInspector",
+            "leanInspector/inputDiscovery",
+        ]
+        .map(OsString::from);
+        planned(root, &targets, |groups, _| {
+            let Some(group) = groups.first() else {
+                return Ok(2);
+            };
+            let actual: Vec<_> = group.names.iter().map(|name| name.as_bytes()).collect();
+            let expected: Vec<_> = targets.iter().map(|name| name.as_bytes()).collect();
+            if !judge_plan(
+                groups.len(),
+                group.workspace == DOWNSTREAM,
+                &actual,
+                &expected,
+            ) {
+                eprintln!("expected the ordered four-target Reg judge plan");
+                return Ok(2);
+            }
+            // The capacity fixture still reads the activated tree. Use precisely
+            // those checked Reg overrides for both Lake calls, without a second
+            // installation or a second acquisition of the checkout lock.
+            let signals = interrupt::start(interrupt::record)?;
+            let result = (|| {
+                let checkout = checked_checkout(root)?;
+                let launch = |cmd: &mut Command| guarded_launch(cmd, &checkout, Some(installer));
+                let reg = || {
+                    let mut lake = lake_command(root, false, config, interfaces);
+                    lake.arg("-d")
+                        .arg(root.join("tools").join(TESTS))
+                        .env("PWD", root)
+                        .env_remove("TRURETURING_JUDGE_CHECKOUT_FD")
+                        .env_remove("LEAN_PATH")
+                        .env_remove("LEAN_SRC_PATH")
+                        .env_remove("STRATALINT_NATIVE_SOURCE_ROOT");
+                    lake
+                };
+                let mut stage = Stage::Build;
+                loop {
+                    if let Some(exit) = interrupt::signal_exit() {
+                        return Ok(exit);
+                    }
+                    let code = match stage {
+                        Stage::Build => {
+                            // Reject linked outputs before Lake can write through them.
+                            check_lean_outputs(root, false)?;
+                            for (dir, name) in JUDGE_OUTPUTS {
+                                let path = output_path(root, dir, name)?;
+                                if kind(&path)?.is_some() {
+                                    require_file(&path)?;
+                                }
+                            }
+                            launch(reg().arg("build").args(&targets))?
+                        }
+                        Stage::CompiledJudge => {
+                            let program = require_program(root, REG_BIN, "compiledJudgeTests")?;
+                            require_program(root, PRODUCER_BIN, "reportInspector")?;
+                            check_lean_outputs(root, true)?;
+                            launch(reg().arg("env").arg(program))?
+                        }
+                        Stage::TypedCapacity => {
+                            require_program(root, PRODUCER_BIN, "inputDiscovery")?;
+                            capacity.env(
+                                "TRURETURING_JUDGE_CHECKOUT_FD",
+                                checkout.as_raw_fd().to_string(),
+                            );
+                            launch(&mut capacity)?
+                        }
+                    };
+                    match advance(stage, observed_status(code, interrupt::signal_exit())) {
+                        Transition::Run(next) => stage = next,
+                        Transition::Failed(code) => return Ok(code),
+                        Transition::Complete => return Ok(0),
+                    }
+                }
+            })();
+            signals.finish().map_or(result, Ok)
+        })
+    }
+
+    const REG_BIN: &str = ".lake/build/lean-inspector/reg/bin";
+    const PRODUCER_BIN: &str = ".lake/build/lean-inspector/producer/bin";
+    const JUDGE_OUTPUTS: [(&str, &str); 3] = [
+        (REG_BIN, "compiledJudgeTests"),
+        (PRODUCER_BIN, "reportInspector"),
+        (PRODUCER_BIN, "inputDiscovery"),
+    ];
+
+    // CompiledDiscovery prepends the Reg library to Lean's search path.
+    // A linked subtree or module would fall outside this checkout's lock.
+    fn check_lean_outputs(root: &Path, built: bool) -> Result<()> {
+        for package in ["reg", "producer", "interface"] {
+            let dir = Path::new(".lake/build/lean-inspector")
+                .join(package)
+                .join("lib/lean");
+            if !directories(root, &dir, false)? {
+                if built && package == "reg" {
+                    return Err(format!("missing judge library {}", dir.display()).into());
+                }
+                continue;
+            }
+            let mut pending = vec![root.join(dir)];
+            while let Some(path) = pending.pop() {
+                for entry in fs::read_dir(path)? {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    if kind.is_dir() {
+                        pending.push(entry.path());
+                    } else if !kind.is_file() {
+                        return Err(format!(
+                            "unexpected judge library entry {}",
+                            entry.path().display()
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn output_path(root: &Path, bin: &str, name: &str) -> Result<std::path::PathBuf> {
+        directories(root, Path::new(bin), false)?;
+        Ok(root.join(bin).join(name))
+    }
+
+    fn require_program(root: &Path, bin: &str, name: &str) -> Result<std::path::PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = output_path(root, bin, name)?;
+        require_file(&path)?;
+        if path.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(format!("{name} is not executable").into());
+        }
+        Ok(path)
+    }
+
+    fn checked_checkout(root: &Path) -> Result<File> {
+        let checkout = checkout_guard(root)?;
+        for path in [".lake", ".lake/build", ".lake/packages", "Reg/.lake"] {
+            directories(root, Path::new(path), false)?;
+        }
+        Ok(checkout)
+    }
+
+    fn lake_command(
+        root: &Path,
+        full: bool,
+        config: &Path,
+        interfaces: &[(&'static str, std::path::PathBuf)],
+    ) -> Command {
+        let mut lake = build_command("lake", root, full);
+        lake.env(REG_CONFIG, config)
+            .envs(interfaces.iter().cloned())
+            .arg("--log-level=error");
+        lake
+    }
+
+    fn guarded_launch(cmd: &mut Command, checkout: &File, installer: Option<&File>) -> Result<u8> {
+        if let Some(exit) = interrupt::signal_exit() {
+            return Ok(exit);
+        }
+        inherit_guard(cmd, checkout);
+        if let Some(guard) = installer {
+            inherit_guard(cmd, guard);
+        }
+        Ok(match spawn_group(cmd) {
+            Ok(child) => exit_status(wait(child)?),
+            Err(error) => exec_error(&cmd.get_program().to_string_lossy(), error),
+        })
     }
 
     fn checkout_guard(root: &Path) -> Result<File> {
@@ -379,27 +640,7 @@ mod native {
         if !status.success() {
             return Err(format!("prepare Reg workspace: {status}").into());
         }
-        let checkout = checkout_guard(root)?;
-        for path in [".lake", ".lake/build", ".lake/packages", "Reg/.lake"] {
-            directories(root, Path::new(path), false)?;
-        }
-        let launch = |mut lake: Command| -> Result<u8> {
-            if let Some(exit) = interrupt::signal_exit() {
-                return Ok(exit);
-            }
-            inherit_guard(&mut lake, &checkout);
-            Ok(match spawn_group(&mut lake) {
-                Ok(child) => exit_status(wait(child)?),
-                Err(error) => exec_error("lake", error),
-            })
-        };
-        let command = |full| {
-            let mut lake = build_command("lake", root, full);
-            lake.env(REG_CONFIG, config)
-                .envs(interfaces.iter().cloned())
-                .arg("--log-level=error");
-            lake
-        };
+        let checkout = checked_checkout(root)?;
         let (groups, full) = match task {
             Task::Build(groups, full) => (groups, full),
             Task::Read(dir) => {
@@ -412,25 +653,18 @@ mod native {
                 if kind(&dest)?.is_some() {
                     return Err("dependency readout destination already exists".into());
                 }
-                let bin = Path::new(".lake/build/lean-inspector/producer/bin");
-                directories(root, bin, false)?;
-                let reader = root.join(bin).join("dependencyReadout");
-                require_file(&reader)?;
-                use std::os::unix::fs::PermissionsExt;
-                if reader.metadata()?.permissions().mode() & 0o111 == 0 {
-                    return Err("dependencyReadout is not executable".into());
-                }
+                let reader = require_program(root, PRODUCER_BIN, "dependencyReadout")?;
                 // Keep partial output private and never replace a concurrent result.
                 let pending = tempfile::tempdir_in(&request)?;
                 let raw = pending.path().join("raw.json");
-                let mut lake = command(false);
+                let mut lake = lake_command(root, false, config, interfaces);
                 lake.arg("-d")
                     .arg(stage.path().join(TESTS))
                     .arg("env")
                     .arg(reader)
                     .arg(input)
                     .arg(&raw);
-                let code = launch(lake)?;
+                let code = guarded_launch(&mut lake, &checkout, None)?;
                 if code == 0 && interrupt::signal_exit().is_none() {
                     require_file(&raw)?;
                     fs::hard_link(raw, dest)?;
@@ -439,7 +673,7 @@ mod native {
             }
         };
         for group in groups {
-            let mut lake = command(full);
+            let mut lake = lake_command(root, full, config, interfaces);
             match group.workspace {
                 ROOT => (),
                 REG => {
@@ -456,7 +690,7 @@ mod native {
                 _ => unreachable!(),
             }
             lake.arg("build").args(group.names);
-            let code = launch(lake)?;
+            let code = guarded_launch(&mut lake, &checkout, None)?;
             if code != 0 {
                 return Ok(code);
             }

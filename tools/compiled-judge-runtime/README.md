@@ -1,6 +1,6 @@
 # Compiled judge runtime for Lean #109
 
-The runtime supplies the compiler cache launcher, Inspector workspaces, compiled judge and typed-capacity test for trureturing. The existing PR #112 driver still runs the three stages and provides the four-target listing. The host pins both components and selects the runtime only when the aggregate `Meta/tools-release.json` entry is absent.
+The runtime manages the compiled Lean judge for a checkout without `Meta/tools-release.json`. The [#1192](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1192) interface requires the matching [typed-capacity driver](../compiled-judge/README.md). Published hosts keep their existing pair until [host integration](https://github.com/the-omega-institute/trureturing/issues/48351). The new runtime rejects `--standalone`.
 
 The frozen entry also installs the compiler sources, project and lock files, build policy, and scripts listed in `frozen-inputs.txt`. The frozen report hashes these files through the host’s shared Lean producer registration. The shared files retain the original Tools snapshot even when the managed reader uses a different revision.
 
@@ -14,15 +14,23 @@ trureturing-compiled-judge-runtime --host-root /absolute/host
 
 Use a Git worktree with the normal root Makefile, Lake manifests and Elan toolchain. Relative `TRURETURING_REG_CONFIG_DIR` values resolve from the host root. The default is `.config/mise/conf.d`. The launcher selects `trureturing-reg-workspace` through mise and `reg-workspace.toml`. It preserves existing `TRURETURING_INTERFACE_INVENTORY` and `TRURETURING_REG_MANIFEST` values and resolves missing values through `reg-interface.toml`.
 
-The driver calls the host's public `make lean` with four ordered targets. The launcher preserves the caller's PATH and Make options and clears the inherited Make adapter variables. The default host recipe uses its pinned Lake build. Explicit overrides in MAKEFLAGS can still select an older recipe on hosts that define one.
+The launcher resolves the planner from `Meta/lean-build-workspace/mise.toml` and accepts only one Reg test group in the following order. From the resolved host root it runs the following commands with the installed Reg overrides. Paths below are relative for readability. The launcher passes absolute paths to Lake.
 
-The compiled test still runs through the cache reader, and the typed-capacity fixture still checks the managed runtime. For those stages the launcher supplies the absolute path of `managed/StrataLint.Lean.dll` as both `STRATALINT_LEAN_PRODUCER_DLL` and `STRATALINT_NATIVE_DOTNET_CLI`. Build and test processes see the current D5 and Reg worktree, including changed and untracked files.
+```sh
+lake --log-level=error -d tools/lean-inspector-reg build regInspector/LeanInformationAuditRegTests regInspector/compiledJudgeTests leanInspector/reportInspector leanInspector/inputDiscovery
+lake --log-level=error -d tools/lean-inspector-reg env .lake/build/lean-inspector/reg/bin/compiledJudgeTests
+trureturing-compiled-judge --typed-capacity-root "$HOST"
+```
+
+The two Lake calls use the current D5 and Reg worktree, including changed and untracked inputs. They inherit standard streams and explicit Lake cache settings. There is no nested Make call or implicit Make cache default. A supplied `STRATALINT_NATIVE_SOURCE_ROOT` must resolve to the host. The launcher clears that override, `LEAN_PATH` and `LEAN_SRC_PATH` for all three stages. Only the capacity stage receives `managed/StrataLint.Lean.dll` as `STRATALINT_LEAN_PRODUCER_DLL` and `STRATALINT_NATIVE_DOTNET_CLI`. Its fixture still copies the cache scripts.
+
+The runtime rejects links in the three Inspector Lean libraries before and after the build. It checks the compiled judge and report Inspector for regular files with execute bits before running the compiled check. It checks the input discovery executable only after that check succeeds, then passes the inherited checkout descriptor to the capacity driver. Failure stops the batch. Verus checks the exact ordered group against the requested names, stage transitions, first failure and signal precedence. The planner, Lake's compilation and dependency tracking, filesystem, locks and process status remain external assumptions.
 
 ## Files in the host
 
 The Reg workspace owner runs `prepare HOST STAGE/tools` against the live host locks and the three packaged Lake manifests. The runtime compares the staged sources and resulting `.lake/package-overrides.json` files with their destinations under `HOST/tools`. Existing regular files with matching bytes and execute bits are reused. Missing files are installed as complete files under the existing exclusive `build/tools-releases/install.lock`. Missing indexed paths must be restored through Git. Different bytes or modes, linked or non-directory owned parents, and unexpected overrides fail with the affected path. Unrelated files, links and build outputs stay in place.
 
-A shared lock and a fresh comparison protect the activated snapshot through the driver's exit. The driver inherits that lock so a killed launcher cannot release the snapshot while the driver is still using it. Existing shared readers can acquire their own locks. Direct edits to live inputs outside this lock remain visible to the processes reading them.
+The launcher holds the shared installation lock and one exclusive checkout lock from before the build through the capacity driver's exit. The three child leaders inherit both descriptors. Competing writers using the checkout lock fail while other installation readers can proceed. Direct edits and writers outside the locking protocol remain outside this guarantee. On interruption the launcher stops the current process group. The Python fixture can start a separate session, so complete descendant cleanup still depends on [#1193](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1193).
 
 Matching generated files stay for the next invocation. After an interrupted installation, rerun to fill any gaps. If a changed Reg pin produces a conflicting override, preserve or move that reported generated file out of the way, then rerun. Use the same procedure for stale runtime source files after verifying their ownership. A killed process may leave a private `.compiled-judge-runtime-*` directory under `build/tools-releases`. Once its processes have exited, the abandoned directory can be removed with other cache material. Keep the installer lock file in place.
 

@@ -2581,6 +2581,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/package_runtime.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
         }
       ],
       "verification": {
@@ -2589,6 +2593,10 @@
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
+          },
+          {
+            "path": "tools/compiled-judge-runtime/src/report_worker.rs",
+            "operation": "verify.report-worker"
           }
         ]
       }

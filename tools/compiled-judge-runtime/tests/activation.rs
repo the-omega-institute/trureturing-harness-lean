@@ -1326,7 +1326,10 @@ mod controls {
                     "prebuilt" => args.insert(2, "--prebuilt".into()),
                     "arity" => args.push("extra".into()),
                     "verb" => args[1] = "another".into(),
-                    "target" => args[8] = "leanInspector/reportScope".into(),
+                    "target" => {
+                        let target = args.len() - 2;
+                        args[target] = "leanInspector/reportScope".into();
+                    }
                     _ => unreachable!(),
                 }
                 let result = original.args(&args).output().unwrap();
@@ -2046,11 +2049,13 @@ mod controls {
             call
         };
         let invoke = || launch(WORK).output().unwrap();
-        Fixture::assert_run(
-            launch(WORK).env("CHECK_FORWARDING", "1").output().unwrap(),
-            0,
-            "",
-        );
+        for lane in [WORK, FINAL] {
+            Fixture::assert_run(
+                launch(lane).env("CHECK_FORWARDING", "1").output().unwrap(),
+                0,
+                "",
+            );
+        }
         let pin = root.join("lake-manifest.json");
         fs::remove_file(&pin).unwrap();
         Fixture::assert_run(invoke(), 2, "pin files are absent");

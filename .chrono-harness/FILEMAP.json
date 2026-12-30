@@ -2584,7 +2584,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/policy.rs"
+          "to": "file:tools/compiled-judge-runtime/src/runtime.rs"
         },
         {
           "kind": "runtime-input",

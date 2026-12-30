@@ -1,9 +1,94 @@
+#[cfg(verus_keep_ghost)]
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+#[path = "byte_match.rs"]
+mod byte_match;
+use self::byte_match::same_bytes;
+
+enum Entry {
+    Judge,
+    Frozen,
+    Build,
+    ReadDependencies,
+    EnsureCache,
+    FetchMathlib,
+    RestorePrReports,
+    RestorePublishedReports,
+}
+
+// Historical restore commands select their own reader before snapshot admission.
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures allowed == !issuer))]
+fn snapshot_allowed(issuer: bool) -> bool {
+    !issuer
+}
+
+/// Report production and archive restoration validate the registered producer sources.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::EnsureCache || *selected == Entry::RestorePrReports || *selected == Entry::RestorePublishedReports)))]
+fn needs_report_inputs(selected: &Entry) -> bool {
+    matches!(
+        selected,
+        Entry::Frozen
+            | Entry::EnsureCache
+            | Entry::RestorePrReports
+            | Entry::RestorePublishedReports
+    )
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Some(Entry::Judge)) <==> (count == 0),
+    (result == Some(Entry::Build)) <==> (count > 0 && verb@ == "build".spec_bytes()),
+    (result == Some(Entry::ReadDependencies)) <==> (count == 2 && verb@ == "read-dependencies".spec_bytes()),
+    (result == Some(Entry::EnsureCache)) <==> (count == 1 && verb@ == "ensure-cache".spec_bytes()),
+    (result == Some(Entry::FetchMathlib)) <==> (count == 1 && verb@ == "fetch-mathlib".spec_bytes()),
+    (result == Some(Entry::RestorePrReports)) <==> (count == 2 && verb@ == "restore-pr-reports".spec_bytes()),
+    (result == Some(Entry::RestorePublishedReports)) <==> (count == 2 && verb@ == "restore-published-reports".spec_bytes()),
+    (result == Some(Entry::Frozen)) <==> (count == 1 && verb@ == "frozen-refresh".spec_bytes()),
+    (result is None) <==> (count > 0 && verb@ != "build".spec_bytes()
+        && !(count == 2 && (verb@ == "read-dependencies".spec_bytes()
+            || verb@ == "restore-pr-reports".spec_bytes() || verb@ == "restore-published-reports".spec_bytes()))
+        && !(count == 1 && (verb@ == "ensure-cache".spec_bytes()
+            || verb@ == "fetch-mathlib".spec_bytes() || verb@ == "frozen-refresh".spec_bytes()))),
+))]
+fn entry(count: usize, verb: &[u8]) -> Option<Entry> {
+    // Each accepted verb has a distinct byte length.
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("build");
+        vstd::string::is_ascii_spec_bytes("build");
+        reveal_strlit("read-dependencies");
+        vstd::string::is_ascii_spec_bytes("read-dependencies");
+        reveal_strlit("ensure-cache");
+        vstd::string::is_ascii_spec_bytes("ensure-cache");
+        reveal_strlit("fetch-mathlib");
+        vstd::string::is_ascii_spec_bytes("fetch-mathlib");
+        reveal_strlit("restore-pr-reports");
+        vstd::string::is_ascii_spec_bytes("restore-pr-reports");
+        reveal_strlit("restore-published-reports");
+        vstd::string::is_ascii_spec_bytes("restore-published-reports");
+        reveal_strlit("frozen-refresh");
+        vstd::string::is_ascii_spec_bytes("frozen-refresh");
+    }
+    match count {
+        0 => Some(Entry::Judge),
+        _ if same_bytes(verb, "build".as_bytes()) => Some(Entry::Build),
+        2 if same_bytes(verb, "read-dependencies".as_bytes()) => Some(Entry::ReadDependencies),
+        1 if same_bytes(verb, "ensure-cache".as_bytes()) => Some(Entry::EnsureCache),
+        1 if same_bytes(verb, "fetch-mathlib".as_bytes()) => Some(Entry::FetchMathlib),
+        2 if same_bytes(verb, "restore-pr-reports".as_bytes()) => Some(Entry::RestorePrReports),
+        2 if same_bytes(verb, "restore-published-reports".as_bytes()) => {
+            Some(Entry::RestorePublishedReports)
+        }
+        1 if same_bytes(verb, "frozen-refresh".as_bytes()) => Some(Entry::Frozen),
+        _ => None,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::policy::{entry, needs_report_inputs, snapshot_allowed, Entry};
+    use super::{entry, needs_report_inputs, snapshot_allowed, Entry};
     use crate::workspace::native::*;
     use std::collections::BTreeSet;
     use std::env;

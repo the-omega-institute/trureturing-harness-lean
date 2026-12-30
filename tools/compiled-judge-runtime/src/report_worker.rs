@@ -63,6 +63,13 @@ fn bound(checkout: bool, stage: bool, own_reader: bool, unpinned: bool, companio
     checkout && stage && own_reader && unpinned && companion
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    selected <==> (full && own_git && own_python),
+))]
+fn facet_stage(full: bool, own_git: bool, own_python: bool) -> bool {
+    full && own_git && own_python
+}
+
 // Compare raw Unix arguments. The companion diagnoses missing or extra
 // operands for native.py. The materials stream has an exact four-word form.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures ({
@@ -387,11 +394,11 @@ mod native {
     const STAGE: &str = ".report-worker-";
     const READER_HOST: &str = "TRURETURING_SHARD_READER_HOST";
     const READER_DLL: &str = "TRURETURING_SHARD_READER_DLL";
-    const READER_GIT: &str = "TRURETURING_SHARD_READER_GIT";
+    pub(crate) const READER_GIT: &str = "TRURETURING_SHARD_READER_GIT";
     const READER_DOTNET: &str = "TRURETURING_SHARD_READER_DOTNET";
     const PRODUCER_DLL: &str = "STRATALINT_LEAN_PRODUCER_DLL";
     const WORKER_PYTHON: &str = "TRURETURING_REPORT_WORKER_PYTHON";
-    const WORKER_STAGE: &str = "TRURETURING_REPORT_WORKER_STAGE";
+    pub(crate) const WORKER_STAGE: &str = "TRURETURING_REPORT_WORKER_STAGE";
 
     fn managed_reader(package: &Path) -> Result<PathBuf> {
         directories(package, Path::new("managed"), false)?;
@@ -458,6 +465,7 @@ mod native {
             .env(READER_DLL, &dll)
             .env(READER_HOST, root)
             .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY")
+            .env_remove(crate::lake::git::STAGE)
             .env_remove(WORKER_STAGE)
             .env_remove(WORKER_PYTHON);
         // The private shims pin the original Git and .NET executables for
@@ -472,6 +480,9 @@ mod native {
             matches!(source_pin(root), Ok(false)) && require_file(&package.join(COMPANION)).is_ok()
         }) {
             symlink(exe, stage.path().join("python3"))?;
+            if env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1")) {
+                symlink(exe, stage.path().join("bash"))?;
+            }
             child
                 .env(WORKER_PYTHON, python)
                 .env(WORKER_STAGE, stage.path());
@@ -501,13 +512,20 @@ mod native {
                 .as_os_str()
                 .as_bytes(),
         )?;
+        let (_, companion) = binding(root, exe, invoked, "python3")?;
+        let mut child = command(companion);
+        child.arg(name).args(&args[start..]);
+        Some(child)
+    }
+
+    fn binding(root: &Path, exe: &Path, invoked: &OsStr, tool: &str) -> Option<(PathBuf, PathBuf)> {
         let stage = PathBuf::from(env::var_os(WORKER_STAGE)?);
-        let shim = stage.join("python3");
+        let shim = stage.join(tool);
         let path: Vec<_> = env::split_paths(&env::var_os("PATH")?).collect();
         let own_stage = private_stage(&stage)
             && stage.parent()? == root.join("build/tools-releases")
-            && (invoked == "python3" || invoked == shim.as_os_str())
-            && executable(root, &path, "python3")? == shim
+            && (invoked == tool || invoked == shim.as_os_str())
+            && executable(root, &path, tool)? == shim
             && fs::read_link(&shim).ok()? == exe
             && executable(root, &path, "dotnet")? == stage.join("dotnet")
             && fs::read_link(stage.join("dotnet")).ok()? == exe
@@ -527,14 +545,47 @@ mod native {
         ) {
             return None;
         }
-        let mut child = command(companion);
-        child.arg(name).args(&args[start..]);
-        Some(child)
+        Some((stage, companion))
+    }
+
+    // The pinned facets reader launches the shard with a relative script
+    // name. Never interpret a general shell command or read the script.
+    fn facet(exe: &Path, invoked: &OsStr, args: &[OsString]) -> Option<u8> {
+        let root = PathBuf::from(env::var_os(READER_HOST)?);
+        let (stage, _) = binding(&root, exe, invoked, "bash")?;
+        let path: Vec<_> = env::split_paths(&env::var_os("PATH")?).collect();
+        let git = PathBuf::from(env::var_os(READER_GIT)?);
+        let own_git = executable(&root, &path, "git")? == stage.join("git")
+            && git.is_absolute()
+            && git.canonicalize().ok()? != exe;
+        let own_python = executable(&root, &path, "python3")? == stage.join("python3")
+            && fs::read_link(stage.join("python3")).ok()? == exe;
+        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+        if !super::facet_stage(full, own_git, own_python) {
+            return None;
+        }
+        crate::lake::launch_shard(&root, &stage, args)
     }
 
     pub(super) fn proxy(invoked: &OsStr, args: &[OsString]) -> Result<u8> {
         let exe = env::current_exe()?.canonicalize()?;
         let name = Path::new(invoked).file_name().and_then(OsStr::to_str);
+        if name == Some("bash") {
+            if let Some(code) = facet(&exe, invoked, args) {
+                return Ok(code);
+            }
+            let cwd = env::current_dir()?;
+            let Some(bash) = executable(&cwd, &search_path(&cwd, &exe), "bash") else {
+                return Ok(exec_error("bash", std::io::ErrorKind::NotFound.into()));
+            };
+            return Ok(exec_error(
+                "bash",
+                std::process::Command::new(bash)
+                    .arg0(invoked)
+                    .args(args)
+                    .exec(),
+            ));
+        }
         if let Some(name @ ("git" | "dotnet")) = name {
             if name == "git" {
                 if let Some(code) = crate::lake::git::proxy(&exe, args) {
@@ -622,8 +673,9 @@ fn main() -> std::process::ExitCode {
     let args: Vec<_> = cli.collect();
     let result = if std::path::Path::new(&invoked)
         .file_name()
-        .is_some_and(|name| name == "python3" || name == "git" || name == "dotnet")
-    {
+        .is_some_and(|name| {
+            name == "python3" || name == "git" || name == "dotnet" || name == "bash"
+        }) {
         native::proxy(&invoked, &args)
     } else {
         match args.as_slice() {

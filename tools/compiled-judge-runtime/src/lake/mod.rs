@@ -44,7 +44,7 @@ use std::{
 pub(super) fn dispatch(args: &[OsString], host: &str, reader: &str, producer: &str) -> Option<u8> {
     let root = PathBuf::from(env::var_os(host)?);
     let dll = env::var_os(producer)?;
-    let request = writer::shard_reader(args);
+    let request = writer::shard_reader(args, false);
     if !policy::report_writer_call(
         env::current_dir().ok()? == root,
         args.first() == Some(&dll) && env::var_os(reader).as_ref() == Some(&dll),
@@ -55,6 +55,39 @@ pub(super) fn dispatch(args: &[OsString], host: &str, reader: &str, producer: &s
     }
     Some(writer::shard(&root, request?))
 }
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn launch_shard(root: &Path, stage: &Path, args: &[OsString]) -> Option<u8> {
+    let request = writer::shard_reader(args, true)?;
+    // The issued launcher reopens the installation before inspecting Git
+    // settings. Keep that failure order even if the worker still holds the
+    // original descriptor and the path has since been replaced.
+    let config = env::var_os("TRURETURING_REG_CONFIG_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".config/mise/conf.d"));
+    let _guard = if config.join("reg-workspace.toml").is_file() {
+        match shared_guard(root).and_then(|(_, guard)| {
+            guard.try_lock_shared()?;
+            Ok(guard)
+        }) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                eprintln!(
+                    "lean-cache-run: tools installation guard is busy or unavailable: {error}"
+                );
+                return Some(2);
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(error) = git::configure_report(stage) {
+        eprintln!("lean-cache-run: {error}");
+        return Some(2);
+    }
+    Some(writer::shard(root, request))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn launch_message(cmd: &Command, error: &io::Error) -> String {
     let message = error.to_string();

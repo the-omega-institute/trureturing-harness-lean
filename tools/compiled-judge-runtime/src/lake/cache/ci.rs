@@ -301,11 +301,10 @@ mod native {
             ArchiveCheck::Skip => false,
         };
         if check {
-            return archive::budget_failure()
-                .unwrap_or_else(|| Attempt::skipped("CI does not consume Release seeds"));
+            return archive::disabled();
         }
         if *action == Plan::InPlace || !success {
-            return Attempt::not_attempted();
+            return Attempt::NotAttempted;
         }
         Attempt::skipped(match project {
             Warmth::Cold => "content root already exists",

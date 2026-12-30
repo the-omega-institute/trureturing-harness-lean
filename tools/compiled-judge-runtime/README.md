@@ -127,9 +127,11 @@ Both Report lanes use the selected checkout. The worker drops the donor
 environment setting. A source argument from an issued launcher is consumed
 without opening the path. Missing inputs use the pinned Mathlib producer.
 A mismatched or unreadable producer stamp stops the shard and leaves the
-directory intact. Only an unlinked checkout can restore the Release archive.
-The receipt retains empty source and copy fields. Cold compilation still
-requires consent.
+directory intact. Neither lane runs the local Release seed script. A cold
+checkout or a stale project reports the same skip or invalid timeout as
+Actions dependency preparation. Linked checkouts keep their own skip
+reason. Cold compilation still requires consent. The report fingerprint
+still covers the script, and compiler publication owns its separate use.
 
 ## Actions dependency distribution
 

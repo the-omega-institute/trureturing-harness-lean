@@ -27,7 +27,6 @@ pub(super) enum Check<'a> {
     Workspace(&'a str),
     PrivateWorkspace(&'a str),
     Producer,
-    Archive,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -45,7 +44,6 @@ impl Check<'_> {
             Self::Workspace(_) | Self::PrivateWorkspace(_) => {
                 (64 * 1024 * 1024, "Reg workspace output exceeds 64 MiB")
             }
-            Self::Archive => (64 * 1024 * 1024, "process output exceeded 67108864 bytes"),
         }
     }
 }
@@ -266,17 +264,11 @@ fn retry(e: &io::Error) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn run(cmd: &mut Command, check: Check<'_>) -> io::Result<Output> {
-    let budget = (!matches!(check, Check::Archive)).then_some(Duration::from_secs(300));
-    run_for(cmd, check, budget)
+    run_for(cmd, check, Duration::from_secs(300))
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn run_for(
-    cmd: &mut Command,
-    check: Check<'_>,
-    budget: impl Into<Option<Duration>>,
-) -> io::Result<Output> {
-    let budget = budget.into();
+pub(super) fn run_for(cmd: &mut Command, check: Check<'_>, budget: Duration) -> io::Result<Output> {
     let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "Report admission interrupted");
     if check.cancelled() {
         return Err(interrupted());
@@ -285,7 +277,6 @@ pub(super) fn run_for(
         Check::Manifest(bytes) => ("Reg manifest verifier", bytes, Stdio::piped()),
         Check::Workspace(name) | Check::PrivateWorkspace(name) => (name, &[][..], Stdio::null()),
         Check::Producer => ("lake", &[][..], Stdio::null()),
-        Check::Archive => ("/bin/bash", &[][..], Stdio::inherit()),
     };
     cmd.stdin(stdin)
         .stdout(Stdio::piped())
@@ -297,8 +288,7 @@ pub(super) fn run_for(
         cmd.spawn()?
     };
     let mut validator = Validator::new(child, grouped);
-    let mut deadline = budget.map(|duration| Instant::now() + duration);
-    let mut settling = false;
+    let mut deadline = Instant::now() + budget;
     let mut stdin = validator.child.stdin.take().filter(|_| !input.is_empty());
     let mut stdout = validator.child.stdout.take().unwrap();
     let mut stderr = validator.child.stderr.take().unwrap();
@@ -327,7 +317,7 @@ pub(super) fn run_for(
                 });
             }
         }
-        let expired = deadline.is_some_and(|end| Instant::now() >= end);
+        let expired = Instant::now() >= deadline;
         if failure.is_none() && (check.cancelled() || expired) {
             failure = Some(if check.cancelled() {
                 interrupted()
@@ -337,31 +327,15 @@ pub(super) fn run_for(
             } else {
                 io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out"))
             });
-            if matches!(check, Check::Archive) && validator.status()?.is_none() {
-                // InterruptArchive gives the direct fetcher time to roll back
-                // while both pipes continue draining before the hard stop.
-                // SAFETY: this PID belongs to our unreaped direct child.
-                settling = unsafe { libc::kill(validator.child.id() as i32, libc::SIGTERM) } == 0;
-            }
-            if !settling {
-                validator.settle()?;
-            }
-            deadline = Some(Instant::now() + Duration::from_secs(5));
-        }
-        if settling && (expired || validator.status()?.is_some()) {
             validator.settle()?;
-            settling = false;
-            // Keep draining inherited pipes after the direct child has exited.
-            deadline = Some(Instant::now() + Duration::from_secs(5));
+            deadline = Instant::now() + Duration::from_secs(5);
         }
-        if !settling && (drained || deadline.is_some_and(|end| Instant::now() >= end)) {
+        if drained || Instant::now() >= deadline {
             if let Some(error) = failure.take() {
                 return Err(error);
             }
         }
-        let remaining = deadline.map_or(Duration::from_millis(5), |end| {
-            end.saturating_duration_since(Instant::now())
-        });
+        let remaining = deadline.saturating_duration_since(Instant::now());
         // A bounded poll also observes signals delivered to another thread.
         // No reader or writer thread can outlive the admission lock.
         let wait = remaining.as_millis().clamp(1, 5) as i32;
@@ -393,7 +367,7 @@ pub(super) fn run_for(
                 if failure.is_none() {
                     failure = Some(error);
                     validator.settle()?;
-                    deadline = Some(Instant::now() + Duration::from_secs(5));
+                    deadline = Instant::now() + Duration::from_secs(5);
                 }
             }
         }

@@ -1,4 +1,4 @@
-//! Decode the optional Release fetcher's final LEAN_CACHE_FETCH result.
+//! Shared Release seed diagnostics. Neither Actions nor Report installs a local seed.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -12,71 +12,66 @@ fn valid_time(extra: bool, hour: i128, minute: i128, second: i128) -> bool {
 #[cfg(not(verus_keep_ghost))]
 use super::receipt::Receipt;
 #[cfg(not(verus_keep_ghost))]
-use super::{admission, env, exit_status, fs, io, process, Command, OsStr, OsStrExt, Path, Result};
-#[cfg(not(verus_keep_ghost))]
-use crate::lake::policy::{archive_consistent, ArchiveOutcome};
-#[cfg(not(verus_keep_ghost))]
-use serde_json::Value;
+use super::{env, fs, OsStr, OsStrExt, Path, Result};
 #[cfg(not(verus_keep_ghost))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(not(verus_keep_ghost))]
-const SCRIPT: &str = "tools/scripts/worktree/lean-cache-publish.sh";
-#[cfg(not(verus_keep_ghost))]
 const TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
 
-#[cfg(not(verus_keep_ghost))]
-fn valid_budget(raw: Option<&OsStr>) -> bool {
-    raw.is_none_or(|raw| {
-        raw.to_str().is_some_and(|value| {
-            value.bytes().all(|b| b.is_ascii_digit())
-                && matches!(value.parse::<u32>(), Ok(1..=21600))
-        })
-    })
+pub(super) enum Attempt {
+    NotAttempted,
+    Skipped(String),
+    Disabled,
+    InvalidBudget,
+}
+
+// Only inspect the configured timeout where an issued caller would
+// have considered a seed. An absent value uses the default.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result is Disabled) <==> (!configured || (seconds is Some && 1 <= seconds->Some_0 <= 21600)),
+    (result is InvalidBudget) <==> (configured && !(seconds is Some && 1 <= seconds->Some_0 <= 21600)),
+))]
+fn decision(configured: bool, seconds: Option<u32>) -> Attempt {
+    if !configured || matches!(seconds, Some(1..=21600)) {
+        Attempt::Disabled
+    } else {
+        Attempt::InvalidBudget
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn budget_failure() -> Option<Attempt> {
-    (!valid_budget(env::var_os(TIMEOUT).as_deref())).then(|| {
-        Attempt::failed(format!(
-            "archive fetch did not run: {TIMEOUT} must be 1..21600"
-        ))
-    })
+fn budget(raw: Option<&OsStr>) -> Attempt {
+    let seconds = raw
+        .and_then(OsStr::to_str)
+        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|value| value.parse().ok());
+    decision(raw.is_some(), seconds)
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn fetch(admission: &admission::Admission, refresh_stale: bool) -> Result<Attempt> {
-    admission.owned_lake()?;
-    let root = admission.root();
-    let script = root.join(SCRIPT);
-    if !script.is_file() {
-        return Ok(Attempt::failed(format!(
-            "archive fetcher is absent: {}",
-            script.display()
-        )));
+pub(super) fn disabled() -> Attempt {
+    budget(env::var_os(TIMEOUT).as_deref())
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Attempt {
+    pub(super) fn skipped(reason: impl Into<String>) -> Self {
+        Self::Skipped(reason.into())
     }
-    // The script owns local computation limits. Transfers have no outer deadline.
-    if let Some(failure) = budget_failure() {
-        return Ok(failure);
-    }
-    let mut cmd = Command::new("/bin/bash");
-    cmd.current_dir(root)
-        .arg(script)
-        .args(["fetch", "--repository"])
-        .arg(root);
-    if refresh_stale {
-        cmd.arg("--refresh-stale");
-    }
-    cmd.arg("--writer-owned");
-    admission.protect(&mut cmd);
-    match process::run(&mut cmd, process::Check::Archive) {
-        Ok(output) => Ok(Attempt::parse(
-            &output.stdout,
-            &output.stderr,
-            exit_status(output.status).into(),
-        )),
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e.into()),
-        Err(e) => Ok(Attempt::failed(format!("archive fetch did not run: {e}"))),
+
+    pub(super) fn record<'a>(&'a self, receipt: &mut Receipt<'a>) {
+        match self {
+            Self::NotAttempted => (),
+            Self::Skipped(reason) => receipt.archive_skip_reason = Some(reason),
+            Self::Disabled => {
+                receipt.archive_skip_reason = Some("CI does not consume Release seeds")
+            }
+            Self::InvalidBudget => {
+                receipt.archive_status = "failed";
+                receipt.archive_reason = Some("archive fetch did not run: STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600");
+            }
+        }
     }
 }
 
@@ -410,146 +405,9 @@ fn olean(name: &OsStr) -> bool {
             && bytes[bytes.len().saturating_sub(suffix.len())..].eq_ignore_ascii_case(suffix))
 }
 
-#[cfg(not(verus_keep_ghost))]
-pub(super) struct Attempt {
-    pub(super) outcome: ArchiveOutcome,
-    mode: Option<String>,
-    producer: Option<String>,
-    workflow: Option<String>,
-    reason: Option<String>,
-    skip: Option<String>,
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl Attempt {
-    pub(super) fn not_attempted() -> Self {
-        Self {
-            outcome: ArchiveOutcome::Skipped,
-            mode: None,
-            skip: None,
-            producer: None,
-            workflow: None,
-            reason: None,
-        }
-    }
-}
-
-#[cfg(not(verus_keep_ghost))]
-impl Attempt {
-    pub(super) fn skipped(reason: impl Into<String>) -> Self {
-        Self {
-            outcome: ArchiveOutcome::Skipped,
-            skip: Some(reason.into()),
-            reason: None,
-            mode: None,
-            producer: None,
-            workflow: None,
-        }
-    }
-
-    pub(super) fn failed(reason: String) -> Self {
-        Self {
-            outcome: ArchiveOutcome::Failed,
-            skip: None,
-            reason: Some(reason),
-            mode: None,
-            producer: None,
-            workflow: None,
-        }
-    }
-
-    pub(super) fn record<'a>(&'a self, receipt: &mut Receipt<'a>) {
-        use ArchiveOutcome::*;
-        receipt.archive_status = match self.outcome {
-            Unpacked => "unpacked",
-            Skipped => "not_attempted",
-            Miss => "miss",
-            Rejected => "rejected",
-            Failed => "failed",
-        };
-        receipt.archive_mode = self.mode.as_deref();
-        receipt.archive_skip_reason = self.skip.as_deref();
-        receipt.archive_reason = self.reason.as_deref();
-        receipt.archive_producer_commit_sha = self.producer.as_deref();
-        receipt.archive_workflow_run_id = self.workflow.as_deref();
-    }
-
-    pub(super) fn parse(stdout: &[u8], stderr: &[u8], code: i32) -> Self {
-        use ArchiveOutcome::*;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(stdout),
-            String::from_utf8_lossy(stderr)
-        );
-        let Some(line) = text
-            .split('\n')
-            .rev()
-            .find_map(|s| s.trim_start().strip_prefix("LEAN_CACHE_FETCH "))
-        else {
-            return Self::failed(format!("archive fetcher emitted no receipt (exit {code})"));
-        };
-        let payload: Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(error) => return Self::failed(format!("archive receipt is malformed: {error}")),
-        };
-        let kind = match &payload {
-            Value::Null => "Null",
-            Value::Bool(true) => "True",
-            Value::Bool(false) => "False",
-            Value::String(_) => "String",
-            Value::Array(_) => "Array",
-            Value::Number(_) => "Number",
-            Value::Object(_) => "",
-        };
-        if !kind.is_empty() {
-            return Self::failed(format!("archive receipt is not an object ({kind})"));
-        }
-        let field = |name: &str| payload[name].as_str().map(str::to_owned);
-        let status = field("status");
-        let outcome = match status.as_deref() {
-            Some("unpacked") => Unpacked,
-            Some("skipped") => Skipped,
-            Some("miss") => Miss,
-            Some("rejected") => Rejected,
-            _ => Failed,
-        };
-        if !archive_consistent(outcome, code == 0) {
-            return Self::failed(format!(
-                "archive receipt says {} but the fetcher exited {code}",
-                status.unwrap_or_default()
-            ));
-        }
-        let mut reason = field("reason");
-        match outcome {
-            Skipped => {
-                return Self::skipped(
-                    reason.unwrap_or_else(|| "no archive material was installed".into()),
-                )
-            }
-            Unpacked => reason = None,
-            Rejected => {
-                if let Some(stage) = field("stage") {
-                    reason = Some(format!("{stage}: {}", reason.unwrap_or_default()));
-                }
-                reason = reason.or(status);
-            }
-            _ => reason = reason.or(status),
-        }
-        Self {
-            outcome,
-            mode: field("mode"),
-            producer: field("producer_commit_sha"),
-            workflow: field("workflow_run_id"),
-            reason,
-            skip: None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ArchiveOutcome::*;
 
     use std::os::unix::fs::symlink;
     use std::time::Duration;
@@ -683,45 +541,19 @@ mod tests {
 
     #[test]
     fn archive_budget_checks_only_the_configured_integer() {
-        assert!(valid_budget(None));
+        assert!(matches!(budget(None), Attempt::Disabled));
         for v in ["1", "00001", "21600"] {
-            assert!(valid_budget(Some(OsStr::new(v))));
+            assert!(matches!(budget(Some(OsStr::new(v))), Attempt::Disabled));
         }
         for v in ["", "0", " 1", "+1", "-1", "21601", "1.0", "99999999999999"] {
-            assert!(!valid_budget(Some(OsStr::new(v))));
+            assert!(matches!(
+                budget(Some(OsStr::new(v))),
+                Attempt::InvalidBudget
+            ));
         }
-    }
-
-    #[test]
-    fn contradictory_or_missing_receipts_never_claim_installation() {
-        for (label, good, outcome) in [
-            ("unpacked", 0, Unpacked),
-            ("skipped", 0, Skipped),
-            ("miss", 1, Miss),
-            ("rejected", 1, Rejected),
-        ] {
-            let line = format!("LEAN_CACHE_FETCH {{\"status\":\"{label}\"}}");
-            let parse = |code| Attempt::parse(line.as_bytes(), &[], code);
-            assert_eq!(parse(good).outcome, outcome);
-            assert_eq!(parse(1 - good).outcome, Failed);
-        }
-        for payload in ["", "LEAN_CACHE_FETCH []", "LEAN_CACHE_FETCH {"] {
-            assert_eq!(Attempt::parse(payload.as_bytes(), &[], 0).outcome, Failed);
-        }
-    }
-
-    #[test]
-    fn last_receipt_in_concatenated_stream_controls_reason_and_provenance() {
-        let success = b"LEAN_CACHE_FETCH {\"status\":\"unpacked\"}\n";
-        let refusal = br#"  LEAN_CACHE_FETCH {"status":"rejected","stage":"fetch","reason":"absent","producer_commit_sha":"source","workflow_run_id":"42"}
-diagnostic"#;
-        let attempt = Attempt::parse(success, refusal, 1);
-        let mut receipt = Receipt::new("ready", std::path::Path::new("/worktree"), None);
-        attempt.record(&mut receipt);
-        assert_eq!(receipt.archive_status, "rejected");
-        assert_eq!(receipt.archive_reason, Some("fetch: absent"));
-        assert_eq!(receipt.archive_producer_commit_sha, Some("source"));
-        assert_eq!(receipt.archive_workflow_run_id, Some("42"));
-        assert!(receipt.archive_skip_reason.is_none());
+        assert!(matches!(
+            budget(Some(OsStr::from_bytes(b"\xff"))),
+            Attempt::InvalidBudget
+        ));
     }
 }

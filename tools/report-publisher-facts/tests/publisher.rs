@@ -229,6 +229,24 @@ mod cases {
         assert!(String::from_utf8(denied.stderr)
             .unwrap()
             .contains("protected report publisher"));
+        let compiler = invoke(
+            install,
+            "report-cache",
+            json!([
+                "compiler-unit",
+                "a".repeat(64),
+                "b".repeat(64),
+                "10",
+                output
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(compiler.status.code(), Some(2));
+        assert!(compiler.stdout.is_empty() && !output.exists());
+        assert!(String::from_utf8(compiler.stderr)
+            .unwrap()
+            .contains("protected report publisher"));
         let empty = cache("get-unit");
         assert!(empty.status.success() && empty.stderr.is_empty());
         assert_eq!(fs::read(output.join("hits.json")).unwrap(), b"{}");

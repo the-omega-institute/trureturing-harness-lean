@@ -28,6 +28,8 @@ httpdate = "1"
 fluent-uri = "0.4"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 tar = { version = "0.4", default-features = false }
+zstd = { version = "0.14", default-features = false }
+lean-build-cache = { git = "https://github.com/the-omega-institute/lean-build-cache.git", rev = "c723b53ec6b1babffce0000c0be5efc283d840f2" }
 unicode-general-category = "1.1.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2", "bzip2", "lzma", "zstd"] }
 

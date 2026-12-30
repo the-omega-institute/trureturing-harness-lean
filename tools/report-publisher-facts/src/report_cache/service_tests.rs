@@ -40,6 +40,9 @@ impl Service {
     }
 }
 fn version(key: &str) -> String {
+    if key.starts_with("lean-compiler-unit-v1-") {
+        return digest(b"build/lean-cache/shards/compiler-checkpoints/unit|zstd-without-long|1.0");
+    }
     let format = match key.split('-').nth(2).unwrap() {
         "catalog" => "lean-report-catalog-v1/raw-json",
         "unit" => "lean-report-unit-v1/raw-unit-tar.gz",
@@ -105,6 +108,17 @@ impl Remote for Service {
         state.calls.push(json!([method, args]));
         let key = args["key"].as_str().unwrap();
         assert_eq!(args["version"], version(key));
+        if key.starts_with("lean-compiler-unit-v1-") {
+            assert_eq!(method, "GetCacheEntryDownloadURL");
+            assert_eq!(
+                args,
+                json!({"key":key,"version":version(key),"restore_keys":[format!("{key}-retry-")]})
+            );
+            if state.mode == "lookup-retry" && !state.interrupted {
+                state.interrupted = true;
+                return Err(Failure::http(503));
+            }
+        }
         match method {
             "GetCacheEntryDownloadURL" => {
                 let prefix = args["restore_keys"][0].as_str();
@@ -155,6 +169,10 @@ impl Remote for Service {
         state
             .calls
             .push(json!(["download", key, digest(&bytes), bytes.len()]));
+        if state.mode == "get-retry" && !state.interrupted {
+            state.interrupted = true;
+            return Err(Failure::http(503));
+        }
         Ok(Box::new(Cursor::new(bytes)))
     }
     fn put(&self, url: &str, size: u64, data: &mut dyn Read) -> Result<()> {
@@ -480,4 +498,114 @@ fn mismatched_source_bytes_never_finalize_and_do_not_erase_prior_receipts() {
     let state = remote.0.lock().unwrap();
     assert_eq!(state.entries.len(), 1);
     assert_eq!(state.calls.last().unwrap()[0], "upload");
+}
+
+#[test]
+fn compiler_lookup_preserves_the_sdk_key_and_protected_destination() {
+    use super::request::execute;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("payload");
+    let payload = b"compiler payload";
+    let id = digest(b"context-bound compiler ID");
+    let sha = digest(payload);
+    let size = payload.len().to_string();
+    let key = format!("lean-compiler-unit-v1-{id}-{sha}-{size}");
+    let args = [
+        String::from("compiler-unit"),
+        id,
+        sha,
+        size,
+        path.to_str().unwrap().into(),
+    ];
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    h.set_size(payload.len() as u64);
+    h.set_cksum();
+    archive
+        .append_data(
+            &mut h,
+            "build/lean-cache/shards/compiler-checkpoints/unit",
+            &payload[..],
+        )
+        .unwrap();
+    let blob = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 1).unwrap();
+
+    for (mode, suffix, code) in [
+        ("hit", "", 0),
+        ("hit", "-retry-0123456789abcdef", 0),
+        ("lookup-retry", "", 0),
+        ("get-retry", "", 0),
+        ("hit", "-retry-0123456789ABCDEF", 4),
+        ("hit", "-retry-0123456789abcde", 4),
+        ("hit", "-retry-0123456789abcdef0", 4),
+        ("listed-miss", "", 4),
+        ("damaged", "", 65),
+    ] {
+        fs::write(&path, b"previous").unwrap();
+        let remote = Service::default();
+        remote.fault(mode);
+        remote
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .insert(format!("{key}{suffix}"), blob.clone());
+        let (got, diagnostic) = execute(&remote, &args, environment);
+        assert_eq!(got, code, "{mode} {suffix} {diagnostic:?}");
+        assert_eq!(diagnostic.is_some(), code == 65);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            if code == 0 { &payload[..] } else { b"previous" }
+        );
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        let state = remote.0.lock().unwrap();
+        let calls = |verb: &str| state.calls.iter().filter(|v| v[0] == verb).count();
+        assert_eq!(
+            calls("GetCacheEntryDownloadURL"),
+            1 + usize::from(mode == "lookup-retry")
+        );
+        assert_eq!(state.calls[1][1]["key"], key);
+        assert_eq!(
+            calls("download"),
+            usize::from(code != 4) + usize::from(mode == "get-retry")
+        );
+    }
+
+    let remote = Service::default();
+    for (index, wrong) in [
+        (1, "A".repeat(64)),
+        (2, "0".repeat(63)),
+        (3, "0".into()),
+        (3, "016".into()),
+        (3, "9007199254740992".into()),
+        (3, "16-retry-0123456789abcdef".into()),
+    ] {
+        let mut bad = args.clone();
+        bad[index] = wrong;
+        assert_eq!(execute(&remote, &bad, environment).0, 2);
+    }
+    for event in ["push", "pull_request", ""] {
+        assert_eq!(
+            execute(&remote, &args, |k| if k == "GITHUB_EVENT_NAME" {
+                event.into()
+            } else {
+                environment(k)
+            })
+            .0,
+            2
+        );
+    }
+    assert!(remote.0.lock().unwrap().calls.is_empty());
+    for event in ["workflow_run", "schedule", "workflow_dispatch"] {
+        assert_eq!(
+            execute(&remote, &args, |k| if k == "GITHUB_EVENT_NAME" {
+                event.into()
+            } else {
+                environment(k)
+            })
+            .0,
+            4
+        );
+    }
+    assert_eq!(remote.0.lock().unwrap().calls.len(), 3);
 }

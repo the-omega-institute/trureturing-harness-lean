@@ -5,6 +5,7 @@ use vstd::prelude::*;
 mod blob;
 mod read;
 mod request;
+mod sdk;
 #[cfg(any(test, verus_keep_ghost))]
 mod service_tests;
 mod transport;
@@ -48,6 +49,24 @@ fn can_publish(p: Publisher) -> bool {
 ))]
 fn stop_search(final_lane: bool, status: Option<u16>) -> bool {
     final_lane && matches!(status, Some(403 | 429))
+}
+
+// Only a successful download may replace a compiler checkpoint. A missing key
+// is a normal cache miss. Corruption must stop the worker, unlike an outage.
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    (code == 0) <==> installed == Some(true),
+    (code == 4) <==> installed == Some(false),
+    (code == 65) <==> (installed.is_none() && corrupt),
+    (code == 2) <==> (installed.is_none() && !corrupt),
+    code != 1,
+))]
+fn compiler_exit(installed: Option<bool>, corrupt: bool) -> u8 {
+    match installed {
+        Some(true) => 0,
+        Some(false) => 4,
+        None if corrupt => 65,
+        None => 2,
+    }
 }
 
 // A redirected GET may keep the inventory header only within the same origin.

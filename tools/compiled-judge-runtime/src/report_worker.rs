@@ -221,6 +221,13 @@ fn script_index(args: &[&[u8]], shell: bool) -> Option<usize> {
     None
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(search => ensures
+    search == (shell && bare && missing),
+))]
+fn search_script_path(shell: bool, bare: bool, missing: bool) -> bool {
+    shell && bare && missing
+}
+
 // An interpreter may receive data that looks like a script name. Only its
 // script operand is relevant. Compare aliases by Unix file identity too.
 #[cfg_attr(verus_keep_ghost, verus_spec(reject => ensures
@@ -883,6 +890,27 @@ mod native {
         Some(stage.parent()?.parent()?.parent()?.to_owned())
     }
 
+    // Bash first opens the argument in the working directory. Only a
+    // missing bare name gets a PATH search, for a readable script (not
+    // necessarily executable). Python never does this for a script.
+    fn script_identity(script: &Path, shell: bool) -> Option<(u64, u64)> {
+        use rustix::fs::{access, Access};
+        let local = fs::metadata(script);
+        if super::search_script_path(
+            shell,
+            !script.as_os_str().as_bytes().contains(&b'/'),
+            matches!(&local, Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        ) {
+            return env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
+                let path = dir.join(script);
+                let m = fs::metadata(&path).ok()?;
+                (m.is_file() && access(&path, Access::READ_OK).is_ok())
+                    .then_some((m.dev(), m.ino()))
+            });
+        }
+        local.ok().map(|m| (m.dev(), m.ino()))
+    }
+
     // Native dispatch already had its chance. Do not pass failed bindings
     // or malformed calls back to the scripts kept for the Report fingerprint.
     fn check_forwarding(
@@ -897,8 +925,7 @@ mod native {
             return Ok(());
         };
         let script = Path::new(&args[index]);
-        let identity = |file: &Path| fs::metadata(file).ok().map(|m| (m.dev(), m.ino()));
-        let actual = identity(script);
+        let actual = script_identity(script, shell);
         let root =
             shim_checkout(exe, invoked).or_else(|| env::var_os(READER_HOST).map(PathBuf::from));
         for name in [CACHE_LAUNCHER, NATIVE, MATERIALS] {
@@ -910,7 +937,7 @@ mod native {
                 if super::reserved_script(
                     script == Path::new(name) || script == original,
                     actual,
-                    identity(&original),
+                    fs::metadata(&original).ok().map(|m| (m.dev(), m.ino())),
                 ) {
                     return Err("unbound Report script".into());
                 }

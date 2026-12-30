@@ -1414,6 +1414,38 @@ mod controls {
                 process::exit(0);
             }
             if env::var_os("CHECK_FORWARDING").is_some() {
+                // Bash also reads scripts without execute bits via PATH. A
+                // local file, or the first readable PATH file, takes priority.
+                let bare = "lean-cache-run.sh";
+                let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+                let dir = package.join(launcher).parent().unwrap().to_owned();
+                let path = env::var_os("PATH").unwrap();
+                let with = |a: &Path, b: &Path| {
+                    env::join_paths(env::split_paths(&path).chain([a.to_owned(), b.to_owned()]))
+                        .unwrap()
+                };
+                let other = bin.join("unrelated");
+                fs::create_dir_all(&other).unwrap();
+                fs::write(other.join(bare), "unrelated").unwrap();
+                let mut bare_call = Command::new("bash");
+                bare_call.arg(bare).args(SHARD);
+                reject_script(bare_call.env("PATH", with(&dir, &other)));
+                let status = bare_call
+                    .env("PATH", with(&other, &dir))
+                    .output()
+                    .unwrap()
+                    .status;
+                assert_eq!(status.code(), Some(36));
+                fs::write(host().join(bare), "unrelated").unwrap();
+                let status = bare_call
+                    .env("PATH", with(&dir, &other))
+                    .output()
+                    .unwrap()
+                    .status;
+                assert_eq!(status.code(), Some(36));
+                fs::remove_file(host().join(bare)).unwrap();
+                reject_script(&mut bare_call);
                 for original in [
                     Command::new("bash").arg(launcher).args(&SHARD[..6]),
                     Command::new("bash").arg(launcher).args(SHARD).arg("extra"),

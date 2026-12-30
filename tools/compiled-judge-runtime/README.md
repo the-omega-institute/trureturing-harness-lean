@@ -2,11 +2,13 @@
 
 The runtime manages the compiled Lean judge for a checkout without `Meta/tools-release.json`. The [#1192](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1192) interface requires the matching [typed-capacity driver](../compiled-judge/README.md). Published hosts keep their existing pair until [host integration](https://github.com/the-omega-institute/trureturing/issues/48351). The new runtime rejects `--standalone`.
 
-The frozen entry also installs the compiler sources, project and lock files, build policy, and scripts listed in `frozen-inputs.txt`. The frozen report hashes these files through the host’s shared Lean producer registration. The shared files retain the original Tools snapshot even when the managed reader uses a different revision.
+The judge uses the public `lake-$PLATFORM.tar.gz` archive with a matching launcher and driver. Its 147-line manifest covers the license, the dependency readout entry point and the 145 Inspector sources and Lake project files. The judge activates only the last group. The imported readout library and its tests stay in that group. The runtime requires a regular manifest that exactly matches the selected distribution. Check the host pins for the Lake archive and driver executable separately.
+
+Frozen refresh and Report restoration use the general runtime archive. The frozen entry also installs the compiler sources, project and lock files, build policy, and scripts listed in `frozen-inputs.txt`. The frozen report hashes these files through the host’s shared Lean producer registration. The shared files retain the original Tools snapshot even when the managed reader uses a different revision.
 
 ## Run
 
-With the archive extracted or installed by the host's versioned mise binding, put its executable and the pinned `trureturing-compiled-judge` on PATH. The runtime resolves its payload next to the physical executable.
+With the Lake archive extracted or installed by the host's versioned mise binding, put its executable and the pinned `trureturing-compiled-judge` on PATH. The runtime resolves its payload next to the physical executable.
 
 ```sh
 trureturing-compiled-judge-runtime --host-root /absolute/host
@@ -79,10 +81,11 @@ Set `TRURETURING_RUNTIME_ISSUER` for each invocation. The packager accepts a sup
 
 The generic archive still contains 179 pinned source and license entries plus the launcher, manifest, provenance and managed distribution. The two Python capacity fixtures are absent. The Report restoration and frozen paths retain their separate inputs. Provision .NET 10 and Python for the entries that need them. The compiled judge itself uses the matching driver, Git, the Reg tools, Elan and the normal Lake dependencies.
 
-Before publication the Rust packager reads each completed archive and checks that it contains exactly one regular launcher with mode `0755` and the expected bytes. The workflow treats the original restore and profile launchers as data. It packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against an extracted archive, use the following command.
+Before publication the Rust packager reads each completed archive and checks that it contains exactly one regular launcher with mode `0755` and the expected bytes. The workflow treats the original restore and profile launchers as data. It packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against the two extracted archives, use the following command.
 
 ```sh
-COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/asset \
+LAKE_TEST_PAYLOAD=/absolute/extracted/lake \
+COMPILED_JUDGE_TEST_PAYLOAD=/absolute/extracted/general \
   cargo +1.95.0 test --release --locked --manifest-path tools/compiled-judge-runtime/Cargo.toml --test activation
 ```
 
@@ -125,7 +128,7 @@ This path skips the shared installation, Git common lock and managed cache reade
 
 ### Standalone Lake distribution
 
-For the public Make profile, use the original archive directory described above. Only the pinned #451 file is needed. The packager checks its platform digest, selects the license and 146 Lean and Lake inputs, then adds the source manifest and the current executable. The archive contains no managed files or cache scripts. The compiled judge, Report recovery and reissued profiles retain their own manifests.
+For the compiled judge and public Make profiles, use the original archive directory described above. Only the pinned #451 file is needed. The packager checks its platform digest, selects the license and 146 Lean and Lake inputs, then adds the source manifest and the current executable. The archive contains no managed files or cache scripts. Report recovery and reissued profiles retain their own manifests.
 
 ```sh
 TRURETURING_RUNTIME_ISSUER="lake/$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$originals" "$binary" "$RUNNER_TEMP/lake-$PLATFORM.tar.gz"

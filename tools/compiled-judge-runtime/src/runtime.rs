@@ -20,6 +20,28 @@ fn snapshot_allowed(issuer: bool) -> bool {
     !issuer
 }
 
+// The judge ships with the public Lake archive. Never fall back to a
+// different manifest on a missing file or a mismatched installation.
+#[cfg_attr(verus_keep_ghost, verus_spec(chosen => ensures
+    *entry == Entry::Judge ==> chosen@ == lake@,
+    *entry != Entry::Judge ==> chosen@ == general@,
+))]
+fn snapshot_manifest<'a>(entry: &Entry, lake: &'a str, general: &'a str) -> &'a str {
+    match entry {
+        Entry::Judge => lake,
+        _ => general,
+    }
+}
+
+// The readout executable has its own private Lake workspace. Its imported
+// library and the Reg discovery tests remain part of the judge.
+#[cfg_attr(verus_keep_ghost, verus_spec(install => ensures
+    install == (tool && (*entry != Entry::Judge || name@ != readout@)),
+))]
+fn snapshot_input(entry: &Entry, tool: bool, name: &[u8], readout: &[u8]) -> bool {
+    tool && (!matches!(entry, Entry::Judge) || !same_bytes(name, readout))
+}
+
 /// Frozen refresh uses producer inputs. Only restoration also needs the archive readers.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result.0 == (*selected == Entry::Frozen || *selected == Entry::RestorePrReports || *selected == Entry::RestorePublishedReports),
@@ -78,7 +100,10 @@ pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{entry, package_inputs, snapshot_allowed, Entry};
+    use super::{
+        entry, package_inputs, same_bytes, snapshot_allowed, snapshot_input, snapshot_manifest,
+        Entry,
+    };
     use crate::workspace::native::*;
     use std::collections::BTreeSet;
     use std::env;
@@ -108,20 +133,28 @@ mod native {
     }
 
     fn stage_package(package: &Path, stage: &Path, entry: &Entry) -> Result<Vec<PathBuf>> {
-        if fs::read(package.join("runtime-files.txt"))? != RUNTIME_FILES.as_bytes() {
+        let manifest = package.join("runtime-files.txt");
+        require_file(&manifest)?;
+        let lake = crate::lake_inputs::manifest(false);
+        let expected = snapshot_manifest(entry, &lake, RUNTIME_FILES);
+        if !same_bytes(&fs::read(manifest)?, expected.as_bytes()) {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
         let (producer, archive) = package_inputs(entry);
         let frozen_inputs = if producer { FROZEN_INPUTS } else { "" };
         let archive_inputs = if archive { ARCHIVE_INPUTS } else { "" };
-        for name in RUNTIME_FILES
+        for name in expected
             .lines()
             .chain(frozen_inputs.lines())
-            .filter(|name| name.starts_with("tools/"))
             .chain(archive_inputs.lines())
             .filter(|name| {
-                !matches!(entry, Entry::Judge) || crate::lake_inputs::included(name, false)
+                snapshot_input(
+                    entry,
+                    name.starts_with("tools/"),
+                    name.as_bytes(),
+                    crate::lake_inputs::MAIN.as_bytes(),
+                )
             })
         {
             let relative = Path::new(name);

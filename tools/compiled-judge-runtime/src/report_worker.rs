@@ -109,6 +109,139 @@ fn native_lane(
             && same_bytes(args[3], "--lane".as_bytes()))
 }
 
+// The two publishers use direct paths and "python3 -I PATH ...". Keep the
+// operand index within argv. In particular, never classify -c text or a
+// module's data as a direct script.
+#[cfg_attr(verus_keep_ghost, verus_spec(index => ensures
+    index matches Some(i) ==> i < args.len(),
+    args.len() > 0 && args@[0].len() > 0 && args@[0]@[0] != 45 && args@[0]@[0] != 43
+        ==> index == Some(0usize),
+    args.len() > 1 && args@[0]@ == "--".spec_bytes() ==> index == Some(1usize),
+    args.len() > 1 && !shell && args@[0]@ == "-I".spec_bytes()
+        && args@[1].len() > 0 && args@[1]@[0] != 45 ==> index == Some(1usize),
+    args.len() > 0 && (args@[0]@ == "-c".spec_bytes()
+        || (!shell && args@[0]@ == "-m".spec_bytes())) ==> index is None,
+))]
+#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
+fn script_index(args: &[&[u8]], shell: bool) -> Option<usize> {
+    use crate::byte_match::same_bytes;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("--");
+        vstd::string::is_ascii_spec_bytes("--");
+        reveal_strlit("-c");
+        vstd::string::is_ascii_spec_bytes("-c");
+        reveal_strlit("-m");
+        vstd::string::is_ascii_spec_bytes("-m");
+        reveal_strlit("-I");
+        vstd::string::is_ascii_spec_bytes("-I");
+        assert("--".spec_bytes()[1] == 45);
+        assert("-c".spec_bytes()[1] == 99);
+        assert("-m".spec_bytes()[1] == 109);
+        assert("-I".spec_bytes()[1] == 73);
+        reveal_strlit("--rcfile");
+        vstd::string::is_ascii_spec_bytes("--rcfile");
+        reveal_strlit("--init-file");
+        vstd::string::is_ascii_spec_bytes("--init-file");
+        reveal_strlit("--check-hash-based-pycs");
+        vstd::string::is_ascii_spec_bytes("--check-hash-based-pycs");
+    }
+    // The pinned verifier does not accept Rust byte literals here.
+    let plus: u8 = 43; // +
+    let dash: u8 = 45; // -
+    let command: u8 = 99; // c
+    let stdin: u8 = 115; // s
+    let module: u8 = 109; // m
+    let set_option: u8 = 111; // o
+    let shopt: u8 = 79; // O
+    let warning: u8 = 87; // W
+    let extended: u8 = 88; // X
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= args.len(),
+            i > 0 ==> args@[0].len() > 0 && (args@[0]@[0] == 45 || (shell && args@[0]@[0] == 43)),
+            i > 0 ==> args@[0]@ != "--".spec_bytes() && args@[0]@ != "-c".spec_bytes()
+                && (shell || args@[0]@ != "-m".spec_bytes()),
+            i > 1 && !shell && args@[0]@ == "-I".spec_bytes()
+                ==> args@[1].len() > 0 && args@[1]@[0] == 45,
+        decreases args.len() - i,
+    ))]
+    while i < args.len() {
+        let arg = args[i];
+        if arg.is_empty() || (arg[0] != dash && (!shell || arg[0] != plus)) {
+            return Some(i);
+        }
+        if same_bytes(arg, "--".as_bytes()) || (shell && arg.len() == 1 && arg[0] == dash) {
+            return if i + 1 < args.len() {
+                Some(i + 1)
+            } else {
+                None
+            };
+        }
+        if !shell && arg.len() == 1 {
+            return None;
+        }
+        let mut value = if shell {
+            same_bytes(arg, "--rcfile".as_bytes()) || same_bytes(arg, "--init-file".as_bytes())
+        } else {
+            same_bytes(arg, "--check-hash-based-pycs".as_bytes())
+        };
+        if arg.len() > 1 && arg[1] != dash {
+            let mut j = 1;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    1 <= j <= arg.len(),
+                    j > 1 ==> arg[1] != 99 && (shell || arg[1] != 109),
+                    arg@ == "-I".spec_bytes() ==> !value,
+                decreases arg.len() - j,
+            ))]
+            while j < arg.len() {
+                let flag = arg[j];
+                if flag == command || (shell && flag == stdin) || (!shell && flag == module) {
+                    return None;
+                }
+                if (shell && (flag == set_option || flag == shopt))
+                    || (!shell && (flag == warning || flag == extended))
+                {
+                    value = shell || j + 1 == arg.len();
+                    break;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+        if value {
+            if i == args.len() {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(search => ensures
+    search == (shell && bare && missing),
+))]
+fn search_script_path(shell: bool, bare: bool, missing: bool) -> bool {
+    shell && bare && missing
+}
+
+// An interpreter may receive data that looks like a script name. Only its
+// script operand is relevant. Compare aliases by Unix file identity too.
+#[cfg_attr(verus_keep_ghost, verus_spec(reject => ensures
+    reject == (registered || (actual is Some && actual == original)),
+))]
+fn reserved_script(
+    registered: bool,
+    actual: Option<(u64, u64)>,
+    original: Option<(u64, u64)>,
+) -> bool {
+    registered
+        || matches!((actual, original), (Some((d, i)), Some((dev, ino))) if d == dev && i == ino)
+}
+
 // Compare raw Unix arguments. The companion diagnoses missing or extra
 // operands for native.py. The materials stream has an exact four-word form.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures ({
@@ -312,13 +445,15 @@ mod native {
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
 
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const ARCHIVE_STAMP: &str = "tools/.release-sha256";
     const READERS: &str = "tools/scripts/worktree";
+    const NATIVE: &str = "tools/lean-inspector/native.py";
+    const MATERIALS: &str = "tools/lean-inspector/materials.py";
     const RECOVERY: &str = include_str!("../recovery-sources.txt");
     const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
 
@@ -332,8 +467,8 @@ mod native {
         "tools/lean-inspector/compiled_scope.py",
         "tools/lean-inspector/direct_report.py",
         "tools/lean-inspector/independent.py",
-        "tools/lean-inspector/materials.py",
-        "tools/lean-inspector/native.py",
+        MATERIALS,
+        NATIVE,
         "tools/lean-inspector/program_inputs.py",
         "tools/lean-inspector/projection_cache.py",
         "tools/lean-inspector/publication.py",
@@ -680,12 +815,8 @@ mod native {
         let words: Vec<_> = args.iter().map(|arg| arg.as_bytes()).collect();
         let (name, start) = super::inspector(
             &words,
-            root.join("tools/lean-inspector/native.py")
-                .as_os_str()
-                .as_bytes(),
-            root.join("tools/lean-inspector/materials.py")
-                .as_os_str()
-                .as_bytes(),
+            root.join(NATIVE).as_os_str().as_bytes(),
+            root.join(MATERIALS).as_os_str().as_bytes(),
         )?;
         let (_, companion) = binding(root, exe, invoked, "python3")?;
         let mut child = command(companion);
@@ -742,6 +873,79 @@ mod native {
         crate::lake::launch_shard(&root, &stage, args)
     }
 
+    // A nested child may change directory and lose the binding variables.
+    // The private shim still identifies the checkout for rejection only.
+    fn shim_checkout(exe: &Path, invoked: &OsStr) -> Option<PathBuf> {
+        let shim = Path::new(invoked);
+        let name = shim.file_name()?;
+        let path = env::var_os("PATH").unwrap_or_default();
+        let stage = shim
+            .parent()
+            .map(Path::to_owned)
+            .into_iter()
+            .chain(env::split_paths(&path))
+            .find(|dir| {
+                private_stage(dir) && fs::read_link(dir.join(name)).ok().as_deref() == Some(exe)
+            })?;
+        Some(stage.parent()?.parent()?.parent()?.to_owned())
+    }
+
+    // Bash first opens the argument in the working directory. Only a
+    // missing bare name gets a PATH search, for a readable script (not
+    // necessarily executable). Python never does this for a script.
+    fn script_identity(script: &Path, shell: bool) -> Option<(u64, u64)> {
+        use rustix::fs::{access, Access};
+        let local = fs::metadata(script);
+        if super::search_script_path(
+            shell,
+            !script.as_os_str().as_bytes().contains(&b'/'),
+            matches!(&local, Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        ) {
+            return env::split_paths(&env::var_os("PATH")?).find_map(|dir| {
+                let path = dir.join(script);
+                let m = fs::metadata(&path).ok()?;
+                (m.is_file() && access(&path, Access::READ_OK).is_ok())
+                    .then_some((m.dev(), m.ino()))
+            });
+        }
+        local.ok().map(|m| (m.dev(), m.ino()))
+    }
+
+    // Native dispatch already had its chance. Do not pass failed bindings
+    // or malformed calls back to the scripts kept for the Report fingerprint.
+    fn check_forwarding(
+        exe: &Path,
+        invoked: &OsStr,
+        cwd: &Path,
+        args: &[OsString],
+        shell: bool,
+    ) -> Result<()> {
+        let words: Vec<_> = args.iter().map(|w| w.as_bytes()).collect();
+        let Some(index) = super::script_index(&words, shell) else {
+            return Ok(());
+        };
+        let script = Path::new(&args[index]);
+        let actual = script_identity(script, shell);
+        let root =
+            shim_checkout(exe, invoked).or_else(|| env::var_os(READER_HOST).map(PathBuf::from));
+        for name in [CACHE_LAUNCHER, NATIVE, MATERIALS] {
+            for base in std::iter::once(cwd)
+                .chain(root.as_deref())
+                .chain(exe.parent())
+            {
+                let original = base.join(name);
+                if super::reserved_script(
+                    script == Path::new(name) || script == original,
+                    actual,
+                    fs::metadata(&original).ok().map(|m| (m.dev(), m.ino())),
+                ) {
+                    return Err("unbound Report script".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn proxy(invoked: &OsStr, args: &[OsString]) -> Result<u8> {
         let exe = env::current_exe()?.canonicalize()?;
         let name = Path::new(invoked).file_name().and_then(OsStr::to_str);
@@ -750,6 +954,7 @@ mod native {
                 return Ok(code);
             }
             let cwd = env::current_dir()?;
+            check_forwarding(&exe, invoked, &cwd, args, true)?;
             let Some(bash) = executable(&cwd, &search_path(&cwd, &exe), "bash") else {
                 return Ok(exec_error("bash", std::io::ErrorKind::NotFound.into()));
             };
@@ -787,6 +992,7 @@ mod native {
             Some(child) => child,
             None => {
                 let cwd = env::current_dir()?;
+                check_forwarding(&exe, invoked, &cwd, args, false)?;
                 let python = env::var_os(WORKER_PYTHON)
                     .map(PathBuf::from)
                     .filter(|p| {

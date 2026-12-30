@@ -351,6 +351,7 @@ fn grouped_writer_settles_on_timeout() {
         fs::write(path, "late").unwrap();
         return;
     }
+    let _shared = super::TEST_CHILDREN.read().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let late = dir.path().join("late");
     let mut cmd = Command::new(env::current_exe().unwrap());
@@ -383,6 +384,7 @@ fn writer_timeout_releases_an_unread_output_pipe() {
             .unwrap();
         return;
     }
+    let _shared = super::TEST_CHILDREN.read().unwrap();
     let (input, output) = io::pipe().unwrap();
     let (tx, rx) = mpsc::channel();
     let worker = std::thread::spawn(move || {

@@ -15,6 +15,12 @@ mod receipt;
 mod reg;
 mod worktrees;
 mod writer;
+
+// A child can inherit a test lock until exec. Keep fork away from drop-and-relock
+// assertions while letting the timeout fixtures spawn concurrently.
+#[cfg(all(test, not(verus_keep_ghost)))]
+static TEST_CHILDREN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[cfg(all(test, not(verus_keep_ghost)))]
 use std::os::unix::{fs::symlink, process::ExitStatusExt};
 

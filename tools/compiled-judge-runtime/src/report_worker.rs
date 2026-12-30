@@ -967,8 +967,9 @@ mod native {
             ));
         }
         if name == Some("dotnet") {
-            return crate::lake::dispatch(args, READER_HOST, READER_DLL, PRODUCER_DLL)
-                .ok_or_else(|| "missing shard reader command".into());
+            // Keep the shim first on PATH so even a stale request cannot
+            // reach a system .NET host.
+            return Err("missing shard reader command".into());
         }
         if let Some(name @ "git") = name {
             if let Some(code) = crate::lake::git::proxy(&exe, args) {

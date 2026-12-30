@@ -667,7 +667,12 @@ mod controls {
                 record("fetch");
             }
         }
-        if name == "git" && env::var_os("TRURETURING_CI_GIT_STAGE").is_some() {
+        // A linked Report checkout also asks Git about the current
+        // directory. Its handler below checks those two rev-parse calls.
+        if name == "git"
+            && env::var_os("TRURETURING_CI_GIT_STAGE").is_some()
+            && (env::var_os("TEST_WRITER").is_none() || args.first().is_some_and(|s| s == "-C"))
+        {
             if let Some(expected) = env::var_os("EXPECT_GIT") {
                 assert_eq!(
                     env::current_exe().unwrap(),
@@ -1174,7 +1179,25 @@ mod controls {
         assert!(env::var_os("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY").is_none());
         if args == ["exe", "cache", "get"] {
             let lake = root.join(".lake");
-            if env::var_os("TRURETURING_CI_GIT_STAGE").is_some() {
+            if env::var_os("TEST_WRITER").is_some() {
+                assert!(matches!(
+                    File::open(&root).unwrap().try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+                // Both jobs isolate Git. A Report fetch inherits its publisher
+                // stage and producer, unlike the standalone Actions step.
+                env_assert(
+                    "TRURETURING_CI_GIT_STAGE",
+                    env::var_os("TRURETURING_REPORT_WORKER_STAGE").unwrap(),
+                );
+                env_assert(
+                    "STRATALINT_LEAN_PRODUCER_DLL",
+                    env::var_os("TRURETURING_SHARD_READER_DLL").unwrap(),
+                );
+                env_assert("GIT_CONFIG_COUNT", "1");
+                env_assert("GIT_CONFIG_KEY_0", "diff.autoRefreshIndex");
+                env_assert("GIT_CONFIG_VALUE_0", "false");
+            } else if env::var_os("TRURETURING_CI_GIT_STAGE").is_some() {
                 assert!(matches!(
                     File::open(&root).unwrap().try_lock(),
                     Err(fs::TryLockError::WouldBlock)
@@ -1388,150 +1411,118 @@ mod controls {
         process::exit(env::var("LAKE_EXIT").unwrap().parse().unwrap());
     }
 
-    fn invoke_writer(final_lane: bool) -> ! {
-        let mut cmd = Command::new("dotnet");
-        cmd.arg(env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap())
-            .arg("with-cache-reader");
-        if final_lane {
-            cmd.arg("--donor-repository")
-                .arg(env::var_os("SOURCE_ARG").unwrap_or_else(|| "donor with spaces".into()));
+    fn invoke_writer() -> ! {
+        let launcher = "tools/scripts/worktree/lean-cache-run.sh";
+        let mut cmd = Command::new("bash");
+        cmd.arg(launcher).args(SHARD);
+        if env::var_os("REPLACED_GUARD").is_some() {
+            let guard = host().join(CACHE).join("install.lock");
+            let saved = guard.with_extension("saved");
+            fs::rename(&guard, &saved).unwrap();
+            symlink(&saved, &guard).unwrap();
+            let result = cmd.env("GIT_CONFIG_COUNT", "-1").output().unwrap();
+            fs::remove_file(&guard).unwrap();
+            fs::rename(saved, guard).unwrap();
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("GIT_CONFIG_COUNT"));
+            Fixture::assert_run(result, 2, "tools installation guard is busy or unavailable");
+            process::exit(0);
         }
-        cmd.arg("--").args(SHARD);
-        if env::var_os("FACET_LAUNCH").is_some() {
-            let launcher = "tools/scripts/worktree/lean-cache-run.sh";
-            cmd = Command::new("bash");
-            cmd.arg(launcher).args(SHARD);
-            if env::var_os("REPLACED_GUARD").is_some() {
-                let guard = host().join(CACHE).join("install.lock");
-                let saved = guard.with_extension("saved");
-                fs::rename(&guard, &saved).unwrap();
-                symlink(&saved, &guard).unwrap();
-                let result = cmd.env("GIT_CONFIG_COUNT", "-1").output().unwrap();
-                fs::remove_file(&guard).unwrap();
-                fs::rename(saved, guard).unwrap();
-                assert!(!String::from_utf8_lossy(&result.stderr).contains("GIT_CONFIG_COUNT"));
-                Fixture::assert_run(result, 2, "tools installation guard is busy or unavailable");
-                process::exit(0);
-            }
-            if env::var_os("CHECK_FORWARDING").is_some() {
-                // Bash also reads scripts without execute bits via PATH. A
-                // local file, or the first readable PATH file, takes priority.
-                let bare = "lean-cache-run.sh";
-                let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
-                let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
-                let dir = package.join(launcher).parent().unwrap().to_owned();
-                let path = env::var_os("PATH").unwrap();
-                let with = |a: &Path, b: &Path| {
-                    env::join_paths(env::split_paths(&path).chain([a.to_owned(), b.to_owned()]))
-                        .unwrap()
-                };
-                let other = bin.join("unrelated");
-                fs::create_dir_all(&other).unwrap();
-                fs::write(other.join(bare), "unrelated").unwrap();
-                let mut bare_call = Command::new("bash");
-                bare_call.arg(bare).args(SHARD);
-                reject_script(bare_call.env("PATH", with(&dir, &other)));
-                let status = bare_call
-                    .env("PATH", with(&other, &dir))
-                    .output()
-                    .unwrap()
-                    .status;
-                assert_eq!(status.code(), Some(36));
-                fs::write(host().join(bare), "unrelated").unwrap();
-                let status = bare_call
-                    .env("PATH", with(&dir, &other))
-                    .output()
-                    .unwrap()
-                    .status;
-                assert_eq!(status.code(), Some(36));
-                fs::remove_file(host().join(bare)).unwrap();
-                reject_script(&mut bare_call);
-                for original in [
-                    Command::new("bash").arg(launcher).args(&SHARD[..6]),
-                    Command::new("bash").arg(launcher).args(SHARD).arg("extra"),
-                    Command::new("bash")
-                        .arg(launcher)
-                        .args(SHARD)
-                        .env("FULL_BUILD", "0"),
-                    Command::new("bash")
-                        .arg(launcher)
-                        .args(SHARD)
-                        .env("STRATALINT_LEAN_PRODUCER_DLL", "override"),
-                    Command::new("bash")
-                        .arg(launcher)
-                        .args(SHARD)
-                        .current_dir(host().join("Reg")),
-                    Command::new("bash")
-                        .arg(launcher)
-                        .args(SHARD)
-                        .env_remove("TRURETURING_SHARD_READER_HOST"),
-                    Command::new("bash")
-                        .arg(launcher)
-                        .args(SHARD)
-                        .env_remove("TRURETURING_REPORT_WORKER_STAGE"),
-                    Command::new("bash").arg("-e").arg(launcher).args(SHARD),
-                    Command::new("bash").arg("+x").arg(launcher).args(SHARD),
-                    Command::new("bash")
-                        .args(["-eo", "pipefail", launcher])
-                        .args(SHARD),
-                    Command::new("bash")
-                        .arg("--")
-                        .arg(host().join(launcher))
-                        .args(SHARD),
-                ] {
-                    reject_script(original);
-                }
-                for original in [
-                    Command::new("bash").arg("-c").arg(launcher),
-                    Command::new("bash").args(["-ec", "true", launcher]),
-                    Command::new("bash")
-                        .arg("other/lean-cache-run.sh")
-                        .arg(launcher),
-                ] {
-                    let result = original.output().unwrap();
-                    let echoed: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
-                    assert_eq!(result.status.code(), Some(36));
-                    assert!(original.get_args().eq(echoed.iter().map(OsStr::new)));
-                }
-                process::exit(0);
-            }
-        }
-        // A private reader miss must never invoke a system .NET host, even
-        // when the child explicitly sets the former forwarding variable.
         if env::var_os("CHECK_FORWARDING").is_some() {
-            for case in [
-                "scope", "root", "dll", "producer", "prebuilt", "arity", "verb", "target",
+            // Bash also reads scripts without execute bits via PATH. A
+            // local file, or the first readable PATH file, takes priority.
+            let bare = "lean-cache-run.sh";
+            let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
+            let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
+            let dir = package.join(launcher).parent().unwrap().to_owned();
+            let path = env::var_os("PATH").unwrap();
+            let with = |a: &Path, b: &Path| {
+                env::join_paths(env::split_paths(&path).chain([a.to_owned(), b.to_owned()]))
+                    .unwrap()
+            };
+            let other = bin.join("unrelated");
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join(bare), "unrelated").unwrap();
+            let mut bare_call = Command::new("bash");
+            bare_call.arg(bare).args(SHARD);
+            reject_script(bare_call.env("PATH", with(&dir, &other)));
+            let status = bare_call
+                .env("PATH", with(&other, &dir))
+                .output()
+                .unwrap()
+                .status;
+            assert_eq!(status.code(), Some(36));
+            fs::write(host().join(bare), "unrelated").unwrap();
+            let status = bare_call
+                .env("PATH", with(&dir, &other))
+                .output()
+                .unwrap()
+                .status;
+            assert_eq!(status.code(), Some(36));
+            fs::remove_file(host().join(bare)).unwrap();
+            reject_script(&mut bare_call);
+            for original in [
+                Command::new("bash").arg(launcher).args(&SHARD[..6]),
+                Command::new("bash").arg(launcher).args(SHARD).arg("extra"),
+                Command::new("bash")
+                    .arg(launcher)
+                    .args(SHARD)
+                    .env("FULL_BUILD", "0"),
+                Command::new("bash")
+                    .arg(launcher)
+                    .args(SHARD)
+                    .env("STRATALINT_LEAN_PRODUCER_DLL", "override"),
+                Command::new("bash")
+                    .arg(launcher)
+                    .args(SHARD)
+                    .current_dir(host().join("Reg")),
+                Command::new("bash")
+                    .arg(launcher)
+                    .args(SHARD)
+                    .env_remove("TRURETURING_SHARD_READER_HOST"),
+                Command::new("bash")
+                    .arg(launcher)
+                    .args(SHARD)
+                    .env_remove("TRURETURING_REPORT_WORKER_STAGE"),
+                Command::new("bash").arg("-e").arg(launcher).args(SHARD),
+                Command::new("bash").arg("+x").arg(launcher).args(SHARD),
+                Command::new("bash")
+                    .args(["-eo", "pipefail", launcher])
+                    .args(SHARD),
+                Command::new("bash")
+                    .arg("--")
+                    .arg(host().join(launcher))
+                    .args(SHARD),
             ] {
-                let mut original = Command::new("dotnet");
-                original.env(
-                    "TRURETURING_SHARD_READER_DOTNET",
-                    PathBuf::from(env::var_os("FAKE_BIN").unwrap()).join("dotnet"),
-                );
-                let mut args: Vec<_> = cmd.get_args().map(OsStr::to_os_string).collect();
-                match case {
-                    "scope" => {
-                        original.env("FULL_BUILD", "0");
-                    }
-                    "root" => {
-                        original.current_dir(host().join("Reg"));
-                    }
-                    "dll" => {
-                        original.env("TRURETURING_SHARD_READER_DLL", "unrelated");
-                    }
-                    "producer" => {
-                        args[0] = "unrelated".into();
-                    }
-                    "prebuilt" => args.insert(2, "--prebuilt".into()),
-                    "arity" => args.push("extra".into()),
-                    "verb" => args[1] = "another".into(),
-                    "target" => {
-                        let target = args.len() - 2;
-                        args[target] = "leanInspector/reportScope".into();
-                    }
-                    _ => unreachable!(),
-                }
-                let result = original.args(&args).output().unwrap();
-                assert!(result.stdout.is_empty(), "{case}: {result:?}");
+                reject_script(original);
+            }
+            for original in [
+                Command::new("bash").arg("-c").arg(launcher),
+                Command::new("bash").args(["-ec", "true", launcher]),
+                Command::new("bash")
+                    .arg("other/lean-cache-run.sh")
+                    .arg(launcher),
+            ] {
+                let result = original.output().unwrap();
+                let echoed: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
+                assert_eq!(result.status.code(), Some(36));
+                assert!(original.get_args().eq(echoed.iter().map(OsStr::new)));
+            }
+            // Even the former exact DLL forms must stop at the private
+            // shim. They must neither enter Lake nor find a system host.
+            for prefix in [&[][..], &["--donor-repository", "unused"]] {
+                let result = Command::new("dotnet")
+                    .env(
+                        "TRURETURING_SHARD_READER_DOTNET",
+                        PathBuf::from(env::var_os("FAKE_BIN").unwrap()).join("dotnet"),
+                    )
+                    .arg(env::var_os("STRATALINT_LEAN_PRODUCER_DLL").unwrap())
+                    .arg("with-cache-reader")
+                    .args(prefix)
+                    .arg("--")
+                    .args(SHARD)
+                    .output()
+                    .unwrap();
+                assert!(result.stdout.is_empty(), "{result:?}");
                 Fixture::assert_run(result, 1, "missing shard reader command");
             }
             process::exit(0);
@@ -2274,18 +2265,8 @@ mod controls {
             call
         };
         symlink(env::current_exe().unwrap(), f.bin.join("bash")).unwrap();
-        let facet = |lane: &[&str]| {
-            let mut cmd = launch(lane);
-            cmd.env("FACET_LAUNCH", "1");
-            cmd
-        };
         let invoke = || launch(WORK).output().unwrap();
         for lane in [WORK, FINAL] {
-            Fixture::assert_run(
-                facet(lane).env("CHECK_FORWARDING", "1").output().unwrap(),
-                0,
-                "",
-            );
             Fixture::assert_run(
                 launch(lane).env("CHECK_FORWARDING", "1").output().unwrap(),
                 0,
@@ -2297,9 +2278,7 @@ mod controls {
         Fixture::assert_run(invoke(), 2, "pin files are absent");
         fs::remove_file(f.bin.join("dotnet")).unwrap();
         for args in [WORK, FINAL] {
-            for mut child in [facet(args), launch(args)] {
-                Fixture::assert_run(child.output().unwrap(), 2, "pin files are absent");
-            }
+            Fixture::assert_run(launch(args).output().unwrap(), 2, "pin files are absent");
         }
         for (count, error) in [
             ("", "pin files are absent"),
@@ -2310,7 +2289,10 @@ mod controls {
             ),
         ] {
             Fixture::assert_run(
-                facet(WORK).env("GIT_CONFIG_COUNT", count).output().unwrap(),
+                launch(WORK)
+                    .env("GIT_CONFIG_COUNT", count)
+                    .output()
+                    .unwrap(),
                 2,
                 error,
             );
@@ -2321,7 +2303,7 @@ mod controls {
         fs::create_dir(&config).unwrap();
         fs::write(config.join("reg-workspace.toml"), "pin").unwrap();
         Fixture::assert_run(
-            facet(WORK)
+            launch(WORK)
                 .env(CONFIG, config)
                 .env("REPLACED_GUARD", "1")
                 .output()
@@ -2424,7 +2406,7 @@ mod controls {
         let budget = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
         let skipped = "CI does not consume Release seeds";
         let observe = |lane: &[&str], time: &str, code: i32| {
-            let result = facet(lane)
+            let result = launch(lane)
                 .env("GITHUB_ACTIONS", "true")
                 .env(budget, time)
                 .output()
@@ -2499,7 +2481,7 @@ mod controls {
         fs::create_dir(git.parent().unwrap()).unwrap();
         fs::copy(env::current_exe().unwrap(), &git).unwrap();
         for lane in [WORK, FINAL] {
-            let mut call = facet(lane);
+            let mut call = launch(lane);
             if lane == FINAL {
                 call.env("STRATALINT_LEAN_READER_GIT", &git)
                     .env("EXPECT_GIT", &git);
@@ -2525,7 +2507,7 @@ mod controls {
             .output()
             .unwrap();
         Fixture::assert_run(closed, 39, "lake diagnostic");
-        for mut entry in [launch(FINAL), facet(FINAL)] {
+        for mut entry in [launch(WORK), launch(FINAL)] {
             for signal in [libc::SIGINT, libc::SIGTERM] {
                 let out = entry
                     .env("WAIT_FOR_SIGNAL", signal.to_string())
@@ -2540,11 +2522,8 @@ mod controls {
         }
         // Kill only the Report proxy. Its live Lake process must still
         // exclude a build with a different HOME until the last write.
-        for (mut writer, inventory) in [
-            (launch(WORK), false),
-            (launch(WORK), true),
-            (facet(WORK), false),
-        ] {
+        for inventory in [false, true] {
+            let mut writer = launch(WORK);
             if inventory {
                 writer
                     .env("NESTED_INVENTORY", "1")
@@ -2643,18 +2622,16 @@ mod controls {
             fs::remove_file(&identity).unwrap();
         }
         assert_eq!(fs::read_to_string(&foreign).unwrap(), stamp.to_string());
-        for lane in [FINAL, WORK] {
-            Fixture::assert_run(launch(lane).output().unwrap(), 0, "lake diagnostic");
+        for (lane, expected) in [(FINAL, "fetched"), (WORK, "present")] {
+            let attempt = launch(lane).output().unwrap();
+            let line = attempt.stdout.split(|b| *b == b'\n').next().unwrap();
+            let row: serde_json::Value =
+                serde_json::from_slice(line.strip_prefix(b"LEAN_CACHE ").unwrap()).unwrap();
+            assert_eq!(row["status"], expected, "{row}");
+            Fixture::assert_run(attempt, 0, "lake diagnostic");
         }
         assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
         assert_eq!(fs::read(&old).unwrap(), b"original");
-        // The issued final lane can still supply a source argument. A
-        // reserved-looking value must not send the shard back to dotnet.
-        Fixture::assert_run(
-            launch(FINAL).env("SOURCE_ARG", "--path").output().unwrap(),
-            0,
-            "lake diagnostic",
-        );
         let other = root.join("donor with spaces");
         fs::create_dir_all(&other).unwrap();
         fs::rename(&lake, other.join(".lake")).unwrap();
@@ -2890,7 +2867,7 @@ mod controls {
             package.join(RUNTIME)
         );
         if env::var_os("TEST_WRITER").is_some() {
-            invoke_writer(&args[2..] == FINAL);
+            invoke_writer();
         }
         if env::var_os("CHECK_PROXY").is_some() {
             check_transport(&root, &package, stage);

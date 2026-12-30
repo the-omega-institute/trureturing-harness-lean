@@ -142,9 +142,9 @@ the publisher runs `report_progress.py` for `publish` (`work`) and
 `finalize-lane` (`cache-final-lane`). These exact calls require
 `FULL_BUILD=1` and an absolute executable `TRURETURING_REPORT_TARGETS`
 as selected by the protected publisher. Unbound calls fail before the
-driver starts. The private `dotnet` shim accepts only the Rust shard
-reader command and never forwards to a system .NET host. Package checks
-still require the managed reader files.
+driver starts. The private `dotnet` shim
+rejects all calls with exit 1 and never forwards to a system .NET host.
+Package checks still require the managed reader files.
 
 The private Bash and Python proxies handle the shard launcher and the
 Inspector prepare, batch and materials stream calls in Rust. If a direct
@@ -156,8 +156,7 @@ This check applies to script operands received by the proxies. It does
 not interpret shell command strings or control separately launched programs.
 
 Both Report lanes use the selected checkout. The worker drops the donor
-environment setting. A source argument from an issued launcher is consumed
-without opening the path. Missing inputs use the pinned Mathlib producer.
+environment setting. Missing inputs use the pinned Mathlib producer.
 A mismatched or unreadable producer stamp stops the shard and leaves the
 directory intact. Neither lane runs the local Release seed script. A cold
 checkout or a stale project reports the same skip or invalid timeout as

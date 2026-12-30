@@ -41,23 +41,8 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn dispatch(args: &[OsString], host: &str, reader: &str, producer: &str) -> Option<u8> {
-    let root = PathBuf::from(env::var_os(host)?);
-    let dll = env::var_os(producer)?;
-    let request = writer::shard_reader(args, false);
-    if !policy::report_writer_call(
-        env::current_dir().ok()? == root,
-        args.first() == Some(&dll) && env::var_os(reader).as_ref() == Some(&dll),
-        env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1")),
-        request.is_some(),
-    ) {
-        return None;
-    }
-    Some(writer::shard(&root, request?))
-}
-#[cfg(not(verus_keep_ghost))]
 pub(super) fn launch_shard(root: &Path, stage: &Path, args: &[OsString]) -> Option<u8> {
-    let request = writer::shard_reader(args, true)?;
+    let request = writer::shard_reader(args)?;
     // The issued launcher reopens the installation before inspecting Git
     // settings. Keep that failure order even if the worker still holds the
     // original descriptor and the path has since been replaced.

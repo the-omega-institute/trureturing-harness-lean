@@ -16,6 +16,23 @@ pub fn restore_member(occupied: bool, invalid_trace: bool, different: bool) -> b
     !occupied && !invalid_trace && !different
 }
 
+// A checkpoint after the last journaled link is the commit decision.
+// Previously masked or ignored signals belong to the caller.
+struct InstallSignal {
+    blocked: bool,
+    ignored: bool,
+    pending: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == ((!interrupt.pending || interrupt.blocked || interrupt.ignored)
+        && (!terminate.pending || terminate.blocked || terminate.ignored)),
+))]
+fn install_allowed(interrupt: InstallSignal, terminate: InstallSignal) -> bool {
+    !(interrupt.pending && !interrupt.blocked && !interrupt.ignored
+        || terminate.pending && !terminate.blocked && !terminate.ignored)
+}
+
 // The path formatter supplies four distinct names. Manifest order is free,
 // but a repeated path must never replace one of the required files.
 struct MemberPaths<K> {
@@ -244,6 +261,70 @@ mod native {
         }
     }
 
+    // Both archive readers are single-threaded. Defer delivery on this thread
+    // through mkdir/link, journal updates and any rollback. Never consume a signal.
+    struct InstallMask(libc::sigset_t);
+
+    impl InstallMask {
+        fn block() -> io::Result<Self> {
+            // SAFETY: initialized sets, valid POSIX signals, separate old mask.
+            unsafe {
+                let mut set = std::mem::zeroed();
+                let mut old = std::mem::zeroed();
+                if libc::sigemptyset(&mut set) != 0
+                    || libc::sigaddset(&mut set, libc::SIGINT) != 0
+                    || libc::sigaddset(&mut set, libc::SIGTERM) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let code = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+                if code != 0 {
+                    return Err(io::Error::from_raw_os_error(code));
+                }
+                Ok(Self(old))
+            }
+        }
+
+        fn check(&self) -> io::Result<()> {
+            // SAFETY: query only. A blocked, ignored signal may still be pending.
+            let allowed = unsafe {
+                let mut pending = std::mem::zeroed();
+                if libc::sigpending(&mut pending) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let state = |signal| -> io::Result<super::InstallSignal> {
+                    let blocked = libc::sigismember(&self.0, signal) != 0;
+                    let pending = libc::sigismember(&pending, signal) != 0;
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    if pending && libc::sigaction(signal, std::ptr::null(), &mut action) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(super::InstallSignal {
+                        blocked,
+                        ignored: action.sa_sigaction == libc::SIG_IGN,
+                        pending,
+                    })
+                };
+                super::install_allowed(state(libc::SIGINT)?, state(libc::SIGTERM)?)
+            };
+            if allowed {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+    }
+
+    impl Drop for InstallMask {
+        fn drop(&mut self) {
+            // SAFETY: restore on the installing thread, after commit or rollback.
+            // Do not let a long-lived reader acknowledge with a broken mask.
+            let code =
+                unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+            assert_eq!(code, 0, "could not restore report installer signal mask");
+        }
+    }
+
     type Inventory = BTreeMap<String, Names>;
 
     pub fn conflicts(request: Value, apply: bool) -> Result<Value> {
@@ -293,7 +374,16 @@ mod native {
             }
         }
         if apply {
-            crate::scoped_install::install(&root, &stage, &install)?;
+            if !install.is_empty() {
+                let mask = InstallMask::block()?;
+                crate::scoped_install::install(&root, &stage, &install, || {
+                    #[cfg(test)]
+                    if let Some(inject) = AFTER_LINK.get() {
+                        inject();
+                    }
+                    mask.check()
+                })?;
+            }
             Ok(json!(restored))
         } else {
             Ok(json!([restored, install]))
@@ -453,5 +543,159 @@ mod native {
             renameat(&staging, file.as_str(), &area, file.as_str())?;
         }
         Ok(json!(true))
+    }
+
+    // Only the selected child process installs this hook. Exercise the real
+    // report-install path without racing an observer against filesystem writes.
+    #[cfg(test)]
+    static AFTER_LINK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+        std::sync::OnceLock::new();
+
+    #[test]
+    fn interrupted_install() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        const CASE: &str = "REPORT_INSTALL_SIGNAL_CASE";
+        let paths = member_paths("A");
+        let files = [paths.archive, paths.hash, paths.trace];
+        let request = |live: &Path, stage: &Path| json!([live, stage, {"A": files}, []]);
+
+        if let Ok(case) = std::env::var(CASE) {
+            // Target this thread, not the test harness, and only set process
+            // dispositions in the isolated child.
+            let signal = if case == "first" {
+                libc::SIGINT
+            } else {
+                libc::SIGTERM
+            };
+            let collision = case == "collision";
+            let blocked = case == "blocked" || collision;
+            let ignored = case == "ignored";
+            unsafe {
+                let disposition = if ignored {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                assert_ne!(libc::signal(signal, disposition), libc::SIG_ERR);
+                let mut set = std::mem::zeroed();
+                assert_eq!(libc::sigemptyset(&mut set), 0);
+                assert_eq!(libc::sigaddset(&mut set, signal), 0);
+                let mode = if blocked {
+                    libc::SIG_BLOCK
+                } else {
+                    libc::SIG_UNBLOCK
+                };
+                assert_eq!(libc::pthread_sigmask(mode, &set, std::ptr::null_mut()), 0);
+            }
+            let [archive, hash, trace] = files.each_ref().map(|p| Path::new("live").join(p));
+            let trigger = match case.as_str() {
+                "first" => archive.clone(),
+                "collision" => hash,
+                _ => trace.clone(),
+            };
+            assert!(AFTER_LINK
+                .set(Box::new(move || {
+                    if trigger.exists() {
+                        if case == "replace" {
+                            fs::remove_file(&archive).unwrap();
+                            fs::write(&archive, b"replacement").unwrap();
+                        }
+                        if collision {
+                            fs::write(&trace, b"concurrent writer").unwrap();
+                        }
+                        fs::write("injected", []).unwrap();
+                        assert_eq!(unsafe { libc::raise(signal) }, 0);
+                    }
+                }))
+                .is_ok());
+            let result = conflicts(request(Path::new("live"), Path::new("stage")), true);
+            assert!(blocked || ignored, "lost signal");
+            if collision {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<io::Error>()
+                        .unwrap()
+                        .kind(),
+                    io::ErrorKind::AlreadyExists
+                );
+            } else {
+                assert_eq!(result.unwrap(), json!(["A"]));
+            }
+            unsafe {
+                let mut current = std::mem::zeroed();
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut current),
+                    0
+                );
+                assert_eq!(libc::sigismember(&current, signal) != 0, blocked);
+                if blocked {
+                    assert_eq!(libc::sigpending(&mut current), 0);
+                    assert_ne!(libc::sigismember(&current, signal), 0);
+                }
+            }
+            return;
+        }
+
+        for case in [
+            "first",
+            "last",
+            "replace",
+            "collision",
+            "blocked",
+            "ignored",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let live = dir.path().join("live");
+            let stage = dir.path().join("stage");
+            fs::create_dir(&live).unwrap();
+            fs::write(live.join("old"), b"prior shard").unwrap();
+            fs::create_dir_all(stage.join("lean-inspector/modules")).unwrap();
+            for file in &files {
+                fs::write(stage.join(file), file).unwrap();
+            }
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "report_shard::native::interrupted_install"])
+                .env(CASE, case)
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(dir.path().join("injected").exists(), "{case}");
+            if matches!(case, "first" | "last" | "replace") {
+                let expected = if case == "first" {
+                    libc::SIGINT
+                } else {
+                    libc::SIGTERM
+                };
+                assert_eq!(status.signal(), Some(expected), "{case}");
+            } else {
+                assert!(status.success(), "{case}");
+            }
+            let [archive, hash, trace] = files.each_ref().map(|p| live.join(p));
+            match case {
+                "first" | "last" => assert!(!live.join("lean-inspector").exists()),
+                "replace" => {
+                    assert_eq!(fs::read(&archive).unwrap(), b"replacement");
+                    assert!(!hash.exists() && !trace.exists());
+                    fs::remove_file(&archive).unwrap();
+                }
+                "collision" => {
+                    assert_eq!(fs::read(&trace).unwrap(), b"concurrent writer");
+                    assert!(!archive.exists() && !hash.exists());
+                    fs::remove_file(&trace).unwrap();
+                }
+                _ => assert!(files.iter().all(|p| live.join(p).is_file())),
+            }
+            assert_eq!(
+                conflicts(request(&live, &stage), true).unwrap(),
+                json!(["A"])
+            );
+            assert_eq!(fs::read(live.join("old")).unwrap(), b"prior shard");
+            for file in &files {
+                assert_eq!(fs::read(live.join(file)).unwrap(), file.as_bytes());
+            }
+        }
     }
 }

@@ -87,7 +87,12 @@ mod runtime {
 
     /// The caller owns the private stage and supplies verified, normalized relative names.
     /// The root may be absent, but its parent must exist. Hard links never overwrite.
-    pub fn install(root: &Path, stage: &Path, files: &BTreeSet<String>) -> io::Result<()> {
+    pub fn install(
+        root: &Path,
+        stage: &Path,
+        files: &BTreeSet<String>,
+        mut checkpoint: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         if files.is_empty() {
             return Ok(());
         }
@@ -123,7 +128,8 @@ mod runtime {
                 identity,
                 directory: false,
             });
-            Ok(())
+            // Even the final link must be recoverable before observing cancellation.
+            checkpoint()
         });
         if result.is_err() {
             for entry in journal.into_iter().rev() {

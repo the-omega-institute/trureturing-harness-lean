@@ -3588,7 +3588,7 @@ pub mod runtime {
         }
         check_overlays(&overlays, manifest)?;
         verify_checkout(source)?;
-        crate::scoped_install::install(dest, stage, &install)?;
+        crate::scoped_install::install(dest, stage, &install, || Ok(()))?;
         for (target, source) in overlays {
             copy_overlay(dest, dest, &source, &target)?;
         }

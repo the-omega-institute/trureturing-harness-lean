@@ -22,6 +22,7 @@ mod lane_distribution;
 #[cfg(verus_keep_ghost)]
 mod package;
 // The shared policy also defines workspace-only routes.
+mod bindings;
 #[allow(dead_code)]
 #[path = "../../compiled-judge-runtime/src/policy.rs"]
 mod policy;
@@ -55,9 +56,10 @@ fn main() -> std::process::ExitCode {
         Version,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 7] = [
+    let entries: [(&[u8], Entry); 8] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
+        (b"report-publisher-bindings", Entry::Run(bindings::run)),
         (b"report-fact-inputs", Entry::Run(inputs::run)),
         (b"report-assigned-facts", Entry::Run(inputs::assigned)),
         (b"report-frontiers", Entry::Run(frontier::run)),

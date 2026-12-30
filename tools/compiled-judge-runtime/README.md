@@ -146,6 +146,15 @@ driver starts. The private `dotnet` shim accepts only the Rust shard
 reader command and never forwards to a system .NET host. Package checks
 still require the managed reader files.
 
+The private Bash and Python proxies handle the shard launcher and the
+Inspector prepare, batch and materials stream calls in Rust. If a direct
+call to one of those three scripts loses its binding or has the wrong
+form, the proxy exits 1 before starting an interpreter. The companion
+still diagnoses the operands of prepare and batch. The original scripts
+remain fingerprint inputs. Other interpreter calls keep their arguments.
+This check applies to script operands received by the proxies. It does
+not interpret shell command strings or control separately launched programs.
+
 Both Report lanes use the selected checkout. The worker drops the donor
 environment setting. A source argument from an issued launcher is consumed
 without opening the path. Missing inputs use the pinned Mathlib producer.

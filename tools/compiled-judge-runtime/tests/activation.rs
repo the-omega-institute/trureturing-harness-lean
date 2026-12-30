@@ -1429,7 +1429,32 @@ mod controls {
                         .arg(launcher)
                         .args(SHARD)
                         .current_dir(host().join("Reg")),
-                    Command::new("bash").arg("-c").arg("one argument"),
+                    Command::new("bash")
+                        .arg(launcher)
+                        .args(SHARD)
+                        .env_remove("TRURETURING_SHARD_READER_HOST"),
+                    Command::new("bash")
+                        .arg(launcher)
+                        .args(SHARD)
+                        .env_remove("TRURETURING_REPORT_WORKER_STAGE"),
+                    Command::new("bash").arg("-e").arg(launcher).args(SHARD),
+                    Command::new("bash").arg("+x").arg(launcher).args(SHARD),
+                    Command::new("bash")
+                        .args(["-eo", "pipefail", launcher])
+                        .args(SHARD),
+                    Command::new("bash")
+                        .arg("--")
+                        .arg(host().join(launcher))
+                        .args(SHARD),
+                ] {
+                    reject_script(original);
+                }
+                for original in [
+                    Command::new("bash").arg("-c").arg(launcher),
+                    Command::new("bash").args(["-ec", "true", launcher]),
+                    Command::new("bash")
+                        .arg("other/lean-cache-run.sh")
+                        .arg(launcher),
                 ] {
                     let result = original.output().unwrap();
                     let echoed: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
@@ -2222,13 +2247,13 @@ mod controls {
             cmd.env("FACET_LAUNCH", "1");
             cmd
         };
-        Fixture::assert_run(
-            facet(WORK).env("CHECK_FORWARDING", "1").output().unwrap(),
-            0,
-            "",
-        );
         let invoke = || launch(WORK).output().unwrap();
         for lane in [WORK, FINAL] {
+            Fixture::assert_run(
+                facet(lane).env("CHECK_FORWARDING", "1").output().unwrap(),
+                0,
+                "",
+            );
             Fixture::assert_run(
                 launch(lane).env("CHECK_FORWARDING", "1").output().unwrap(),
                 0,
@@ -2859,6 +2884,12 @@ mod controls {
         driver_exit();
     }
 
+    fn reject_script(cmd: &mut Command) {
+        let out = cmd.output().unwrap();
+        assert!(out.stdout.is_empty(), "{cmd:?} forwarded: {out:?}");
+        Fixture::assert_run(out, 1, "unbound Report script");
+    }
+
     fn check_transport(root: &Path, package: &Path, stage: &Path) {
         let out = Command::new("git").arg("--version").output().unwrap();
         assert_eq!(out.stdout, b"git\n");
@@ -2922,9 +2953,7 @@ mod controls {
             call(&batch).env("TRURETURING_REPORT_WORKER_STAGE", package),
             call(&batch).env_remove("TRURETURING_SHARD_READER_HOST"),
         ] {
-            let out = cmd.output().unwrap();
-            assert_eq!(out.stdout, format!("original {batch:?}\n").as_bytes());
-            Fixture::assert_run(out, 0, "");
+            reject_script(cmd);
         }
         let alias = format!("{}/./tools/lean-inspector/native.py", root.display());
         for args in [
@@ -2933,6 +2962,40 @@ mod controls {
             &["tools/lean-inspector/native.py", "prepare", "one argument"],
             &stream[..3],
             &["-I", stream[1], "stream", "one argument", "extra"],
+            &["-B", stream[1], "stream", "one argument"],
+            &["--", native, "prepare"],
+            &["-X", "utf8", native, "prepare"],
+            &["-IB", stream[1], "stream", "one argument"],
+        ] {
+            reject_script(&mut call(args));
+        }
+        reject_script(call(&stream).env_remove("TRURETURING_SHARD_READER_HOST"));
+        // The interpreter must not execute an alias of the original even
+        // when a binding was lost. Only inspect the script, never its data.
+        let original = root.join(stream[1]);
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        fs::write(&original, "input").unwrap();
+        symlink(&original, root.join("alias.py")).unwrap();
+        fs::hard_link(&original, root.join("link.py")).unwrap();
+        for path in [
+            "alias.py",
+            "link.py",
+            "Reg/../tools/lean-inspector/materials.py",
+        ] {
+            reject_script(&mut call(&["-I", path, "stream", "one argument"]));
+            reject_script(
+                call(&["-I", &format!("../{path}"), "stream", "one argument"])
+                    .current_dir(root.join("Reg"))
+                    .env_remove("TRURETURING_SHARD_READER_HOST")
+                    .env_remove("TRURETURING_REPORT_WORKER_STAGE"),
+            );
+        }
+        for args in [
+            &["-c", native][..],
+            &["-Bc", "pass", native],
+            &["-m", "another", stream[1]],
+            &["other/native.py", native],
+            &["-I", "other/materials.py", "stream", stream[1]],
         ] {
             let out = call(args).output().unwrap();
             assert_eq!(out.stdout, format!("original {args:?}\n").as_bytes());
@@ -2946,7 +3009,9 @@ mod controls {
         fs::set_permissions(companion, fs::Permissions::from_mode(0o755)).unwrap();
         Fixture::assert_run(call(&batch).output().unwrap(), 39, "");
         fs::remove_file(stage.join("dotnet")).unwrap();
-        Fixture::assert_run(call(&batch).output().unwrap(), 0, "");
+        reject_script(&mut call(&batch));
+        symlink(package.join(RUNTIME), stage.join("dotnet")).unwrap();
+        Fixture::assert_run(call(&batch).output().unwrap(), 39, "");
     }
 
     fn report_run() {

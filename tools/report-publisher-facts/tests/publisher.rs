@@ -1,4 +1,6 @@
 //! Installed publisher protocol. The test executable doubles as Git and Lean.
+#[path = "publisher/catalog.rs"]
+mod catalog;
 #[path = "publisher/deployment.rs"]
 mod deployment;
 #[cfg(verus_keep_ghost)]
@@ -126,7 +128,7 @@ mod cases {
         install
     }
 
-    fn invoke(install: &Path, name: &str, input: &[u8]) -> Output {
+    pub(super) fn invoke(install: &Path, name: &str, input: &[u8]) -> Output {
         let mut child = Command::new(install.join(NAME))
             .env_clear()
             .env("PATH", "")
@@ -140,7 +142,7 @@ mod cases {
         child.wait_with_output().unwrap()
     }
 
-    fn lines(install: &Path, name: &str, input: &[u8]) -> Vec<Value> {
+    pub(super) fn lines(install: &Path, name: &str, input: &[u8]) -> Vec<Value> {
         let out = invoke(install, name, input);
         assert!(
             out.status.success() && out.stderr.is_empty(),
@@ -159,6 +161,7 @@ mod cases {
         // The protected action checks the words independently for each phase.
         for name in [
             "report-publisher-bindings",
+            "report-merge-catalog",
             "report-observation-retry",
             "report-deployment",
             "report-unit-row",
@@ -326,7 +329,7 @@ mod cases {
                 "coordinate",
                 format!("report-unit-row report-lanes report-owner-lanes {facts} report-dispatch \
                          report-workers report-phase report-plan-job report-plan-source report-session \
-                         report-writer report-plan-artifact report-ready-wave report-group-reads"),
+                         report-writer report-plan-artifact report-ready-wave report-group-reads report-merge-catalog"),
                 "report-paired-shard",
                 [true, true],
                 false,
@@ -375,7 +378,7 @@ mod cases {
             (
                 "backfill",
                 format!("report-unit-row report-backfill-units report-lanes report-owner-lanes {facts} \
-                         report-compose-facts"),
+                         report-compose-facts report-merge-catalog"),
                 "report-paired-shard",
                 [true, false],
                 true,
@@ -1308,6 +1311,7 @@ mod cases {
         let install = package(root);
         invalid_sibling(root);
         commands(&install);
+        super::catalog::check(&install);
         super::deployment::check(root, &install.join(NAME));
         inherited_facts(&install);
         for name in ["lean", "git"] {

@@ -4,6 +4,7 @@
 #[path = "../../compiled-judge-runtime/src/archives.rs"]
 mod archives;
 mod bindings;
+mod catalog;
 #[path = "../../compiled-judge-runtime/src/composition.rs"]
 mod composition;
 mod deployment;
@@ -58,10 +59,11 @@ fn main() -> std::process::ExitCode {
         Version,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 10] = [
+    let entries: [(&[u8], Entry); 11] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
+        (b"report-merge-catalog", Entry::Run(catalog::run)),
         (b"report-deployment", Entry::Run(deployment::run)),
         (b"report-observation-retry", Entry::Run(observation::run)),
         (b"report-fact-inputs", Entry::Run(inputs::run)),

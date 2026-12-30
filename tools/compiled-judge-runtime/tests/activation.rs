@@ -47,6 +47,10 @@ mod controls {
     const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const DRIVER: &str = "trureturing-compiled-judge";
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
+    const JUDGE_TARGETS: &str = concat!(
+        "LEAN_TARGETS=regInspector/LeanInformationAuditRegTests regInspector/compiledJudgeTests ",
+        "leanInspector/reportInspector leanInspector/inputDiscovery"
+    );
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
@@ -369,6 +373,7 @@ mod controls {
         let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
         let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
         let managed = package.join("managed/StrataLint.Lean.dll");
+        env_assert("PATH", &bin);
         env_assert("STRATALINT_LEAN_PRODUCER_DLL", &managed);
         env_assert("STRATALINT_NATIVE_DOTNET_CLI", &managed);
         env_assert(CONFIG, host.join("custom mise/config"));
@@ -396,7 +401,7 @@ mod controls {
             );
         }
         for args in [
-            vec!["-C", host.to_str().unwrap(), "lean", "LEAN_TARGETS=example"],
+            vec!["-C", host.to_str().unwrap(), "lean", JUDGE_TARGETS],
             vec!["unrelated"],
         ] {
             assert!(Command::new("make").args(args).status().unwrap().success());
@@ -598,9 +603,7 @@ mod controls {
         if name == "lean" && env::var_os("PACKAGED_READER").is_some() {
             return mock_hash_reader(&args);
         }
-        if name != "make" {
-            assert_eq!(env::var_os(MARKER), None, "{name}");
-        }
+        assert_eq!(env::var_os(MARKER), None, "{name}");
         if env::var_os("CI_PINS").is_some() {
             let root = host();
             let omega = root.join(".lake/packages/omegamath");
@@ -1014,21 +1017,14 @@ mod controls {
                 env_assert("PATH", env::var_os("FAKE_BIN").unwrap());
                 assert_eq!(env::var_os("_TRURETURING_COMPILED_JUDGE_MAKE_ROOT"), None);
                 assert_eq!(env::var_os("_TRURETURING_COMPILED_JUDGE_MAKE_PATH"), None);
-                match args.as_slice() {
-                    [flag, root, target, targets] => {
-                        assert_eq!(
-                            [flag, root, target, targets],
-                            [
-                                "-C",
-                                host().to_str().unwrap(),
-                                "lean",
-                                "LEAN_TARGETS=example"
-                            ]
-                        );
-                        env_assert(MARKER, "1");
-                    }
-                    [target] if target == "unrelated" => assert_eq!(env::var_os(MARKER), None),
-                    _ => panic!("unexpected make arguments {args:?}"),
+                if args != ["unrelated"] {
+                    assert_eq!(
+                        args,
+                        ["-C", host().to_str().unwrap(), "lean", JUDGE_TARGETS]
+                    );
+                }
+                if env::var_os("CHECK_MAKE_FLAGS").is_some() {
+                    env_assert("MAKEFLAGS", "--no-print-directory");
                 }
             }
             _ => panic!("unexpected invocation {name}"),
@@ -3503,6 +3499,10 @@ mod controls {
                     .env("INDEXED", PROBE)
                     .env("EXPECT_INVENTORY", "/caller inventory")
                     .env("TRURETURING_INTERFACE_INVENTORY", "/caller inventory")
+                    .env("_TRURETURING_COMPILED_JUDGE_MAKE_PATH", "/stale")
+                    .env("_TRURETURING_COMPILED_JUDGE_MAKE_ROOT", &f.host)
+                    .env("CHECK_MAKE_FLAGS", "1")
+                    .env("MAKEFLAGS", "--no-print-directory")
                     .output()
                     .unwrap(),
                 0,

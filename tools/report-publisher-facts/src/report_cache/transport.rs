@@ -18,6 +18,7 @@ use ureq::{
 pub(super) struct Failure {
     pub status: Option<u16>,
     interrupted: bool,
+    pub corrupt: bool,
     delay: Option<u64>,
     exhausted: bool,
     category: &'static str,
@@ -34,9 +35,16 @@ impl Failure {
         Self {
             status: None,
             interrupted: false,
+            corrupt: false,
             delay: None,
             exhausted: false,
             category,
+        }
+    }
+    pub(super) fn corrupt(category: &'static str) -> Self {
+        Self {
+            corrupt: true,
+            ..Self::invalid(category)
         }
     }
     pub(super) fn inventory_error(&self, page: u64) {

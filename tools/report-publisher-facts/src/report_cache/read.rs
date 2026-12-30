@@ -141,7 +141,7 @@ impl<R: Remote> Reader<'_, R> {
             value
         } else {
             let found = retry(self.remote, Phase::Lookup, || {
-                lookup(self.remote, &entry.key, &self.version, false)
+                lookup(self.remote, &entry.key, &self.version, None)
             })?;
             let Some(value) = found else {
                 return Ok(false);
@@ -194,7 +194,7 @@ impl<R: Remote> Reader<'_, R> {
         let hints = parallel(ids, 4, |id| {
             let key = family.prefix(id).map_err(Failure::invalid)?;
             let result = retry(self.remote, Phase::Lookup, || {
-                lookup(self.remote, &key, &self.version, true)
+                lookup(self.remote, &key, &self.version, Some(&key))
             });
             match result {
                 Ok(Some(hint)) => Ok(Some((id, hint))),

@@ -61,13 +61,14 @@ fn main() -> std::process::ExitCode {
     enum Entry {
         Help,
         Version,
+        Cache,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
     let entries: [(&[u8], Entry); 14] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
-        (b"report-cache", Entry::Run(report_cache::run)),
+        (b"report-cache", Entry::Cache),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
         (b"report-discover-units", Entry::Run(discovery::run)),
@@ -91,7 +92,7 @@ fn main() -> std::process::ExitCode {
             println!("{usage}");
             print!("JSON commands:");
             for (verb, entry) in entries {
-                if matches!(entry, Entry::Run(_)) {
+                if matches!(entry, Entry::Run(_) | Entry::Cache) {
                     print!(" {}", std::str::from_utf8(verb).unwrap());
                 }
             }
@@ -101,6 +102,7 @@ fn main() -> std::process::ExitCode {
             "trureturing-compiled-judge-runtime {}",
             env!("CARGO_PKG_VERSION")
         ),
+        Entry::Cache => return report_cache::run(),
         Entry::Run(run) => {
             if let Err(error) = run() {
                 eprintln!("{}: {error}", args[0].to_string_lossy());

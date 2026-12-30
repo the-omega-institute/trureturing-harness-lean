@@ -15,11 +15,11 @@ pub(super) fn lookup(
     remote: &impl Remote,
     key: &str,
     version: &str,
-    partial: bool,
+    restore: Option<&str>,
 ) -> Result<Option<Location>> {
     let mut args = json!({"key":key, "version":version});
-    if partial {
-        args["restore_keys"] = json!([key]);
+    if let Some(prefix) = restore {
+        args["restore_keys"] = json!([prefix]);
     }
     let reply = remote.rpc("GetCacheEntryDownloadURL", args)?;
     if reply["ok"] != true {

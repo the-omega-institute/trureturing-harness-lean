@@ -1,14 +1,17 @@
 #![cfg(not(verus_keep_ghost))]
 use super::{
-    can_publish, read,
-    transport::{Failure, Http, Remote, Result},
-    write,
+    blob, can_publish, compiler_exit, read, sdk,
+    transport::{retry, Failure, Http, Remote, Result},
+    write, Phase,
 };
 use crate::cache::Family;
+use lean_build_cache::transport::{compiler_lookup, matches_key};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
     path::Path,
+    process::ExitCode,
     time::{Duration, Instant},
 };
 
@@ -115,11 +118,76 @@ pub(super) fn dispatch(
     }
 }
 
-pub(crate) fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = serde_json::from_reader(io::stdin().lock())
-        .map_err(|_| "Invalid Report cache arguments")?;
+// Compiler checkpoints use the SDK archive version and an alternate
+// reservation prefix. Report units use a different key and raw payload.
+fn compiler_unit(
+    remote: &impl Remote,
+    args: &[String],
+    env: &impl Fn(&str) -> String,
+) -> Result<bool> {
+    if !publisher(env, &env("GITHUB_EVENT_NAME")) {
+        return Err(Failure::invalid(
+            "Compiler unit reads require the protected report publisher",
+        ));
+    }
+    let invalid = || Failure::invalid("Invalid compiler unit address");
+    let [id, sha, size, destination] = args else {
+        return Err(invalid());
+    };
+    let key = format!("lean-compiler-unit-v1-{id}-{sha}-{size}");
+    let (digest, bytes) = compiler_lookup(id.as_bytes(), key.as_bytes()).ok_or_else(invalid)?;
+    // The shared parser also accepts keys with a retry suffix. The assignment
+    // itself requires the canonical decimal length and the exact supplied digest.
+    if digest != sha.as_bytes() || bytes.to_string() != *size {
+        return Err(invalid());
+    }
+    let version = format!(
+        "{:x}",
+        Sha256::digest(format!("{}|zstd-without-long|1.0", sdk::MEMBER))
+    );
+    let prefix = format!("{key}-retry-");
+    let location = retry(remote, Phase::Lookup, || {
+        blob::lookup(remote, &key, &version, Some(&prefix))
+    })?;
+    let Some(hit) = location.filter(|row| matches_key(key.as_bytes(), row.key.as_bytes(), true))
+    else {
+        return Ok(false);
+    };
+    retry(remote, Phase::Download, || {
+        sdk::install(remote.get(&hit.url)?, sha, bytes, Path::new(destination))
+    })?;
+    Ok(true)
+}
+
+pub(super) fn execute(
+    remote: &impl Remote,
+    args: &[String],
+    env: impl Fn(&str) -> String,
+) -> (u8, Option<Failure>) {
+    if let [op, rest @ ..] = args {
+        if op == "compiler-unit" {
+            let result = compiler_unit(remote, rest, &env);
+            let status = compiler_exit(
+                result.as_ref().ok().copied(),
+                result.as_ref().is_err_and(|e| e.corrupt),
+            );
+            return (status, result.err());
+        }
+    }
+    let error = dispatch(remote, args, env).err();
+    (u8::from(error.is_some()), error)
+}
+
+pub(crate) fn run() -> ExitCode {
+    let Ok(args) = serde_json::from_reader::<_, Vec<String>>(io::stdin().lock()) else {
+        eprintln!("report-cache: Invalid Report cache arguments");
+        return ExitCode::FAILURE;
+    };
     let remote = Http::new();
-    let outcome = dispatch(&remote, &args, |key| env::var(key).unwrap_or_default());
+    let (status, error) = execute(&remote, &args, |key| env::var(key).unwrap_or_default());
+    if let Some(failure) = error {
+        eprintln!("report-cache: {failure}");
+    }
     remote.summary();
-    Ok(outcome?)
+    ExitCode::from(status)
 }

@@ -25,7 +25,7 @@ fn publish(
     stage: &mut &'static str,
 ) -> Result<Confirmation> {
     let key = &entry.key;
-    let lookup_exact = || lookup(remote, key, version, false);
+    let lookup_exact = || lookup(remote, key, version, None);
     *stage = "lookup";
     if let Some(location) =
         retry(remote, Phase::Lookup, lookup_exact)?.filter(|row| entry.exact(Some(&row.key)))

@@ -11,7 +11,7 @@ mod reader_git;
 mod workspace;
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 // Reject empty roots and the ASCII "--" option prefix before resolving a path.
 #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
@@ -19,6 +19,14 @@ use vstd::prelude::*;
 ))]
 fn host_argument(host: &[u8]) -> bool {
     !host.is_empty() && (host.len() < 2 || host[0] != 45 || host[1] != 45)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+    accepted == (entry@ == "prepare-dependencies".spec_bytes() && authorization@ == "FULL_BUILD=1".spec_bytes()),
+))]
+fn actions_request(entry: &[u8], authorization: &[u8]) -> bool {
+    byte_match::same_bytes(entry, "prepare-dependencies".as_bytes())
+        && byte_match::same_bytes(authorization, "FULL_BUILD=1".as_bytes())
 }
 
 enum Request {
@@ -535,20 +543,12 @@ fn main() -> std::process::ExitCode {
         native::proxy(&invoked, &args)
     } else {
         match args.as_slice() {
-            [flag, root, entry]
-                if flag == "--host-root"
-                    && host_argument(root.as_bytes())
-                    && entry == "ensure-cache" =>
-            {
-                return lake::ensure(std::path::Path::new(root), false).into();
-            }
             [flag, root, entry, authorization]
                 if flag == "--host-root"
                     && host_argument(root.as_bytes())
-                    && entry == "prepare-dependencies"
-                    && authorization == "FULL_BUILD=1" =>
+                    && actions_request(entry.as_bytes(), authorization.as_bytes()) =>
             {
-                return lake::ensure(std::path::Path::new(root), true).into();
+                return lake::ensure(std::path::Path::new(root)).into();
             }
             [flag, root, entry, args @ ..]
                 if flag == "--host-root"
@@ -558,7 +558,7 @@ fn main() -> std::process::ExitCode {
                 native::run(root, args)
             }
             _ => {
-                eprintln!("Usage: trureturing-report-worker --host-root HOST (ensure-cache | prepare-dependencies FULL_BUILD=1 | report-worker prepare | report-worker run SCRIPT [ARGS...])");
+                eprintln!("Usage: trureturing-report-worker --host-root HOST (prepare-dependencies FULL_BUILD=1 | report-worker prepare | report-worker run SCRIPT [ARGS...])");
                 return 2.into();
             }
         }

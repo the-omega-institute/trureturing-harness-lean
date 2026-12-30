@@ -1675,7 +1675,7 @@ mod controls {
         assert!(!f.host.join("tools").exists());
     }
 
-    fn ci_ensure() {
+    fn ci_preparation_receipts() {
         let f = Fixture::report();
         fs::remove_dir_all(f.package.join("managed")).unwrap();
         let lake = f.host.join(".lake");
@@ -1687,41 +1687,74 @@ mod controls {
                 .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
                 .collect::<Vec<_>>()
         };
+        let temp = f.host.parent().unwrap().join("runner temp");
+        fs::create_dir(&temp).unwrap();
+        let record = temp.join("lean-compile-dependencies.log");
+        for args in [
+            &["ensure-cache"][..],
+            &["ensure-cache", "FULL_BUILD=1"],
+            &["prepare-dependencies"],
+            &["prepare-dependencies", "FULL_BUILD=0"],
+            &["prepare-dependencies", "FULL_BUILD=1", "extra"],
+        ] {
+            let result = f
+                .runtime()
+                .args(args)
+                .env("GITHUB_ACTIONS", "true")
+                .env("FULL_BUILD", "1")
+                .env("RUNNER_TEMP", &temp)
+                .env("TRURETURING_MAINTENANCE_LOG_DIR", log.parent().unwrap())
+                .output()
+                .unwrap();
+            assert!(result.stdout.is_empty());
+            Fixture::assert_run(result, 2, "Usage:");
+            assert!(!record.exists() && !log.exists() && !lake.exists());
+        }
+        fs::write(f.host.join("index"), "original").unwrap();
         let invoke = || {
             let mut call = f.runtime();
-            call.arg("ensure-cache")
+            call.args(["prepare-dependencies", "FULL_BUILD=1"])
+                .env("RUNNER_TEMP", &temp)
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "user.name")
+                .env("GIT_CONFIG_VALUE_0", "original")
+                .env("GET_OK", "1")
                 .env("TRURETURING_MAINTENANCE_LOG_DIR", log.parent().unwrap())
                 .env("TRURETURING_MAINTENANCE_RUN_ID", "parent")
                 .env("GITHUB_ACTIONS", "true")
                 .env("HOME", &f.host)
-                .env("FULL_BUILD", "1");
+                .env_remove("FULL_BUILD");
             call
         };
         let receipt = |output: Output, code: i32| {
-            let bytes = if code == 0 {
-                &output.stdout
-            } else {
-                &output.stderr
-            };
-            let line = String::from_utf8_lossy(bytes);
             assert_eq!(output.status.code(), Some(code), "{output:?}");
-            assert!(
-                if code == 0 {
-                    output.stderr.is_empty()
-                } else {
-                    output.stdout.is_empty()
-                },
-                "{output:?}"
-            );
-            serde_json::from_str::<serde_json::Value>(
-                line.strip_prefix("LEAN_CACHE ")
-                    .unwrap_or_else(|| panic!("{line}")),
-            )
-            .unwrap()
+            let first = fs::read(&record).unwrap();
+            let parse = |bytes: &[u8]| {
+                serde_json::from_slice::<serde_json::Value>(
+                    bytes.strip_prefix(b"LEAN_CACHE ").unwrap(),
+                )
+                .unwrap()
+            };
+            if code != 0 {
+                assert!(first.is_empty() && output.stdout.is_empty());
+                return parse(&output.stderr);
+            }
+            // Only preparation goes to the runner log. The scoped fallback
+            // owns the second receipt and its own byte streams.
+            let row = parse(&first);
+            let rest = output.stdout.strip_prefix(first.as_slice()).unwrap();
+            if row["mathlib_olean_state"] == "warm" && row["mathlib_missing_olean_files"] == 0 {
+                assert!(rest.is_empty() && output.stderr.is_empty());
+            } else {
+                let second = parse(rest.strip_suffix(b"get\xff\n").unwrap());
+                assert_eq!(second["status"], "ready");
+                assert_eq!(output.stderr, b"error\xfe\n");
+            }
+            row
         };
         fs::remove_file(f.host.join("lake-manifest.json")).unwrap();
         assert_eq!(
-            receipt(invoke().env_remove("FULL_BUILD").output().unwrap(), 2)["reason"],
+            receipt(invoke().output().unwrap(), 2)["reason"],
             "pin files are absent"
         );
         lake_manifests(&f.host, &f.package);
@@ -1733,13 +1766,8 @@ mod controls {
         let conf = f.host.join(".config/mise/conf.d");
         fs::create_dir_all(&conf).unwrap();
         fs::write(conf.join("reg-interface.toml"), "pin").unwrap();
-        Fixture::assert_run(
-            invoke().env_remove("FULL_BUILD").output().unwrap(),
-            2,
-            "requires explicit FULL_BUILD=1",
-        );
-        assert!(f.host.join("verified").exists());
         let failure = receipt(invoke().output().unwrap(), 2);
+        assert!(f.host.join("verified").exists());
         assert!(failure["reason"]
             .as_str()
             .unwrap()
@@ -5553,7 +5581,7 @@ for line in sys.stdin:
         for test in [
             report_prepare,
             report_run,
-            ci_ensure,
+            ci_preparation_receipts,
             ci_dependencies,
             report_lake,
             report_run_snapshot,

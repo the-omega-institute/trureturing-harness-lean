@@ -58,76 +58,37 @@ pub(super) fn execute(
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
-#[cfg(verus_keep_ghost)]
-verus! {
-    spec fn shard_at(args: &[&[u8]], start: int) -> bool {
-        &&& args.len() == start + 7
-        &&& if start == 1 {
-            args@[0]@ == "tools/scripts/worktree/lean-cache-run.sh".spec_bytes()
-        } else {
-            &&& (start == 3 || (start == 5 && args@[2]@ == "--donor-repository".spec_bytes()))
-            &&& args@[1]@ == "with-cache-reader".spec_bytes()
-            &&& args@[start - 1]@ == "--".spec_bytes()
-        }
-        &&& args@[start]@ == "lake".spec_bytes()
-        &&& args@[start + 1]@ == "-d".spec_bytes()
-        &&& args@[start + 2]@ == "tools/lean-inspector-reg".spec_bytes()
-        &&& args@[start + 3]@ == "script".spec_bytes()
-        &&& args@[start + 4]@ == "run".spec_bytes()
-        &&& args@[start + 5]@ == "leanInspector/shardModuleReports".spec_bytes()
-    }
-}
-
-// The outer admission checks the DLL. The optional source from issued
-// launchers and the last (request) argument are opaque, even on Unix.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    result == if shell {
-        if shard_at(args, 1) { Some(1usize) } else { None }
-    } else if shard_at(args, 3) { Some(3usize) }
-        else if shard_at(args, 5) { Some(5usize) } else { None },
-    result matches Some(start) ==> start + 7 == args.len(),
+// The facets reader passes one opaque request path, including non-UTF-8
+// Unix names. Only its seven fixed words and the exact arity select Lake.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (args.len() == 8
+        && args@[0]@ == "tools/scripts/worktree/lean-cache-run.sh".spec_bytes()
+        && args@[1]@ == "lake".spec_bytes()
+        && args@[2]@ == "-d".spec_bytes()
+        && args@[3]@ == "tools/lean-inspector-reg".spec_bytes()
+        && args@[4]@ == "script".spec_bytes()
+        && args@[5]@ == "run".spec_bytes()
+        && args@[6]@ == "leanInspector/shardModuleReports".spec_bytes()),
 ))]
-fn shard_start(args: &[&[u8]], shell: bool) -> Option<usize> {
+fn shard_command(args: &[&[u8]]) -> bool {
     use crate::byte_match::same_bytes;
-    let start = match (shell, args.len()) {
-        (true, 8)
-            if same_bytes(
-                args[0],
-                "tools/scripts/worktree/lean-cache-run.sh".as_bytes(),
-            ) =>
-        {
-            1
-        }
-        (false, 10) => 3,
-        (false, 12) if same_bytes(args[2], "--donor-repository".as_bytes()) => 5,
-        _ => return None,
-    };
-    if !shell
-        && !(same_bytes(args[1], "with-cache-reader".as_bytes())
-            && same_bytes(args[start - 1], "--".as_bytes()))
-    {
-        return None;
-    }
-    if same_bytes(args[start], "lake".as_bytes())
-        && same_bytes(args[start + 1], "-d".as_bytes())
-        && same_bytes(args[start + 2], "tools/lean-inspector-reg".as_bytes())
-        && same_bytes(args[start + 3], "script".as_bytes())
-        && same_bytes(args[start + 4], "run".as_bytes())
+    args.len() == 8
         && same_bytes(
-            args[start + 5],
-            "leanInspector/shardModuleReports".as_bytes(),
+            args[0],
+            "tools/scripts/worktree/lean-cache-run.sh".as_bytes(),
         )
-    {
-        Some(start)
-    } else {
-        None
-    }
+        && same_bytes(args[1], "lake".as_bytes())
+        && same_bytes(args[2], "-d".as_bytes())
+        && same_bytes(args[3], "tools/lean-inspector-reg".as_bytes())
+        && same_bytes(args[4], "script".as_bytes())
+        && same_bytes(args[5], "run".as_bytes())
+        && same_bytes(args[6], "leanInspector/shardModuleReports".as_bytes())
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) fn shard_reader(args: &[OsString], shell: bool) -> Option<&[OsString]> {
+pub(super) fn shard_reader(args: &[OsString]) -> Option<&[OsString]> {
     let words: Vec<_> = args.iter().map(|word| word.as_bytes()).collect();
-    Some(&args[shard_start(&words, shell)?..])
+    shard_command(&words).then(|| &args[1..])
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -162,44 +123,30 @@ fn run(root: &Path, argv: &[OsString]) -> Result<u8> {
 #[test]
 fn recognizes_only_the_bound_shard_commands() {
     use std::os::unix::ffi::OsStringExt;
-    for (shell, source) in [(false, false), (false, true), (true, false)] {
-        let mut args = vec![OsString::from("reader.dll"), "with-cache-reader".into()];
-        if source {
-            args.extend(["--donor-repository".into(), OsString::from_vec(vec![0xff])]);
-        }
-        args.push("--".into());
-        if shell {
-            args = vec!["tools/scripts/worktree/lean-cache-run.sh".into()];
-        }
-        let start = args.len();
-        args.extend([
-            "lake".into(),
-            "-d".into(),
-            "tools/lean-inspector-reg".into(),
-            "script".into(),
-            "run".into(),
-            "leanInspector/shardModuleReports".into(),
-            OsString::from_vec(vec![0xfe]),
-        ]);
-        assert!(shard_reader(&args, !shell).is_none());
-        for i in 0..args.len() {
-            let opaque = (!shell && i == 0) || (source && i == 3) || i == args.len() - 1;
-            for word in [OsString::new(), "--".into(), OsString::from_vec(vec![0xff])] {
-                let mut changed = args.clone();
-                changed[i] = word;
-                if opaque || changed[i] == args[i] {
-                    let command = shard_reader(&changed, shell).unwrap();
-                    assert!(std::ptr::eq(command, &changed[start..]));
-                } else {
-                    assert_eq!(shard_reader(&changed, shell), None);
-                }
+    let args = [
+        "tools/scripts/worktree/lean-cache-run.sh",
+        "lake",
+        "-d",
+        "tools/lean-inspector-reg",
+        "script",
+        "run",
+        "leanInspector/shardModuleReports",
+        "request",
+    ]
+    .map(OsString::from);
+    for i in 0..args.len() {
+        for word in [OsString::new(), "--".into(), OsString::from_vec(vec![0xfe])] {
+            let mut changed = args.clone();
+            changed[i] = word;
+            if i == args.len() - 1 {
+                assert!(std::ptr::eq(shard_reader(&changed).unwrap(), &changed[1..]));
+            } else {
+                assert_eq!(shard_reader(&changed), None);
             }
-            let mut shortened = args.clone();
-            shortened.remove(i);
-            assert_eq!(shard_reader(&shortened, shell), None);
-            let mut longer = args.clone();
-            longer.insert(i, "extra".into());
-            assert_eq!(shard_reader(&longer, shell), None);
         }
     }
+    assert_eq!(shard_reader(&args[..7]), None);
+    let mut longer = args.to_vec();
+    longer.push("extra".into());
+    assert_eq!(shard_reader(&longer), None);
 }

@@ -3,6 +3,7 @@
 // Build the publisher's handlers directly. No generic launcher or worker workspace.
 #[path = "../../compiled-judge-runtime/src/archives.rs"]
 mod archives;
+mod bindings;
 #[path = "../../compiled-judge-runtime/src/composition.rs"]
 mod composition;
 #[path = "../../compiled-judge-runtime/src/frontier.rs"]
@@ -19,10 +20,10 @@ mod inspector_origin;
 mod inspector_rows;
 #[path = "../../compiled-judge-runtime/src/lane_distribution.rs"]
 mod lane_distribution;
+mod observation;
 #[cfg(verus_keep_ghost)]
 mod package;
 // The shared policy also defines workspace-only routes.
-mod bindings;
 #[allow(dead_code)]
 #[path = "../../compiled-judge-runtime/src/policy.rs"]
 mod policy;
@@ -56,10 +57,11 @@ fn main() -> std::process::ExitCode {
         Version,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 8] = [
+    let entries: [(&[u8], Entry); 9] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
+        (b"report-observation-retry", Entry::Run(observation::run)),
         (b"report-fact-inputs", Entry::Run(inputs::run)),
         (b"report-assigned-facts", Entry::Run(inputs::assigned)),
         (b"report-frontiers", Entry::Run(frontier::run)),

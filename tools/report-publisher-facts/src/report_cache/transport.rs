@@ -1,0 +1,461 @@
+#![cfg(not(verus_keep_ghost))]
+//! HTTP boundary for the Report cache. Blob requests carry no GitHub headers.
+use super::{redirect_get, retry_ms, Phase};
+use serde_json::{json, Value};
+use std::{
+    env, fmt,
+    io::{self, Read},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+use ureq::{
+    http::{Response, Uri},
+    Agent, Body, SendBody,
+};
+
+#[derive(Clone, Debug)]
+pub(super) struct Failure {
+    pub status: Option<u16>,
+    interrupted: bool,
+    delay: Option<u64>,
+    exhausted: bool,
+    category: &'static str,
+}
+impl Failure {
+    #[cfg(test)]
+    pub(super) fn http(status: u16) -> Self {
+        Self {
+            status: Some(status),
+            ..Self::invalid("service error")
+        }
+    }
+    pub(super) fn invalid(category: &'static str) -> Self {
+        Self {
+            status: None,
+            interrupted: false,
+            delay: None,
+            exhausted: false,
+            category,
+        }
+    }
+    pub(super) fn inventory_error(&self, page: u64) {
+        let quota = if self.exhausted {
+            ", x-ratelimit-remaining=0"
+        } else {
+            ""
+        };
+        let backoff = if self.delay.is_some() {
+            ", retry-after present"
+        } else {
+            ""
+        };
+        println!("Report cache protected inventory page {page}{quota}{backoff} failed: {self}");
+    }
+    fn interrupted() -> Self {
+        Self {
+            interrupted: true,
+            ..Self::invalid("fetch failed")
+        }
+    }
+}
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(code) = self.status {
+            write!(f, "HTTP {code}")
+        } else {
+            f.write_str(self.category)
+        }
+    }
+}
+impl std::error::Error for Failure {}
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        use io::ErrorKind::*;
+        match e.kind() {
+            BrokenPipe | ConnectionReset | TimedOut | UnexpectedEof | ConnectionAborted => {
+                Self::interrupted()
+            }
+            _ => Self::invalid("cache I/O failed"),
+        }
+    }
+}
+pub(super) type Result<T> = std::result::Result<T, Failure>;
+
+fn retry_after(value: &str, now: SystemTime) -> Option<u64> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(
+            value
+                .parse::<u64>()
+                .unwrap_or(u64::MAX)
+                .saturating_mul(1000),
+        );
+    }
+    let delta = httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(now)
+        .unwrap_or_default();
+    Some(delta.as_millis().try_into().unwrap_or(u64::MAX))
+}
+
+pub(super) trait Remote: Sync {
+    fn page(&self, prefix: &str, page: u64) -> Result<Value>;
+    fn rpc(&self, method: &'static str, args: Value) -> Result<Value>;
+    fn get(&self, url: &str) -> Result<Box<dyn Read>>;
+    fn put(&self, url: &str, size: u64, data: &mut dyn Read) -> Result<()>;
+    fn wait(&self, delay: u64) {
+        thread::sleep(Duration::from_millis(delay))
+    }
+}
+
+pub(super) fn retry<R: Remote, T>(
+    remote: &R,
+    phase: Phase,
+    mut operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    for attempt in 0..=4 {
+        let err = match operation() {
+            Ok(v) => return Ok(v),
+            Err(failure) => failure,
+        };
+        let Some(minimum) = retry_ms(
+            phase,
+            attempt,
+            err.status.unwrap_or(0),
+            err.interrupted,
+            err.delay,
+        ) else {
+            return Err(err);
+        };
+        let delay = minimum + fastrand::u64(0..1000);
+        println!(
+            "Report Actions Cache {phase} received {err}, retry {}/4 in {delay}ms",
+            attempt + 1
+        );
+        remote.wait(delay);
+    }
+    unreachable!("the last attempt always returns")
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Phase::Lookup => "lookup",
+            Phase::Reserve => "reserve",
+            Phase::Upload => "upload",
+            Phase::Finalize => "finalize",
+            Phase::Download => "download",
+        })
+    }
+}
+
+// Do not expose a signed URL through a parser, connection or status diagnostic.
+pub(super) fn https(raw: &str) -> Result<Uri> {
+    let invalid = Failure::invalid("Invalid cache transport URL");
+    let uri = raw.parse::<Uri>().map_err(|_| invalid.clone())?;
+    if uri.scheme_str() != Some("https")
+        || uri.host().is_none_or(str::is_empty)
+        || uri.authority().is_some_and(|v| v.as_str().contains('@'))
+    {
+        return Err(invalid);
+    }
+    Ok(uri)
+}
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn redirect_destination(current: &Uri, location: &str) -> Result<Uri> {
+    let invalid = |_| Failure::invalid("Invalid cache redirect");
+    let base = current.to_string();
+    let absolute = fluent_uri::Uri::parse(base.as_str()).map_err(invalid)?;
+    let destination = fluent_uri::UriRef::parse(location)
+        .map_err(invalid)?
+        .resolve_against(&absolute)
+        .map_err(|_| Failure::invalid("Invalid cache redirect"))?;
+    https(destination.strip_fragment().as_str())
+}
+
+// Keep one deadline across every hop. RPC and upload never enter this path.
+fn follow_get<T>(
+    mut uri: Uri,
+    mut authorized: bool,
+    mut issue: impl FnMut(Uri, bool, Duration) -> Result<Response<T>>,
+) -> Result<Response<T>> {
+    let start = Instant::now();
+    for followed in 0..=20 {
+        let remaining = REQUEST_TIMEOUT.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(Failure::interrupted());
+        }
+        let response = issue(uri.clone(), authorized, remaining)?;
+        if !response.status().is_redirection() {
+            return Ok(response);
+        }
+        let Some(location) = response.headers().get("location") else {
+            return Ok(response);
+        };
+        let dest = redirect_destination(
+            &uri,
+            location
+                .to_str()
+                .map_err(|_| Failure::invalid("Invalid cache redirect"))?,
+        )?;
+        let same = uri
+            .host()
+            .unwrap()
+            .eq_ignore_ascii_case(dest.host().unwrap())
+            && uri.port_u16().unwrap_or(443) == dest.port_u16().unwrap_or(443);
+        let Some(keep) = redirect_get(response.status().as_u16(), followed, authorized, same)
+        else {
+            return Ok(response);
+        };
+        authorized = keep;
+        uri = dest;
+    }
+    unreachable!("redirect_get limits each GET to twenty redirects")
+}
+
+fn checked<T>(response: Response<T>) -> Result<T> {
+    if !response.status().is_success() {
+        let delay = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| retry_after(h, SystemTime::now()));
+        return Err(Failure {
+            status: Some(response.status().as_u16()),
+            exhausted: response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .is_some_and(|v| v == "0"),
+            delay,
+            ..Failure::invalid("cache response failed")
+        });
+    }
+    Ok(response.into_body())
+}
+
+fn decoded(reply: Response<Body>) -> Result<Value> {
+    let mut bytes = Vec::new();
+    checked(reply)?.into_reader().read_to_end(&mut bytes)?;
+    serde_json::from_slice(&bytes).map_err(|_| Failure::invalid("invalid cache response"))
+}
+
+pub(super) struct Http {
+    agent: Agent,
+    requests: [AtomicUsize; 4],
+}
+impl Http {
+    pub(super) fn new() -> Self {
+        let agent = Agent::config_builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .build()
+            .new_agent();
+        Self {
+            agent,
+            requests: Default::default(),
+        }
+    }
+    fn read(&self, url: &str, inventory: bool) -> Result<Response<Body>> {
+        follow_get(https(url)?, inventory, |uri, authorized, remaining| {
+            let mut request = self
+                .agent
+                .get(uri)
+                .config()
+                .timeout_global(Some(remaining))
+                .build();
+            if inventory {
+                request = request.header("Accept", "application/vnd.github+json");
+            }
+            if authorized {
+                request = request.header("Authorization", auth("GH_TOKEN")?);
+            }
+            request.call().map_err(|_| Failure::interrupted())
+        })
+    }
+    pub(super) fn summary(&self) {
+        let [api, rpc, download, upload] = self.requests.each_ref().map(|n| n.load(Relaxed));
+        if api + rpc + download + upload > 0 {
+            println!(
+                "Report cache transport {}",
+                json!({"githubApi":api,"cacheRpc":rpc,
+            "blobDownload":download,"blobUpload":upload})
+            );
+        }
+    }
+}
+fn auth(name: &str) -> Result<String> {
+    let value =
+        env::var(name).map_err(|_| Failure::invalid("missing cache service credentials"))?;
+    Ok(format!("Bearer {value}"))
+}
+impl Remote for Http {
+    fn page(&self, prefix: &str, page: u64) -> Result<Value> {
+        // Prefixes have already passed the family and digest parser.
+        self.requests[0].fetch_add(1, Relaxed);
+        let url=format!("https://api.github.com/repos/the-omega-institute/trureturing/actions/caches?ref=refs%2Fheads%2Fdev&key={prefix}&per_page=100&sort=created_at&direction=desc&page={page}");
+        decoded(self.read(&url, true)?)
+    }
+    fn rpc(&self, method: &'static str, args: Value) -> Result<Value> {
+        let base = env::var("ACTIONS_RESULTS_URL")
+            .map_err(|_| Failure::invalid("missing cache service endpoint"))?;
+        let uri = https(&base)?;
+        let dest = format!(
+            "https://{}/twirp/github.actions.results.api.v1.CacheService/{method}",
+            uri.authority().unwrap()
+        );
+        self.requests[1].fetch_add(1, Relaxed);
+        decoded(
+            self.agent
+                .post(&dest)
+                .header("Authorization", auth("ACTIONS_RUNTIME_TOKEN")?)
+                .content_type("application/json")
+                .send(args.to_string().as_bytes())
+                .map_err(|_| Failure::interrupted())?,
+        )
+    }
+    fn get(&self, url: &str) -> Result<Box<dyn Read>> {
+        self.requests[2].fetch_add(1, Relaxed);
+        Ok(Box::new(checked(self.read(url, false)?)?.into_reader()))
+    }
+    fn put(&self, url: &str, size: u64, data: &mut dyn Read) -> Result<()> {
+        let uri = https(url)?;
+        self.requests[3].fetch_add(1, Relaxed);
+        checked(
+            self.agent
+                .put(uri)
+                .header("x-ms-blob-type", "BlockBlob")
+                .header("x-ms-version", "2023-11-03")
+                .header("x-ms-date", httpdate::fmt_http_date(SystemTime::now()))
+                .content_type("application/octet-stream")
+                .header("Content-Length", size.to_string())
+                .send(SendBody::from_reader(data))
+                .map_err(|_| Failure::interrupted())?,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn redirect(status: u16, location: &str) -> Response<&'static str> {
+        Response::builder()
+            .status(status)
+            .header("Location", location)
+            .body("")
+            .unwrap()
+    }
+    #[test]
+    fn signed_download_and_readback_retain_the_final_bytes_and_deadline() {
+        for status in [301, 302, 303, 307, 308] {
+            let start = https("https://blob.invalid/download?sig=first").unwrap();
+            let mut calls = Vec::new();
+            let mut deadline = REQUEST_TIMEOUT;
+            let response = follow_get(start, false, |uri, with_auth, remaining| {
+                assert!(!with_auth);
+                assert!(remaining <= deadline);
+                deadline = remaining;
+                calls.push(uri.to_string());
+                Ok(match calls.len() {
+                    1 => redirect(status, "https://cdn.invalid/dir/blob?sig=next%2Fvalue"),
+                    2 => redirect(status, "../file?sig=final%2Bvalue#section"),
+                    3 => Response::new("payload"),
+                    _ => panic!("unexpected GET"),
+                })
+            })
+            .unwrap();
+            assert_eq!(checked(response).unwrap(), "payload");
+            assert_eq!(
+                calls,
+                [
+                    "https://blob.invalid/download?sig=first",
+                    "https://cdn.invalid/dir/blob?sig=next%2Fvalue",
+                    "https://cdn.invalid/file?sig=final%2Bvalue"
+                ]
+            );
+        }
+    }
+    #[test]
+    fn inventory_authorization_cannot_return_after_an_origin_change() {
+        for next in ["//new.invalid/x", "https://api.invalid:444/x"] {
+            let mut auth = Vec::new();
+            let initial = https("https://api.invalid/a").unwrap();
+            let response = follow_get(initial, true, |_, allowed, _| {
+                auth.push(allowed);
+                Ok(match auth.len() {
+                    1 => redirect(302, "https://API.invalid:443/b"),
+                    2 => redirect(307, next),
+                    3 => redirect(301, "https://api.invalid/c"),
+                    4 => Response::new("data"),
+                    _ => panic!("unexpected GET"),
+                })
+            })
+            .unwrap();
+            assert_eq!(auth, [true, true, false, false]);
+            assert_eq!(checked(response).unwrap(), "data");
+        }
+    }
+    #[test]
+    fn unsafe_or_excessive_redirects_stop_before_the_next_request() {
+        let initial = https("https://blob.invalid/x").unwrap();
+        for target in [
+            "http://other.invalid/x",
+            "https://u:p@other.invalid/?sig=hidden",
+        ] {
+            let mut calls = 0;
+            let failure = follow_get(initial.clone(), false, |_, _, _| {
+                calls += 1;
+                Ok(redirect(307, target))
+            })
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            assert!(!failure.to_string().contains("hidden"));
+        }
+        let mut calls = 0;
+        let looped = follow_get(initial, false, |_, _, _| {
+            calls += 1;
+            Ok(redirect(302, "/loop"))
+        })
+        .unwrap();
+        assert_eq!(calls, 21);
+        assert_eq!(checked(looped).unwrap_err().status, Some(302));
+        // The upload and RPC paths check the initial response directly.
+        assert_eq!(
+            checked(redirect(307, "/write")).unwrap_err().status,
+            Some(307)
+        );
+        assert_eq!(Http::new().agent.config().max_redirects(), 0);
+    }
+    #[test]
+    fn delay_seconds_and_dates() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(600);
+        assert_eq!(retry_after("0", now), Some(0));
+        assert_eq!(retry_after("120", now), Some(120_000));
+        assert_eq!(retry_after("121", now), Some(121_000));
+        assert_eq!(
+            retry_after("Thu, 01 Jan 1970 00:10:05 GMT", now),
+            Some(5000)
+        );
+        assert_eq!(retry_after("Thu, 01 Jan 1970 00:00:05 GMT", now), Some(0));
+        assert_eq!(retry_after("invalid", now), None);
+    }
+    #[test]
+    fn rejects_non_https_and_local_credentials_without_logging_query() {
+        for input in [
+            "http://cache.invalid/w?sig=private",
+            "https://name@cache.invalid/?sig=private",
+            "https://a:b@cache.invalid",
+            "/relative",
+        ] {
+            assert_eq!(
+                https(input).unwrap_err().to_string(),
+                "Invalid cache transport URL"
+            );
+        }
+        assert!(https("https://cache.invalid/blob?sig=private").is_ok());
+    }
+}

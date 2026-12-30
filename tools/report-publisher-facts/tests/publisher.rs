@@ -163,6 +163,7 @@ mod cases {
         // The protected action checks the words independently for each phase.
         for name in [
             "report-publisher-bindings",
+            "report-cache",
             "report-merge-catalog",
             "report-discover-units",
             "report-select-units",
@@ -211,6 +212,26 @@ mod cases {
         ] {
             assert!(words.split_whitespace().any(|s| s == name), "{name}");
         }
+        let work = tempfile::tempdir().unwrap();
+        let request = work.path().join("empty.json");
+        let output = work.path().join("out");
+        fs::write(&request, "[]").unwrap();
+        let cache = |op: &str| {
+            invoke(
+                install,
+                "report-cache",
+                json!([op, request, output]).to_string().as_bytes(),
+            )
+        };
+        let denied = cache("put-unit");
+        assert_eq!(denied.status.code(), Some(1));
+        assert!(denied.stdout.is_empty() && !output.exists());
+        assert!(String::from_utf8(denied.stderr)
+            .unwrap()
+            .contains("protected report publisher"));
+        let empty = cache("get-unit");
+        assert!(empty.status.success() && empty.stderr.is_empty());
+        assert_eq!(fs::read(output.join("hits.json")).unwrap(), b"{}");
         publisher_bindings(install, &words);
         observation_retry(install);
         let version = invoke(install, "--version", b"");

@@ -20,9 +20,13 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 serde_json = "1"
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 flate2 = "1"
+fastrand = "2"
+httpdate = "1"
+fluent-uri = "0.4"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 tar = { version = "0.4", default-features = false }
 unicode-general-category = "1.1.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2", "bzip2", "lzma", "zstd"] }

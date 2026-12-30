@@ -1,7 +1,8 @@
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_keep_ghost)]
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result <==> (source && clean && mathlib && (lane.is_none() || lane.unwrap() < lanes)),
@@ -22,33 +23,191 @@ fn publication_inputs(
         }
 }
 
-pub enum PublishedReport {
-    Restore,
-    Candidate,
-    Skip,
+// The caller decodes rows in module-name order. Each published target
+// supplies its key, physical shard and (for combined indexes) Report flag.
+type IndexRow = (Option<String>, Option<(String, String, bool)>);
+
+struct ReportIndex {
+    order: Vec<String>,
+    groups: HashMap<String, Vec<String>>,
+    candidates: Vec<String>,
+    reasons: BTreeMap<String, &'static str>,
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == PublishedReport::Restore) <==> (current && (separate || reports) && matching),
-    (result == PublishedReport::Candidate) <==> (current && separate && !matching && capture),
-    (result == PublishedReport::Skip) <==> (!current || (!separate && !reports)
-        || (!matching && (!separate || !capture))),
+#[cfg(verus_keep_ghost)]
+verus! {
+    struct IndexView {
+        order: Seq<String>,
+        groups: Map<String, Seq<String>>,
+        candidates: Seq<String>,
+        reasons: Map<String, &'static str>,
+    }
+
+    impl ReportIndex {
+        spec fn view(&self) -> IndexView {
+            IndexView {
+                order: self.order@,
+                groups: self.groups@.map_values(|members: Vec<String>| members@),
+                candidates: self.candidates@,
+                reasons: self.reasons@,
+            }
+        }
+
+        spec fn ordered(&self) -> bool {
+            self.order@.no_duplicates() && self.order@.to_set() == self.groups@.dom()
+        }
+    }
+
+    spec fn select_row(before: IndexView, name: String, row: IndexRow, separate: bool, capture: bool)
+        -> IndexView
+    {
+        let available = row.0.is_some() && row.0.unwrap()@.len() > 0;
+        let hit = row.1.is_some() && available && (separate || row.1.unwrap().2)
+            && row.0.unwrap()@ == row.1.unwrap().0@;
+        let candidate = row.1.is_some() && available && separate && capture
+            && row.0.unwrap()@ != row.1.unwrap().0@;
+        // Only a hit or an explicit projection can consult this owner.
+        let owner = row.1.unwrap().1;
+        let known = before.groups.contains_key(owner);
+        let members = if known { before.groups[owner] } else { Seq::empty() };
+        IndexView {
+            order: if (hit || candidate) && !known { before.order.push(owner) } else { before.order },
+            groups: if hit || candidate { before.groups.insert(owner, members.push(name)) }
+                else { before.groups },
+            candidates: if candidate { before.candidates.push(name) } else { before.candidates },
+            reasons: if row.1.is_none() {
+                before.reasons.insert(name, "published-target-unavailable")
+            } else if !available || (!separate && !row.1.unwrap().2) {
+                before.reasons.insert(name, "missing-key")
+            } else if !hit {
+                before.reasons.insert(name, "report-key-mismatch")
+            } else { before.reasons },
+        }
+    }
+
+    spec fn selected(rows: Seq<(String, IndexRow)>, end: nat, separate: bool, capture: bool)
+        -> IndexView
+        decreases end
+    {
+        if end == 0 {
+            IndexView { order: Seq::empty(), groups: Map::empty(),
+                candidates: Seq::empty(), reasons: Map::empty() }
+        } else {
+            let i = end - 1;
+            select_row(selected(rows, i as nat, separate, capture), rows[i].0, rows[i].1, separate, capture)
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
+    requires obeys_cmp::<String>(), vstd::std_specs::hash::obeys_key_model::<String>(),
+    ensures plan.ordered(), plan.view() == selected(rows@, rows.len() as nat, separate, capture),
 ))]
-pub fn published_report(
-    current: bool,
-    separate: bool,
-    reports: bool,
-    matching: bool,
-    capture: bool,
-) -> PublishedReport {
-    if !current || (!separate && !reports) {
-        PublishedReport::Skip
-    } else if matching {
-        PublishedReport::Restore
-    } else if separate && capture {
-        PublishedReport::Candidate
-    } else {
-        PublishedReport::Skip
+fn report_plan(rows: Vec<(String, IndexRow)>, separate: bool, capture: bool) -> ReportIndex {
+    let mut plan = ReportIndex {
+        order: Vec::new(),
+        groups: HashMap::new(),
+        candidates: Vec::new(),
+        reasons: BTreeMap::new(),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(plan.view().groups =~= Map::empty());
+        assert(plan.order@.to_set() =~= plan.groups@.dom());
+    }
+    let mut inputs = rows.into_iter();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            plan.ordered(), obeys_cmp::<String>(), vstd::std_specs::hash::obeys_key_model::<String>(),
+            inputs@.1 == rows@, 0 <= inputs@.0 <= rows.len(),
+            plan.view() == selected(rows@, inputs@.0 as nat, separate, capture),
+        decreases rows.len() - inputs@.0,
+    ))]
+    loop {
+        let Some((name, row)) = inputs.next() else {
+            return plan;
+        };
+        plan.select(name, row, separate, capture);
+    }
+}
+
+impl ReportIndex {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires old(self).ordered(), obeys_cmp::<String>(), vstd::std_specs::hash::obeys_key_model::<String>(),
+        ensures self.ordered(), self.view() == select_row(old(self).view(), name, row, separate, capture),
+    ))]
+    fn select(&mut self, name: String, row: IndexRow, separate: bool, capture: bool) {
+        let Some((key, owner, reports)) = row.1 else {
+            self.reasons.insert(name, "published-target-unavailable");
+            return;
+        };
+        let current = match row.0 {
+            Some(value) if !value.as_str().is_empty() && (separate || reports) => value,
+            _ => {
+                self.reasons.insert(name, "missing-key");
+                return;
+            }
+        };
+        if current != key {
+            self.reasons.insert(name.clone(), "report-key-mismatch");
+            if !separate || !capture {
+                return;
+            }
+            self.candidates.push(name.clone());
+        }
+        // Take the bucket by value to prove the append without a mutable alias.
+        // Only its first selected member determines its download position.
+        let mut members = match self.groups.remove(&owner) {
+            Some(members) => members,
+            None => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    self.order@.lemma_push_to_set_commute(owner);
+                    assert(!self.order@.contains(owner));
+                }
+                self.order.push(owner.clone());
+                Vec::new()
+            }
+        };
+        members.push(name);
+        self.groups.insert(owner, members);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self.order@.to_set() =~= self.groups@.dom());
+            assert(self.view().groups =~= select_row(old(self).view(), name, row, separate, capture).groups);
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires self.ordered(), vstd::std_specs::hash::obeys_key_model::<String>(),
+        ensures
+            result.len() == self.order.len(),
+            forall|i: int| 0 <= i < result.len() ==> {
+                let pair = #[trigger] result@[i];
+                *pair.0 == self.order@[i] && *pair.1 == self.groups@[self.order@[i]]
+            },
+    ))]
+    fn ordered_groups(&self) -> Vec<(&String, &Vec<String>)> {
+        let mut groups: Vec<(&String, &Vec<String>)> = Vec::with_capacity(self.order.len());
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.ordered(), vstd::std_specs::hash::obeys_key_model::<String>(),
+                i <= self.order.len(), groups.len() == i,
+                forall|j: int| 0 <= j < i ==> {
+                    let pair = #[trigger] groups@[j];
+                    *pair.0 == self.order@[j] && *pair.1 == self.groups@[self.order@[j]]
+                },
+            decreases self.order.len() - i,
+        ))]
+        while i < self.order.len() {
+            let owner = &self.order[i];
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(self.order@.contains(*owner)); }
+            groups.push((owner, self.groups.get(owner).unwrap()));
+            i += 1;
+        }
+        groups
     }
 }
 
@@ -626,7 +785,6 @@ mod native {
     use std::io::{self, BufRead, Read, Write};
 
     type Candidate = (String, String, Value, Value, Value);
-    type Indexed = BTreeMap<String, (Option<String>, Option<(String, String, bool)>)>;
 
     fn release_version(version: &str) -> bool {
         let Some(version) = version.strip_prefix('v') else {
@@ -1231,39 +1389,58 @@ mod native {
     }
 
     fn published_reports(request: Value) -> Result<Value, Box<dyn Error>> {
-        use super::PublishedReport;
-        let (separate, capture, rows): (bool, bool, Indexed) = serde_json::from_value(request)?;
-        let mut reasons = BTreeMap::new();
-        let mut candidates = BTreeSet::new();
-        let mut groups = Vec::<(String, Vec<String>)>::new();
-        let mut positions = BTreeMap::new();
-        // Keep first-member shard order for bounded downloads and partial failures.
-        for (name, (current, published)) in rows {
-            let Some((key, owner, reports)) = published else {
-                reasons.insert(name, "published-target-unavailable");
-                continue;
-            };
-            let available = current.as_ref().is_some_and(|key| !key.is_empty());
-            let matching = current.as_ref() == Some(&key);
-            if !available || (!separate && !reports) {
-                reasons.insert(name.clone(), "missing-key");
-            } else if !matching {
-                reasons.insert(name.clone(), "report-key-mismatch");
-            }
-            match super::published_report(available, separate, reports, matching, capture) {
-                PublishedReport::Skip => continue,
-                PublishedReport::Candidate => {
-                    candidates.insert(name.clone());
-                }
-                PublishedReport::Restore => {}
-            }
-            let pos = positions.entry(owner.clone()).or_insert_with(|| {
-                groups.push((owner, Vec::new()));
-                groups.len() - 1
-            });
-            groups[*pos].1.push(name);
+        let (separate, capture, rows): (bool, bool, BTreeMap<String, super::IndexRow>) =
+            serde_json::from_value(request)?;
+        // Preserve the BTreeMap's module order across the decoding boundary.
+        let plan = super::report_plan(rows.into_iter().collect(), separate, capture);
+        let groups = plan.ordered_groups();
+        Ok(json!([groups, plan.candidates, plan.reasons]))
+    }
+
+    #[test]
+    fn first_selected_member_orders_report_shards() {
+        // Missing and mismatched rows cannot reserve a shard ahead of a hit.
+        let rows = json!({
+            "A": ["", ["", "B", true]],
+            "B": ["x", ["y", "B", true]],
+            "C": ["k", ["k", "Z", false]],
+            "D": ["é", ["e\u{301}", "C", true]],
+            "E": ["y", ["y", "B", true]],
+            "F": ["x", ["x", "Z", true]],
+            "G": [null, null],
+            "H": [null, ["k", "C", true]],
+        });
+        let mut reasons = json!({
+            "A": "missing-key", "B": "report-key-mismatch", "D": "report-key-mismatch",
+            "G": "published-target-unavailable", "H": "missing-key",
+        });
+        let select = |separate: bool, capture: bool| {
+            published_reports(json!([separate, capture, rows])).unwrap()
+        };
+        assert_eq!(
+            select(true, false),
+            json!([[["Z", ["C", "F"]], ["B", ["E"]]], [], reasons])
+        );
+        assert_eq!(
+            select(true, true),
+            json!([
+                [["B", ["B", "E"]], ["Z", ["C", "F"]], ["C", ["D"]]],
+                ["B", "D"],
+                reasons
+            ])
+        );
+        reasons["C"] = json!("missing-key");
+        for capture in [false, true] {
+            assert_eq!(
+                select(false, capture),
+                json!([[["B", ["E"]], ["Z", ["F"]]], [], reasons])
+            );
         }
-        Ok(json!([groups, candidates, reasons]))
+        assert!(published_reports(json!([true, false, {"A": [1, null]}])).is_err());
+        assert_eq!(
+            published_reports(json!([true, false, {}])).unwrap(),
+            json!([[], [], {}])
+        );
     }
 
     fn compiler_owners(request: Value) -> Result<Value, Box<dyn Error>> {

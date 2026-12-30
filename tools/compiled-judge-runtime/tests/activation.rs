@@ -1113,7 +1113,7 @@ mod controls {
     impl Fixture {
         fn worker() -> Self {
             let f = Self::report();
-            for name in ["dotnet", "python3"] {
+            for name in ["dotnet", "python3", "targets"] {
                 symlink(env::current_exe().unwrap(), f.bin.join(name)).unwrap();
             }
             fs::copy(
@@ -1132,6 +1132,15 @@ mod controls {
         fn launch(&self, tail: &[&str]) -> Command {
             let mut call = self.runtime();
             call.env("REPORT_CHILD", "1")
+                .env(
+                    "INPUT_OPERATION",
+                    if tail == FINAL {
+                        "finalize-lane"
+                    } else {
+                        "publish"
+                    },
+                )
+                .env("FULL_BUILD", "1")
                 .env("TRURETURING_REPORT_TARGETS", self.bin.join("targets"))
                 .args(["report-worker", "run", "report_progress.py"])
                 .args(tail);
@@ -1331,6 +1340,7 @@ mod controls {
                     .env("FAKE_PACKAGE", &b.package)
                     .env("TRURETURING_REPORT_TARGETS", b.bin.join("targets"))
                     .env("PATH", path)
+                    .env("INPUT_OPERATION", "publish")
                     .env("INNER_GIT", "1")
                     .env_remove("TEST_WRITER")
                     .output()
@@ -1429,13 +1439,17 @@ mod controls {
                 process::exit(0);
             }
         }
-        // Every non-shard invocation must reach the original process unchanged.
+        // A private reader miss must never invoke a system .NET host, even
+        // when the child explicitly sets the former forwarding variable.
         if env::var_os("CHECK_FORWARDING").is_some() {
             for case in [
                 "scope", "root", "dll", "producer", "prebuilt", "arity", "verb", "target",
             ] {
                 let mut original = Command::new("dotnet");
-                original.env("FORWARDED", case);
+                original.env(
+                    "TRURETURING_SHARD_READER_DOTNET",
+                    PathBuf::from(env::var_os("FAKE_BIN").unwrap()).join("dotnet"),
+                );
                 let mut args: Vec<_> = cmd.get_args().map(OsStr::to_os_string).collect();
                 match case {
                     "scope" => {
@@ -1460,9 +1474,8 @@ mod controls {
                     _ => unreachable!(),
                 }
                 let result = original.args(&args).output().unwrap();
-                assert_eq!(result.status.code(), Some(36), "{case}: {result:?}");
-                let echoed: Vec<String> = serde_json::from_slice(&result.stdout).unwrap();
-                assert_eq!(echoed.iter().map(OsStr::new).collect::<Vec<_>>(), args);
+                assert!(result.stdout.is_empty(), "{case}: {result:?}");
+                Fixture::assert_run(result, 1, "missing shard reader command");
             }
             process::exit(0);
         }
@@ -2225,24 +2238,12 @@ mod controls {
         let pin = root.join("lake-manifest.json");
         fs::remove_file(&pin).unwrap();
         Fixture::assert_run(invoke(), 2, "pin files are absent");
-        let targets = f.bin.join("targets");
-        symlink(env::current_exe().unwrap(), &targets).unwrap();
         fs::remove_file(f.bin.join("dotnet")).unwrap();
-        for (args, operation) in [(WORK, "publish"), (FINAL, "finalize-lane")] {
+        for args in [WORK, FINAL] {
             for mut child in [facet(args), launch(args)] {
-                Fixture::assert_run(
-                    child
-                        .env("NATIVE_LANE", "1")
-                        .env("INPUT_OPERATION", operation)
-                        .output()
-                        .unwrap(),
-                    2,
-                    "pin files are absent",
-                );
+                Fixture::assert_run(child.output().unwrap(), 2, "pin files are absent");
             }
         }
-        symlink(env::current_exe().unwrap(), f.bin.join("dotnet")).unwrap();
-        fs::remove_file(targets).unwrap();
         for (count, error) in [
             ("", "pin files are absent"),
             ("-1", "lean-cache-run: invalid GIT_CONFIG_COUNT"),
@@ -2753,7 +2754,7 @@ mod controls {
             }
             return;
         }
-        if name == "bash" || (name == "dotnet" && env::var_os("FORWARDED").is_some()) {
+        if name == "bash" {
             println!("{}", serde_json::to_string(args).unwrap());
             process::exit(36);
         }
@@ -2773,7 +2774,7 @@ mod controls {
             process::exit(39);
         }
         if name != "python3" {
-            assert!(matches!(name, "git" | "dotnet"));
+            assert_eq!(name, "git");
             assert_eq!(args, ["--version"]);
             if env::var_os("INNER_GIT").is_some() {
                 // The second checkout's Git is a distinct executable.
@@ -2817,28 +2818,13 @@ mod controls {
             return;
         }
         assert_eq!(path[1..], [bin.clone()]);
-        for (tool, key) in [
-            ("git", "TRURETURING_SHARD_READER_GIT"),
-            ("dotnet", "TRURETURING_SHARD_READER_DOTNET"),
-        ] {
-            if tool == "dotnet" && env::var_os("NATIVE_LANE").is_some() {
-                assert_eq!(env::var_os(key), None);
-                // Even an inherited external executable must not receive this request.
-                let miss = Command::new(tool).arg("--version").output().unwrap();
-                Fixture::assert_run(miss, 1, "missing shard reader command");
-            } else {
-                env_assert(key, bin.join(tool));
-            }
+        env_assert("TRURETURING_SHARD_READER_GIT", bin.join("git"));
+        assert!(env::var_os("TRURETURING_SHARD_READER_DOTNET").is_none());
+        for tool in ["git", "dotnet", "bash"] {
             assert_eq!(
                 fs::read_link(stage.join(tool)).unwrap(),
                 package.join(RUNTIME)
             );
-        }
-        if env::var_os("UNBOUND").is_some() {
-            assert!(!stage.join("python3").exists());
-            assert_eq!(env::var_os("TRURETURING_REPORT_WORKER_STAGE"), None);
-            assert_eq!(env::var_os("TRURETURING_REPORT_WORKER_PYTHON"), None);
-            return;
         }
         env_assert("TRURETURING_REPORT_WORKER_PYTHON", bin.join("python3"));
         env_assert("TRURETURING_REPORT_WORKER_STAGE", stage);
@@ -2874,11 +2860,11 @@ mod controls {
     }
 
     fn check_transport(root: &Path, package: &Path, stage: &Path) {
-        for tool in ["git", "dotnet"] {
-            let out = Command::new(tool).arg("--version").output().unwrap();
-            assert_eq!(out.stdout, format!("{tool}\n").as_bytes());
-            Fixture::assert_run(out, 0, "");
-        }
+        let out = Command::new("git").arg("--version").output().unwrap();
+        assert_eq!(out.stdout, b"git\n");
+        Fixture::assert_run(out, 0, "");
+        let miss = Command::new("dotnet").arg("--version").output().unwrap();
+        Fixture::assert_run(miss, 1, "missing shard reader command");
         let native = root.join("tools/lean-inspector/native.py");
         let native = native.to_str().unwrap();
         let stream = [
@@ -2993,20 +2979,15 @@ mod controls {
             143,
             "",
         );
+        // Missing bindings fail even if a system dotnet is present.
         let pin = f.host.join("Meta/tools-release.json");
         fs::write(&pin, "{}").unwrap();
-        let unbound = || {
-            f.launch(FINAL)
-                .env("UNBOUND", "1")
-                .env("TRURETURING_REPORT_WORKER_STAGE", "outer")
-                .env("TRURETURING_REPORT_WORKER_PYTHON", "outer")
-                .output()
-                .unwrap()
-        };
-        Fixture::assert_run(unbound(), 0, "");
+        f.refuse(&mut f.launch(FINAL), UNBOUND);
         fs::remove_file(pin).unwrap();
-        fs::remove_file(f.package.join(REPORT_COMPANION)).unwrap();
-        Fixture::assert_run(unbound(), 0, "");
+        let companion = f.package.join(REPORT_COMPANION);
+        fs::remove_file(&companion).unwrap();
+        f.refuse(&mut f.launch(FINAL), UNBOUND);
+        fs::copy(env::current_exe().unwrap(), companion).unwrap();
         let python = f.bin.join("python3");
         fs::remove_file(&python).unwrap();
         Fixture::assert_run(f.launch(WORK).output().unwrap(), 127, "Report worker");
@@ -3015,29 +2996,31 @@ mod controls {
         assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
         fs::remove_file(&python).unwrap();
         symlink(env::current_exe().unwrap(), python).unwrap();
-        Fixture::assert_run(unbound(), 0, "");
+        Fixture::assert_run(f.launch(WORK).output().unwrap(), 0, "");
     }
+
+    const UNBOUND: &str = "expected a bound Report publisher command";
 
     fn native_report_lanes() {
         let f = Fixture::worker();
         let proxy = f.bin.join("dotnet");
         let reader = f.bin.join("targets");
-        symlink(env::current_exe().unwrap(), &reader).unwrap();
         let lane = |args: &[&str], operation: &str| {
             let mut cmd = f.launch(args);
-            cmd.env("NATIVE_LANE", "1")
-                .env("INPUT_OPERATION", operation)
-                .env("FULL_BUILD", "1")
+            cmd.env("INPUT_OPERATION", operation)
                 .env("TRURETURING_SHARD_READER_DOTNET", f.bin.join("git"));
             cmd
         };
         for (args, operation) in [(WORK, "publish"), (FINAL, "finalize-lane")] {
             Fixture::assert_run(lane(args, operation).output().unwrap(), 0, "");
+            f.refuse(&mut lane(args, "coordinate"), UNBOUND);
+            f.refuse(lane(args, operation).env_remove("INPUT_OPERATION"), UNBOUND);
+            f.refuse(lane(args, operation).env_remove("FULL_BUILD"), UNBOUND);
         }
         fs::remove_file(&proxy).unwrap();
         for (args, operation) in [(WORK, "publish"), (FINAL, "finalize-lane")] {
             Fixture::assert_run(lane(args, operation).output().unwrap(), 0, "");
-            let refusal = "dotnet is required";
+            let refusal = UNBOUND;
             f.refuse(lane(args, operation).env_remove("FULL_BUILD"), refusal);
             f.refuse(
                 lane(args, operation).env_remove("TRURETURING_REPORT_TARGETS"),
@@ -3072,25 +3055,25 @@ mod controls {
         let script = f.host.parent().unwrap().join("report_progress.py");
         fs::rename(&script, script.with_extension("other")).unwrap();
         symlink(script.with_extension("other"), &script).unwrap();
-        f.refuse(&mut publish(), "dotnet is required");
+        f.refuse(&mut publish(), UNBOUND);
         fs::remove_file(&script).unwrap();
         fs::rename(script.with_extension("other"), &script).unwrap();
         let python = f.bin.join("python3");
         fs::remove_file(&python).unwrap();
-        f.refuse(&mut publish(), "dotnet is required");
+        Fixture::assert_run(publish().output().unwrap(), 127, "Report worker");
         symlink(env::current_exe().unwrap(), &python).unwrap();
         let issuer = f.host.join("Meta/tools-release.json");
         fs::write(&issuer, "{}").unwrap();
-        f.refuse(&mut publish(), "dotnet is required");
+        f.refuse(&mut publish(), UNBOUND);
         fs::remove_file(issuer).unwrap();
         let companion = f.package.join(REPORT_COMPANION);
         fs::remove_file(&companion).unwrap();
-        f.refuse(&mut publish(), "dotnet is required");
+        f.refuse(&mut publish(), UNBOUND);
         fs::copy(env::current_exe().unwrap(), &companion).unwrap();
         fs::remove_file(&reader).unwrap();
-        f.refuse(&mut publish(), "dotnet is required");
+        f.refuse(&mut publish(), UNBOUND);
         fs::write(&reader, "not executable").unwrap();
-        f.refuse(&mut publish(), "dotnet is required");
+        f.refuse(&mut publish(), UNBOUND);
         fs::remove_file(&reader).unwrap();
         symlink(env::current_exe().unwrap(), &reader).unwrap();
         let dll = f.package.join("managed/StrataLint.Lean.dll");
@@ -3137,9 +3120,8 @@ mod controls {
         f.refuse(&mut f.launch(WORK), "installation guard is busy");
         writer.unlock().unwrap();
         fs::remove_file(f.bin.join("dotnet")).unwrap();
-        f.refuse(&mut f.launch(WORK), "dotnet is required");
+        f.refuse(f.launch(WORK).env_remove("INPUT_OPERATION"), UNBOUND);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        symlink(env::current_exe().unwrap(), f.bin.join("dotnet")).unwrap();
         shared_snapshot(&f, || f.launch(WORK));
     }
 

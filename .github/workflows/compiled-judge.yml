@@ -1,10 +1,10 @@
 name: Compiled Lean judge
 on:
   pull_request:
-    paths: ['.github/workflows/compiled-judge.yml', 'tools/compiled-judge/**', 'tests/compiled_judge.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge.yml', 'tools/compiled-judge/**', 'tools/compiled-judge-runtime/src/byte_match.rs', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/compiled-judge.yml', 'tools/compiled-judge/**', 'tests/compiled_judge.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge.yml', 'tools/compiled-judge/**', 'tools/compiled-judge-runtime/src/byte_match.rs', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:
@@ -37,7 +37,6 @@ jobs:
           cargo +1.95.0 build --manifest-path "$manifest" --release --locked
           binary="$CARGO_TARGET_DIR/release/trureturing-compiled-judge"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked
-          python3 -I -B tests/compiled_judge.py "$binary"
           test "$("$binary" --version)" = 'trureturing-compiled-judge 0.1.0-alpha.1'
           cp "$binary" "$RUNNER_TEMP/trureturing-compiled-judge-$PLATFORM"
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
@@ -46,7 +45,7 @@ jobs:
           version: 2026.11.12
           install: false
           cache: false
-      - name: Verify the production stage transition
+      - name: Verify driver entry, budget and stage decisions
         if: matrix.platform != 'linux-aarch64'
         run: |
           set -euo pipefail

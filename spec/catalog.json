@@ -20,15 +20,16 @@
     {
       "id": "lean/compiled-judge",
       "title": "Compiled Lean judge and typed-capacity checks",
-      "behavior": "The trureturing host Make target, tools test suite and compiled-audit cache planner can use an independently released Rust command. It lists the same four Lake targets and runs the host build, guarded compiled judge and cross-process typed-capacity unittest in order.",
+      "behavior": "The host Make target runs the released Rust driver through the selected runtime. The driver builds the four Lake targets in order, runs the compiled judge and checks typed capacity across processes. Hosted cache selection reads the target list in its own package.",
       "acceptance": [
-        "The target listing matches the pinned host script byte for byte, and the command preserves the three stages' arguments, working directories, inherited streams, compute-wrapper selection and failure statuses.",
-        "Verus proves that the production transition preserves failures, advances one stage after each success and completes only after typed capacity succeeds.",
+        "The build receives the Reg tests, compiled judge, report Inspector and input discovery targets in that order. Preserve each stage's arguments, working directory, inherited streams, compute allowance and failure status.",
+        "Verus verifies argument admission, compute-wrapper selection, child status and the production transition. Stop at the first failure and complete only after typed capacity succeeds.",
         "The PR workflow exercises native binaries on Linux x86-64, Linux ARM64 and macOS ARM64. Those tested binaries form the PR prerelease."
       ],
       "requires": [],
       "evidence": [
-        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109"
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/1195"
       ]
     },
     {

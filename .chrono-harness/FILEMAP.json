@@ -837,31 +837,6 @@
       }
     },
     {
-      "path": "tests/compiled_judge.py",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/compiled-judge.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:compiled-judge-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/compiled-judge/src/main.rs",
-            "operation": "verify.compiled-judge-policy"
-          }
-        ]
-      }
-    },
-    {
       "path": "tests/fixtures/LICENSE",
       "owner": "host",
       "surface": "documentation",
@@ -2579,6 +2554,14 @@
       "cost": "unmeasured",
       "edges": [
         {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge/src/main.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-policy"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiled-judge-runtime-policy"
         },
@@ -2598,6 +2581,10 @@
       "verification": {
         "role": "program",
         "roots": [
+          {
+            "path": "tools/compiled-judge/src/main.rs",
+            "operation": "verify.compiled-judge-policy"
+          },
           {
             "path": "tools/compiled-judge-runtime/src/main.rs",
             "operation": "verify.compiled-judge-runtime-policy"
@@ -3770,6 +3757,31 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge/src/main.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiled-judge-policy"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/compiled-judge/src/main.rs",
+            "operation": "verify.compiled-judge-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/compiled-judge/tests/driver.rs",
+      "owner": "compiled-judge-policy",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiled-judge.yml"
         },
         {
           "kind": "test-execution",

@@ -1,5 +1,11 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+#[path = "../../compiled-judge-runtime/src/byte_match.rs"]
+mod byte_match;
 mod policy;
+
+#[cfg(verus_keep_ghost)]
+#[path = "../tests/driver.rs"]
+mod driver_tests;
 
 #[cfg(not(verus_keep_ghost))]
 const TARGETS: [&str; 4] = [
@@ -11,9 +17,8 @@ const TARGETS: [&str; 4] = [
 
 #[cfg(not(verus_keep_ghost))]
 mod driver {
-    use crate::policy::{advance, Stage, Transition};
-    use std::ffi::OsString;
-    use std::io::{self, Write};
+    use crate::policy::{self, advance, Entry, Stage, Transition};
+    use std::io;
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -21,44 +26,7 @@ mod driver {
 
     use super::TARGETS;
     const CAPACITY_ARGS: [&str; 5] = ["-B", "-m", "unittest", "test_typed_capacity", "-v"];
-    const USAGE: &str = "Usage: trureturing-compiled-judge --host-root ROOT [--print-lean-targets]\n       trureturing-compiled-judge --print-lean-targets\n       trureturing-compiled-judge --help | --version";
-
-    enum Options {
-        Run(PathBuf),
-        PrintTargets,
-        Help,
-        Version,
-    }
-
-    fn options(args: &[OsString]) -> Option<Options> {
-        match args {
-            [flag] if flag == "--help" => Some(Options::Help),
-            [flag] if flag == "--version" => Some(Options::Version),
-            [flag] if flag == "--print-lean-targets" => Some(Options::PrintTargets),
-            [flag, root] if flag == "--host-root" && valid_root_arg(root) => {
-                Some(Options::Run(PathBuf::from(root)))
-            }
-            [flag, root, print]
-                if flag == "--host-root"
-                    && valid_root_arg(root)
-                    && print == "--print-lean-targets" =>
-            {
-                Some(Options::PrintTargets)
-            }
-            [print, flag, root]
-                if print == "--print-lean-targets"
-                    && flag == "--host-root"
-                    && valid_root_arg(root) =>
-            {
-                Some(Options::PrintTargets)
-            }
-            _ => None,
-        }
-    }
-
-    fn valid_root_arg(root: &OsString) -> bool {
-        !root.is_empty() && !root.as_encoded_bytes().starts_with(b"--")
-    }
+    const USAGE: &str = "Usage: trureturing-compiled-judge --host-root ROOT\n       trureturing-compiled-judge --help | --version";
 
     fn diagnostic(subject: &str, error: io::Error) {
         eprintln!("trureturing-compiled-judge: {subject}: {error}");
@@ -66,16 +34,12 @@ mod driver {
 
     fn status(command: &mut Command) -> u8 {
         match command.status() {
-            Ok(status) => status
-                .code()
-                .unwrap_or_else(|| status.signal().map_or(1, |signal| 128 + signal))
-                as u8,
+            Ok(status) => policy::child_status(
+                status.code().map(|code| code as u8),
+                status.signal().map(|signal| signal as u8),
+            ),
             Err(error) => {
-                let code = if error.kind() == io::ErrorKind::NotFound {
-                    127
-                } else {
-                    126
-                };
+                let code = policy::launch_failure(error.kind() == io::ErrorKind::NotFound);
                 diagnostic(&command.get_program().to_string_lossy(), error);
                 code
             }
@@ -161,10 +125,14 @@ mod driver {
                 return 1;
             }
         };
-        let charge_capacity = !env::var_os("STRATALINT_CI_COMPUTE_BUDGET")
-            .unwrap_or_default()
-            .is_empty()
-            && env::var_os("STRATALINT_CI_COMPUTE_ACTIVE").as_deref() != Some("1".as_ref());
+        let charge_capacity = policy::charge_capacity(
+            env::var_os("STRATALINT_CI_COMPUTE_BUDGET")
+                .unwrap_or_default()
+                .as_encoded_bytes(),
+            env::var_os("STRATALINT_CI_COMPUTE_ACTIVE")
+                .unwrap_or_default()
+                .as_encoded_bytes(),
+        );
         let mut stage = Stage::Build;
         loop {
             let status = run_stage(&stage, &root, &caller, charge_capacity);
@@ -178,22 +146,12 @@ mod driver {
 
     pub fn main() -> u8 {
         let args: Vec<_> = env::args_os().skip(1).collect();
-        match options(&args) {
-            Some(Options::Run(root)) => return run(root),
-            Some(Options::PrintTargets) => {
-                if let Err(error) = writeln!(io::stdout().lock(), "{}", TARGETS.join("\n")) {
-                    if error.kind() == io::ErrorKind::BrokenPipe {
-                        return 141;
-                    }
-                    diagnostic("print Lean targets", error);
-                    return 1;
-                }
-            }
-            Some(Options::Help) => println!("{USAGE}"),
-            Some(Options::Version) => {
-                println!("trureturing-compiled-judge {}", env!("CARGO_PKG_VERSION"))
-            }
-            None => {
+        let bytes: Vec<_> = args.iter().map(|arg| arg.as_encoded_bytes()).collect();
+        match policy::entry(&bytes) {
+            Entry::Run => return run(PathBuf::from(&args[1])),
+            Entry::Help => println!("{USAGE}"),
+            Entry::Version => println!("trureturing-compiled-judge {}", env!("CARGO_PKG_VERSION")),
+            Entry::Usage => {
                 eprintln!("{USAGE}");
                 return 2;
             }
@@ -205,39 +163,4 @@ mod driver {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
     driver::main().into()
-}
-
-// The command fixture and Rust suite exercise the same four host targets.
-#[cfg(any(test, verus_keep_ghost))]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn command_suite() -> &'static str {
-    include_str!("../../../tests/compiled_judge.py")
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn target_listing_matches_the_independent_command_fixture() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let mut child = Command::new("python3")
-            .args(["-I", "-B", "-c", "import sys; ns={'__name__': 'fixture'}; exec(sys.stdin.read(), ns); print(*ns['TARGETS'], sep='\\n')"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(super::command_suite().as_bytes())
-            .unwrap();
-        let result = child.wait_with_output().unwrap();
-        assert!(result.status.success());
-        assert_eq!(
-            String::from_utf8(result.stdout).unwrap(),
-            super::TARGETS.join("\n") + "\n"
-        );
-    }
 }

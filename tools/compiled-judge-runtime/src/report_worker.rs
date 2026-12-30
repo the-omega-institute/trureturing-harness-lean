@@ -629,16 +629,20 @@ mod native {
             return Err("expected a bound Report publisher command".into());
         }
         let Some(python) = executable(root, &path, "python3") else {
-            // Ignore inherited private stages even when no interpreter is usable.
-            let error = if path
-                .iter()
-                .any(|dir| !matches!(root.join(dir).join("python3").try_exists(), Ok(false)))
-            {
-                std::io::ErrorKind::PermissionDenied
-            } else {
-                std::io::ErrorKind::NotFound
-            };
-            return Ok(exec_error("Report worker", error.into()));
+            // Search only the filtered PATH. Like execvp, skip entries
+            // that cannot contain a program, including non-directories.
+            use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+            let error =
+                path.iter()
+                    .find_map(|dir| match fs::metadata(root.join(dir).join("python3")) {
+                        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => None,
+                        Err(e) => Some(e),
+                        Ok(_) => Some(PermissionDenied.into()),
+                    });
+            return Ok(exec_error(
+                "Report worker",
+                error.unwrap_or_else(|| NotFound.into()),
+            ));
         };
         for tool in ["git", "dotnet", "python3", "bash"] {
             symlink(exe, stage.path().join(tool))?;

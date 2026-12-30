@@ -2990,9 +2990,13 @@ mod controls {
         fs::copy(env::current_exe().unwrap(), companion).unwrap();
         let python = f.bin.join("python3");
         fs::remove_file(&python).unwrap();
-        Fixture::assert_run(f.launch(WORK).output().unwrap(), 127, "Report worker");
+        // PATH may include a regular file. Its ENOTDIR must not mask a
+        // missing interpreter or a real permission failure in a later entry.
+        let path = env::join_paths([f.bin.join("git"), f.bin.clone()]).unwrap();
+        let run = || f.launch(WORK).env("PATH", &path).output().unwrap();
+        Fixture::assert_run(run(), 127, "Report worker");
         fs::write(&python, "not executable").unwrap();
-        Fixture::assert_run(f.launch(WORK).output().unwrap(), 126, "Report worker");
+        Fixture::assert_run(run(), 126, "Report worker");
         assert_eq!(fs::read_dir(f.host.join(CACHE)).unwrap().count(), 1);
         fs::remove_file(&python).unwrap();
         symlink(env::current_exe().unwrap(), python).unwrap();

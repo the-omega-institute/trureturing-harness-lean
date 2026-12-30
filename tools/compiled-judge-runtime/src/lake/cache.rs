@@ -181,33 +181,50 @@ impl Inventory {
     }
 }
 
-// The receipt distinguishes unavailable source inventory from zero missing
-// products. Enumeration failures do not veto an otherwise usable checkout.
+#[cfg_attr(verus_keep_ghost, verus_spec(present => ensures
+    present <==> (regular && size > 0),
+))]
+fn product_present(regular: bool, size: u64) -> bool {
+    regular && size != 0
+}
+
+// No sources and an incomplete traversal both yield an unknown receipt.
+// A caller checking a successful fetch must distinguish the two.
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn inventory(lake: &Path) -> (Option<usize>, Vec<String>) {
-    fn scan(mathlib: &Path) -> io::Result<(Option<usize>, Vec<String>)> {
-        let build = mathlib.join(".lake/build/lib/lean");
-        let mut pending = std::collections::VecDeque::from([PathBuf::from("Mathlib")]);
-        let mut result = empty_inventory();
-        while let Some(dir) = pending.pop_front() {
-            for entry in fs::read_dir(mathlib.join(&dir))? {
-                let entry = entry?;
-                let relative = dir.join(entry.file_name());
-                if entry.path().is_dir() {
-                    pending.push_back(relative);
-                } else if entry.file_name().as_bytes().ends_with(b".lean") {
-                    let stem = relative.to_string_lossy();
-                    let stem = stem.strip_suffix(".lean").expect("source suffix");
-                    let built = build.join(format!("{stem}.olean")).is_file();
-                    result = result
-                        .observe(stem, built)
-                        .ok_or_else(|| io::Error::other("Mathlib missing count overflow"))?;
-                }
+    scan(lake, |_| {}).unwrap_or_default()
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn scan(lake: &Path, mut source: impl FnMut(PathBuf)) -> io::Result<(Option<usize>, Vec<String>)> {
+    let mathlib = lake.join("packages/mathlib");
+    if inspect(&mathlib.join("Mathlib"))?.is_none() {
+        return Ok((None, vec![]));
+    }
+    let build = mathlib.join(".lake/build/lib/lean");
+    let mut pending = std::collections::VecDeque::from([PathBuf::from("Mathlib")]);
+    let mut result = empty_inventory();
+    while let Some(dir) = pending.pop_front() {
+        for entry in fs::read_dir(mathlib.join(&dir))? {
+            let entry = entry?;
+            let relative = dir.join(entry.file_name());
+            if entry.path().metadata()?.is_dir() {
+                pending.push_back(relative);
+            } else if entry.file_name().as_bytes().ends_with(b".lean") {
+                let stem = relative.to_string_lossy();
+                let stem = stem.strip_suffix(".lean").expect("source suffix");
+                let built = build
+                    .join(format!("{stem}.olean"))
+                    .metadata()
+                    .is_ok_and(|m| product_present(m.is_file(), m.len()));
+                result = result
+                    .observe(stem, built)
+                    .ok_or_else(|| io::Error::other("Mathlib missing count overflow"))?;
+                source(relative);
             }
         }
-        Ok((result.missing, result.samples))
     }
-    scan(&lake.join("packages/mathlib")).unwrap_or_default()
+    Ok((result.missing, result.samples))
 }
 #[cfg(not(verus_keep_ghost))]
 const SCHEMA: &str = "stratalint-lean-cache-v2";
@@ -374,14 +391,29 @@ mod tests {
         assert_eq!(inventory(lake), (None, vec![]));
         fs::create_dir_all(mathlib.join("Mathlib/Nested"))?;
         assert_eq!(inventory(lake), (None, vec![]));
-        fs::write(mathlib.join("Mathlib/Nested/A.B.lean"), "")?;
+        fs::write(mathlib.join("Mathlib/Nested/A.B.lean"), "-- source")?;
         assert_eq!(
             inventory(lake),
             (Some(1), vec!["Mathlib/Nested/A.B".to_owned()])
         );
         let products = mathlib.join(".lake/build/lib/lean/Mathlib/Nested");
         fs::create_dir_all(&products)?;
-        fs::write(products.join("A.B.olean"), "")?;
+        let product = products.join("A.B.olean");
+        fs::write(&product, "")?;
+        assert_eq!(
+            inventory(lake),
+            (Some(1), vec!["Mathlib/Nested/A.B".to_owned()])
+        );
+        fs::remove_file(&product)?;
+        let target = products.join("old.olean");
+        symlink(&target, &product)?;
+        assert_eq!(inventory(lake).0, Some(1));
+        fs::write(&target, "")?;
+        assert_eq!(inventory(lake).0, Some(1));
+        fs::write(&target, "ready")?;
+        assert_eq!(inventory(lake), (Some(0), vec![]));
+        fs::remove_file(&product)?;
+        fs::write(&product, "ready")?;
         assert_eq!(inventory(lake), (Some(0), vec![]));
         // One source per depth makes traversal order independent of read_dir.
         let mut dir = PathBuf::from("Mathlib");
@@ -401,9 +433,11 @@ mod tests {
         let denied =
             fs::read_dir(&last).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
         let observed = inventory(lake);
+        let strict = scan(lake, |_| {});
         fs::set_permissions(&last, original)?;
         if denied {
             assert_eq!(observed, (None, vec![]));
+            assert_eq!(strict.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
         assert_eq!(inventory(lake), (Some(7), expected[..5].to_vec()));
         Ok(())

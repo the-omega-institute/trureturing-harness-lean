@@ -88,6 +88,7 @@ pub(super) fn produce(
     lake: &Path,
     expected: Option<&ci::Partition>,
     revision: &str,
+    inspect_products: impl FnOnce(&Path) -> Inventory,
     invoke: impl FnOnce() -> Result<Output>,
 ) -> std::result::Result<Inventory, (FetchFailure, String)> {
     use FetchFailure::*;
@@ -121,7 +122,7 @@ pub(super) fn produce(
             .after_fetch(lake)
             .map_err(|e| (Directory, e.to_string()))?;
     }
-    let result = inventory(lake);
+    let result = inspect_products(lake);
     publish(lake, revision, expected).map_err(|e| {
         (
             Publication,
@@ -165,7 +166,7 @@ impl Admission {
                 safe_to_continue: false,
             });
         }
-        produce(lake, None, &self.pins.mathlib, invoke).map_err(|(stage, reason)| {
+        produce(lake, None, &self.pins.mathlib, inventory, invoke).map_err(|(stage, reason)| {
             // A producer can create a directory even on failure. A competing
             // stamp or failed publication is never permission to use or erase it.
             let own_directory = match lake.symlink_metadata() {

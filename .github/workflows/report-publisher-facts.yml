@@ -25,6 +25,8 @@ on:
       - 'tools/compiled-judge-runtime/src/report_trace.rs'
       - 'tools/shared/scoped_install.rs'
       - 'compiler-cache/ModuleArtifactHashes.lean'
+      - 'compiler-cache/src/catalog_rate.rs'
+      - 'compiler-cache/src/operation_budget.rs'
       - 'tests/fixtures/LICENSE'
   push:
     branches: [dev]
@@ -52,6 +54,8 @@ on:
       - 'tools/compiled-judge-runtime/src/report_trace.rs'
       - 'tools/shared/scoped_install.rs'
       - 'compiler-cache/ModuleArtifactHashes.lean'
+      - 'compiler-cache/src/catalog_rate.rs'
+      - 'compiler-cache/src/operation_budget.rs'
       - 'tests/fixtures/LICENSE'
 permissions:
   contents: read

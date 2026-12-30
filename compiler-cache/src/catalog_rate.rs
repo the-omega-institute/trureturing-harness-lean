@@ -44,12 +44,15 @@ fn backoff(attempt: u8) -> u64 {
 ))]
 fn explicit_wait(after: u64, reset: u64) -> u64 {
     let longest = if after > reset { after } else { reset };
-    if longest == 0 { 1 } else { longest }
+    match longest {
+        0 => 1,
+        seconds => seconds,
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Action, backoff, decide, explicit_wait};
+    use super::{backoff, decide, explicit_wait};
     use std::cell::LazyCell;
     use std::collections::BTreeMap;
     use time::{Date, Month, OffsetDateTime};
@@ -195,9 +198,9 @@ pub(crate) mod runtime {
             reset.is_some(),
             status == 403 && message.to_ascii_lowercase().contains("rate limit"),
         ) {
-            Action::Ignore => return Ok(None),
-            Action::Backoff => return Ok(Some(backoff(attempt))),
-            Action::UseHeaders => {}
+            super::Action::Ignore => return Ok(None),
+            super::Action::Backoff => return Ok(Some(backoff(attempt))),
+            super::Action::UseHeaders => {}
         }
         let now = LazyCell::new(|| {
             header("date")

@@ -2,7 +2,11 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+mod addresses;
 mod blob;
+mod inventory;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use inventory::run as inventory;
 mod read;
 mod request;
 mod sdk;

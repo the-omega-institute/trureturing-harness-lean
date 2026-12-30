@@ -7,7 +7,6 @@ use super::{
 use crate::cache::Family;
 use lean_build_cache::transport::{compiler_lookup, matches_key};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     env, fs, io,
     path::Path,
@@ -27,7 +26,7 @@ impl Progress {
     }
 }
 
-fn publisher(env: &impl Fn(&str) -> String, event: &str) -> bool {
+pub(super) fn publisher(env: &impl Fn(&str) -> String, event: &str) -> bool {
     can_publish(super::Publisher {
         repository: env("GITHUB_REPOSITORY") == "the-omega-institute/trureturing",
         dev: env("GITHUB_REF") == "refs/heads/dev",
@@ -141,13 +140,9 @@ fn compiler_unit(
     if digest != sha.as_bytes() || bytes.to_string() != *size {
         return Err(invalid());
     }
-    let version = format!(
-        "{:x}",
-        Sha256::digest(format!("{}|zstd-without-long|1.0", sdk::MEMBER))
-    );
     let prefix = format!("{key}-retry-");
     let location = retry(remote, Phase::Lookup, || {
-        blob::lookup(remote, &key, &version, Some(&prefix))
+        blob::lookup(remote, &key, sdk::version(), Some(&prefix))
     })?;
     let Some(hit) = location.filter(|row| matches_key(key.as_bytes(), row.key.as_bytes(), true))
     else {

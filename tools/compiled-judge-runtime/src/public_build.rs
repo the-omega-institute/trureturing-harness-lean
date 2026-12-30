@@ -77,7 +77,7 @@ mod native {
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File};
     use std::io;
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
     use std::process::{Child, Command, ExitStatus, Stdio};
 
@@ -211,31 +211,6 @@ mod native {
             }
         }
         Ok(())
-    }
-
-    // Use the same private output exclusion as the Report writer. Never
-    // open the Git common directory or the shared tools installation.
-    fn writer(root: &Path) -> Result<File> {
-        let lake = root.join(".lake");
-        directories(root, Path::new(".lake"), false)?;
-        let home = env::home_dir().ok_or("missing home for Lake output guard")?;
-        let guards = home.join(".cache/stratalint-lean-cache-guards");
-        fs::create_dir_all(&guards)?;
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(crate::guard::path(&lake, &guards))?;
-        if !file.metadata()?.is_file() {
-            return Err("expected a regular Lake output guard".into());
-        }
-        file.try_lock()
-            .map_err(|e| format!("Lake output is busy or unavailable: {e}"))?;
-        for path in [".lake/build", ".lake/packages", "Reg/.lake"] {
-            directories(root, Path::new(path), false)?;
-        }
-        Ok(file)
     }
 
     #[test]
@@ -404,13 +379,14 @@ mod native {
         if !status.success() {
             return Err(format!("prepare Reg workspace: {status}").into());
         }
-        let writer = writer(root)?;
         let checkout = checkout_guard(root)?;
+        for path in [".lake", ".lake/build", ".lake/packages", "Reg/.lake"] {
+            directories(root, Path::new(path), false)?;
+        }
         let launch = |mut lake: Command| -> Result<u8> {
             if let Some(exit) = interrupt::signal_exit() {
                 return Ok(exit);
             }
-            inherit_guard(&mut lake, &writer);
             inherit_guard(&mut lake, &checkout);
             Ok(match spawn_group(&mut lake) {
                 Ok(child) => exit_status(wait(child)?),

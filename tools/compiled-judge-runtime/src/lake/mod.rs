@@ -41,12 +41,6 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-fn lake_guard_path(physical: &Path, guards: &Path) -> io::Result<PathBuf> {
-    fs::create_dir_all(guards)?;
-    Ok(guard::path(physical, guards))
-}
-
-#[cfg(not(verus_keep_ghost))]
 pub(super) fn dispatch(args: &[OsString], host: &str, reader: &str, producer: &str) -> Option<u8> {
     let root = PathBuf::from(env::var_os(host)?);
     let dll = env::var_os(producer)?;

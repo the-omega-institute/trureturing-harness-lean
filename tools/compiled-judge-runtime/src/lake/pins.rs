@@ -232,10 +232,7 @@ fn pin_read_error(path: &Path, error: io::Error) -> io::Error {
     if error.kind() == io::ErrorKind::PermissionDenied {
         io::Error::new(
             error.kind(),
-            format!(
-                "pin files are unreadable: {}",
-                admission::access_denied(path)
-            ),
+            format!("pin files are unreadable: {}", guard::access_denied(path)),
         )
     } else {
         error

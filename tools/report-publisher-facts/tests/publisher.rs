@@ -156,6 +156,7 @@ mod cases {
         let words = String::from_utf8(help.stdout).unwrap();
         // The protected action checks the words independently for each phase.
         for name in [
+            "report-publisher-bindings",
             "report-unit-row",
             "report-unit-writes",
             "report-backfill-units",
@@ -199,6 +200,7 @@ mod cases {
         ] {
             assert!(words.split_whitespace().any(|s| s == name), "{name}");
         }
+        publisher_bindings(install, &words);
         let version = invoke(install, "--version", b"");
         assert!(version.status.success() && version.stderr.is_empty());
         assert_eq!(
@@ -277,6 +279,197 @@ mod cases {
         assert_eq!(
             failed.stderr,
             b"report-archive-checks: unknown report archive operation\n"
+        );
+    }
+
+    fn publisher_bindings(install: &Path, help: &str) {
+        const COMMAND: &str = "report-publisher-bindings";
+        let check = |op: &str, commands: &[&str], published: bool, expected: Value| {
+            let request = json!([op, commands, published]);
+            assert_eq!(
+                lines(install, COMMAND, request.to_string().as_bytes()),
+                [expected],
+                "{request}"
+            );
+        };
+        let reply = |(set, clear): (&str, &str), compiler: bool, scribe: bool| {
+            json!({
+                "set": set.split_whitespace().collect::<Vec<_>>(),
+                "clear": clear.split_whitespace().collect::<Vec<_>>(),
+                "compiler": compiler, "scribe": scribe
+            })
+        };
+        let installed: Vec<_> = help.split_whitespace().collect();
+        let facts = "report-publication report-fact-inputs report-archive-checks report-shard \
+                     report-conflicts report-traces report-fingerprint report-source report-install \
+                     report-row report-hash-stream report-index report-owners report-projections";
+        let reuse = (
+            "UNIT_ROW UNIT_WRITES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE FINGERPRINT \
+             SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS WORKER_OWNER ASSIGNED_FACTS COMPOSER",
+            "BACKFILL_UNITS LANES OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WAVE READY_WAVE",
+        );
+        let without_repair = (
+            "UNIT_ROW PUBLICATION",
+            "UNIT_WRITES BACKFILL_UNITS LANES OWNER_LANES REPAIR FACT_INPUTS ARCHIVE SHARD CONFLICTS \
+             TRACE FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS PROJECTIONS \
+             DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS COMPOSER",
+        );
+        // Required words are in diagnostic order. The two reader snapshots are
+        // independent expectations for minimal and fully capable installations.
+        let cases = [
+            (
+                "coordinate",
+                format!("report-unit-row report-lanes report-owner-lanes {facts} report-dispatch \
+                         report-workers report-phase report-plan-job report-plan-source report-session \
+                         report-writer report-plan-artifact report-ready-wave report-group-reads"),
+                "report-paired-shard",
+                [true, true],
+                false,
+                (
+                    "UNIT_ROW LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
+                     FINGERPRINT SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS DISPATCH PHASE \
+                     PLAN SESSION READY_WAVE",
+                    "UNIT_WRITES BACKFILL_UNITS REPAIR PAIRED_SHARD WORKER_OWNER WAVE ASSIGNED_FACTS COMPOSER",
+                ),
+                (
+                    "UNIT_ROW LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
+                     FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS PROJECTIONS \
+                     DISPATCH PHASE PLAN SESSION READY_WAVE",
+                    "UNIT_WRITES BACKFILL_UNITS REPAIR WORKER_OWNER WAVE ASSIGNED_FACTS COMPOSER",
+                ),
+            ),
+            (
+                "publish",
+                format!("report-unit-row report-unit-writes report-lanes {facts} report-worker-owner \
+                         report-wave report-compose-facts"),
+                "report-paired-shard",
+                [false, false],
+                false,
+                (
+                    "UNIT_ROW UNIT_WRITES LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
+                     FINGERPRINT SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS WORKER_OWNER WAVE COMPOSER",
+                    "BACKFILL_UNITS OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION READY_WAVE ASSIGNED_FACTS",
+                ),
+                (
+                    "UNIT_ROW UNIT_WRITES LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
+                     FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS PROJECTIONS \
+                     WORKER_OWNER WAVE COMPOSER",
+                    "BACKFILL_UNITS OWNER_LANES REPAIR DISPATCH PHASE PLAN SESSION READY_WAVE ASSIGNED_FACTS",
+                ),
+            ),
+            (
+                "reuse",
+                format!("report-unit-row report-unit-writes {facts} report-worker-owner \
+                         report-assigned-facts report-compose-facts"),
+                "",
+                [false, false],
+                false,
+                reuse,
+                reuse,
+            ),
+            (
+                "backfill",
+                format!("report-unit-row report-backfill-units report-lanes report-owner-lanes {facts} \
+                         report-compose-facts"),
+                "report-paired-shard",
+                [true, false],
+                true,
+                (
+                    "UNIT_ROW BACKFILL_UNITS LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
+                     CONFLICTS TRACE FINGERPRINT SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS COMPOSER",
+                    "UNIT_WRITES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
+                ),
+                (
+                    "UNIT_ROW BACKFILL_UNITS LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
+                     CONFLICTS TRACE FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS \
+                     PROJECTIONS COMPOSER",
+                    "UNIT_WRITES REPAIR DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
+                ),
+            ),
+            (
+                "finalize-lane",
+                "report-unit-row report-publication".to_owned(),
+                "report-repair-missing report-repair-members",
+                [false, false],
+                false,
+                without_repair,
+                (
+                    "UNIT_ROW PUBLICATION REPAIR",
+                    "UNIT_WRITES BACKFILL_UNITS LANES OWNER_LANES FACT_INPUTS ARCHIVE SHARD CONFLICTS \
+                     TRACE FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS PROJECTIONS \
+                     DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS COMPOSER",
+                ),
+            ),
+        ];
+        for (op, required, optional, compiler, scribe, minimal, full) in cases {
+            let required: Vec<_> = required.split_whitespace().collect();
+            for (published, pin) in [(false, compiler[0]), (true, compiler[1])] {
+                check(op, &installed, published, reply(full, pin, scribe));
+                check(op, &required, published, reply(minimal, pin, scribe));
+            }
+            let mut selected = required.clone();
+            selected.extend(["report-unit-row", "report-paired-shard-old"]);
+            check(op, &selected, true, reply(minimal, compiler[1], scribe));
+            selected.extend(optional.split_whitespace());
+            selected.reverse();
+            check(op, &selected, false, reply(full, compiler[0], scribe));
+
+            for (i, &missing) in required.iter().enumerate() {
+                let lookalike = format!("{missing}-old");
+                let mut single = installed.clone();
+                single.retain(|&word| word != missing);
+                single.push(&lookalike);
+                check(op, &single, false, json!({"missing": missing}));
+                // Omit the entire suffix to distinguish the first failure from later ones.
+                check(op, &required[..i], true, json!({"missing": missing}));
+            }
+        }
+        for partial in [
+            ["report-repair-missing", "report-repair-members-old"],
+            ["report-repair-members", "report-repair-missing-old"],
+        ] {
+            check(
+                "finalize-lane",
+                &[
+                    "report-unit-row",
+                    "report-publication",
+                    partial[0],
+                    partial[1],
+                ],
+                false,
+                reply(without_repair, false, false),
+            );
+        }
+        for input in [
+            "",
+            "null",
+            r#"{"operation":"publish","commands":[],"published":false}"#,
+            r#"["restore",[],false]"#,
+            r#"["publish-old",[],false]"#,
+            r#"[null,[],false]"#,
+            r#"["publish",null,false]"#,
+            r#"["coordinate","report-unit-row",false]"#,
+            r#"["reuse",["report-unit-row",1],true]"#,
+            r#"["backfill",[],"true"]"#,
+            r#"["publish",[],0]"#,
+            r#"["coordinate",[]]"#,
+            r#"["coordinate",[],false,null]"#,
+            r#"["finalize-lane",[],false"#,
+            r#"["backfill",[],false]garbage"#,
+            r#"["publish",[],false] {}"#,
+            "[\"finalize-lane\",[\"report-unit-row\",\"report-publication\"],false]\n[\"reuse\",[],true]\n",
+        ] {
+            let bad = invoke(install, COMMAND, input.as_bytes());
+            assert_eq!(bad.status.code(), Some(1), "{input}: {bad:?}");
+            assert!(bad.stdout.is_empty(), "{input}: {bad:?}");
+        }
+        assert_eq!(
+            lines(
+                install,
+                COMMAND,
+                b"[\"finalize-lane\",[\"report-unit-row\",\"report-publication\"],false]\n"
+            ),
+            [reply(without_repair, false, false)]
         );
     }
 

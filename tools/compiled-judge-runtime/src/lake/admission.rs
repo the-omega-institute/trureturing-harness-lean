@@ -417,6 +417,7 @@ mod tests {
 
     #[test]
     fn inaccessible_writer_is_a_producer_error_and_releases_installation() -> Result<()> {
+        let _exclusive = super::super::TEST_CHILDREN.write().unwrap();
         let fixture = pins::tests::fixture()?;
         let root = fixture.path().canonicalize()?;
         fs::create_dir(root.join("Meta"))?;
@@ -447,6 +448,7 @@ mod tests {
 
     #[test]
     fn admission_holds_both_locks_until_the_call_finishes() -> Result<()> {
+        let _exclusive = super::super::TEST_CHILDREN.write().unwrap();
         let fixture = pins::tests::fixture()?;
         let root = fixture.path().canonicalize()?;
         let config = root.join("config");

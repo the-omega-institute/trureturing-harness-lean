@@ -1,0 +1,195 @@
+//! Choose the protected Report readers before the host starts the selected operation.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Coordinate,
+    Publish,
+    Reuse,
+    Backfill,
+    Finalize,
+}
+
+struct Readers {
+    worker: bool,
+    backfill: bool,
+    lanes: bool,
+    owners: bool,
+    repair: bool,
+    facts: bool,
+    paired: bool,
+    coordinator: bool,
+    wave: bool,
+    assigned: bool,
+    composer: bool,
+    compiler: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.worker <==> op == Operation::Publish || op == Operation::Reuse,
+    r.backfill <==> op == Operation::Backfill,
+    r.lanes <==> op == Operation::Coordinate || op == Operation::Publish || op == Operation::Backfill,
+    r.owners <==> op == Operation::Coordinate || op == Operation::Backfill,
+    r.repair <==> op == Operation::Finalize && missing && members,
+    r.facts <==> op != Operation::Finalize,
+    r.paired <==> paired && (op == Operation::Coordinate || op == Operation::Publish || op == Operation::Backfill),
+    r.coordinator <==> op == Operation::Coordinate,
+    r.wave <==> op == Operation::Publish,
+    r.assigned <==> op == Operation::Reuse,
+    r.composer <==> op == Operation::Publish || op == Operation::Reuse || op == Operation::Backfill,
+    r.compiler <==> op == Operation::Coordinate || (op == Operation::Backfill && !published),
+))]
+fn readers(op: Operation, published: bool, missing: bool, members: bool, paired: bool) -> Readers {
+    let coordinator = matches!(op, Operation::Coordinate);
+    let wave = matches!(op, Operation::Publish);
+    let assigned = matches!(op, Operation::Reuse);
+    let backfill = matches!(op, Operation::Backfill);
+    let finalize = matches!(op, Operation::Finalize);
+    let owners = coordinator || backfill;
+    let lanes = owners || wave;
+    Readers {
+        worker: wave || assigned,
+        backfill,
+        lanes,
+        owners,
+        repair: finalize && missing && members,
+        facts: !finalize,
+        paired: lanes && paired,
+        coordinator,
+        wave,
+        assigned,
+        composer: !finalize && !coordinator,
+        compiler: coordinator || (backfill && !published),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn advertised(words: Seq<&[u8]>, name: Seq<u8>) -> bool {
+        exists|j: int| 0 <= j < words.len() && (#[trigger] words[j])@ == name
+    }
+}
+
+// The first missing word is the diagnostic. A suffix or prefix never counts.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    match result {
+        Some(i) => i < required.len()
+            && (forall|k: int| 0 <= k < i ==> advertised(words@, (#[trigger] required@[k])@))
+            && !advertised(words@, required@[i as int]@),
+        None => forall|k: int| 0 <= k < required.len() ==> advertised(words@, (#[trigger] required@[k])@),
+    },
+))]
+fn first_missing(required: &[&[u8]], words: &[&[u8]]) -> Option<usize> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= required.len(),
+            forall|k: int| 0 <= k < i ==> advertised(words@, (#[trigger] required@[k])@),
+        decreases required.len() - i,
+    ))]
+    while i < required.len() {
+        let query = [required[i]];
+        let found = crate::selection::command(&query, words);
+        if found.is_none() {
+            return Some(i);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(words@[found.unwrap() as int]@ == required@[i as int]@);
+            assert(advertised(words@, required@[i as int]@));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{json, Value};
+    use std::io;
+    let (name, commands, published): (String, Vec<String>, bool) =
+        serde_json::from_reader(io::stdin().lock())?;
+    let op = match name.as_str() {
+        "coordinate" => Operation::Coordinate,
+        "publish" => Operation::Publish,
+        "reuse" => Operation::Reuse,
+        "backfill" => Operation::Backfill,
+        "finalize-lane" => Operation::Finalize,
+        _ => return Err("unknown Report publisher operation".into()),
+    };
+    let words: Vec<_> = commands.iter().map(String::as_bytes).collect();
+    let has = |name: &str| first_missing(&[name.as_bytes()], &words).is_none();
+    let r = readers(
+        op,
+        published,
+        has("report-repair-missing"),
+        has("report-repair-members"),
+        has("report-paired-shard"),
+    );
+    let mut set = Vec::new();
+    let mut clear = Vec::new();
+    let mut required = Vec::new();
+    let mut bind = |key: &'static str, active: bool, names: &[&'static str]| {
+        if active {
+            set.push(key);
+            required.extend_from_slice(names);
+        } else {
+            clear.push(key);
+        }
+    };
+    // Preserve the action's order, including the order within a multi-command reader.
+    bind("UNIT_ROW", true, &["report-unit-row"]);
+    bind("UNIT_WRITES", r.worker, &["report-unit-writes"]);
+    bind("BACKFILL_UNITS", r.backfill, &["report-backfill-units"]);
+    bind("LANES", r.lanes, &["report-lanes"]);
+    bind("OWNER_LANES", r.owners, &["report-owner-lanes"]);
+    bind("PUBLICATION", true, &["report-publication"]);
+    bind("REPAIR", r.repair, &[]);
+    bind("FACT_INPUTS", r.facts, &["report-fact-inputs"]);
+    bind("ARCHIVE", r.facts, &["report-archive-checks"]);
+    bind("SHARD", r.facts, &["report-shard"]);
+    bind("CONFLICTS", r.facts, &["report-conflicts"]);
+    bind("TRACE", r.facts, &["report-traces"]);
+    bind("FINGERPRINT", r.facts, &["report-fingerprint"]);
+    bind("SOURCE", r.facts, &["report-source"]);
+    bind("INSTALL", r.facts, &["report-install"]);
+    bind("ROW", r.facts, &["report-row"]);
+    bind("PAIRED_SHARD", r.paired, &[]);
+    bind("HASH_STREAM", r.facts, &["report-hash-stream"]);
+    bind("INDEX", r.facts, &["report-index"]);
+    bind("OWNERS", r.facts, &["report-owners"]);
+    bind("PROJECTIONS", r.facts, &["report-projections"]);
+    bind(
+        "DISPATCH",
+        r.coordinator,
+        &["report-dispatch", "report-workers"],
+    );
+    bind("PHASE", r.coordinator, &["report-phase"]);
+    bind(
+        "PLAN",
+        r.coordinator,
+        &["report-plan-job", "report-plan-source"],
+    );
+    bind(
+        "SESSION",
+        r.coordinator,
+        &["report-session", "report-writer", "report-plan-artifact"],
+    );
+    bind("WORKER_OWNER", r.worker, &["report-worker-owner"]);
+    bind("WAVE", r.wave, &["report-wave"]);
+    bind(
+        "READY_WAVE",
+        r.coordinator,
+        &["report-ready-wave", "report-group-reads"],
+    );
+    bind("ASSIGNED_FACTS", r.assigned, &["report-assigned-facts"]);
+    bind("COMPOSER", r.composer, &["report-compose-facts"]);
+
+    let names: Vec<_> = required.iter().map(|s| s.as_bytes()).collect();
+    let reply: Value = match first_missing(&names, &words) {
+        Some(i) => json!({"missing": required[i]}),
+        None => json!({"set":set, "clear":clear, "compiler":r.compiler, "scribe":r.backfill}),
+    };
+    serde_json::to_writer(io::stdout().lock(), &reply)?;
+    Ok(())
+}

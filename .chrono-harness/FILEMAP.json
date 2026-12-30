@@ -2584,6 +2584,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/policy.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
         }
       ],
@@ -3428,20 +3432,12 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/report_worker.rs"
         }
       ],
       "verification": {
         "role": "program",
         "roots": [
-          {
-            "path": "tools/compiled-judge-runtime/src/main.rs",
-            "operation": "verify.compiled-judge-runtime-policy"
-          },
           {
             "path": "tools/compiled-judge-runtime/src/report_worker.rs",
             "operation": "verify.report-worker"

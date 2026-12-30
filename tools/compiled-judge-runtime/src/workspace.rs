@@ -95,9 +95,7 @@ pub(crate) mod native {
         "tools/lean-inspector-interface/.lake/package-overrides.json",
     ];
     pub(crate) const CACHE_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
-    pub(crate) const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     pub(crate) const ISSUER: &str = "Meta/tools-release.json";
-    pub(crate) const ARCHIVE_STAMP: &str = "tools/.release-sha256";
 
     pub(crate) fn kind(path: &Path) -> io::Result<Option<FileType>> {
         match fs::symlink_metadata(path) {
@@ -554,27 +552,6 @@ pub(crate) mod native {
             return Err(format!("expected a regular lock file at {}", path.display()).into());
         }
         Ok((cache, lock))
-    }
-
-    pub(crate) fn installed_archive(root: &Path) -> Result<()> {
-        let stamp = root.join(ARCHIVE_STAMP);
-        require_file(&stamp)?;
-        let pin: serde_json::Value = serde_json::from_reader(File::open(root.join(ISSUER))?)?;
-        let digest = pin["sha256"]
-            .as_str()
-            .filter(|digest| {
-                digest.len() == 64
-                    && digest
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
-            .ok_or("invalid SHA-256 in Meta/tools-release.json")?;
-        if fs::read_to_string(&stamp)?.trim() != digest {
-            return Err(
-                "the installed tools archive does not match Meta/tools-release.json".into(),
-            );
-        }
-        Ok(())
     }
 
     pub(crate) fn prepare_reg(

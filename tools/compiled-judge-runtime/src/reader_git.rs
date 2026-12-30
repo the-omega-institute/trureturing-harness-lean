@@ -1,4 +1,4 @@
-//! Git isolation for the package probe.
+//! Git isolation for the Lake reader.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -37,11 +37,10 @@ fn extend(index: u32) -> Option<u32> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[allow(unused_imports)]
-pub(crate) use native::{configure, reader_git};
+pub(crate) use native::configure;
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::workspace::native::{require_file, Result, GIT_ADAPTER};
+    use crate::workspace::native::Result;
     use std::{
         env, fs,
         os::unix::{ffi::OsStrExt, fs::PermissionsExt},
@@ -61,20 +60,6 @@ mod native {
     }
 
     // Resolve Git before adding the reader's private-index adapter.
-    #[allow(dead_code)]
-    pub(crate) fn reader_git(reader: &mut Command, root: &Path, directory: &Path) -> Result<()> {
-        let adapter = directory.join(GIT_ADAPTER);
-        require_file(&adapter)?;
-        if fs::metadata(&adapter)?.permissions().mode() & 0o111 == 0 {
-            return Err(format!(
-                "reader Git adapter is not executable: {}",
-                adapter.display()
-            )
-            .into());
-        }
-        configure(reader, root, adapter.parent().unwrap())
-    }
-
     pub(crate) fn configure(reader: &mut Command, root: &Path, directory: &Path) -> Result<()> {
         const READER_GIT: &str = "STRATALINT_LEAN_READER_GIT";
         let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());

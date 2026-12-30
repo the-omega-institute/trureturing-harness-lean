@@ -30,6 +30,10 @@ fn release_service() -> &'static str {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = "../src/lake/inputs.rs"]
+mod lake_inputs;
+
+#[cfg(not(verus_keep_ghost))]
 fn main() {
     controls::run();
 }
@@ -80,6 +84,10 @@ mod controls {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_package(Self::general_package)
+        }
+
+        fn with_package(install: fn(&Path)) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let host = root.join("host with spaces");
@@ -90,7 +98,7 @@ mod controls {
                 host.join("D5"),
                 host.join("Meta"),
                 host.join("custom mise/config"),
-                package.join("managed"),
+                package.clone(),
                 bin.clone(),
             ] {
                 fs::create_dir_all(directory).unwrap();
@@ -108,6 +116,31 @@ mod controls {
             for pin in ["reg-workspace", "reg-interface"] {
                 fs::write(host.join(format!("custom mise/config/{pin}.toml")), "pin").unwrap();
             }
+            install(&package);
+            let test = env::current_exe().unwrap();
+            for name in [
+                "git",
+                "mise",
+                "trureturing-reg-workspace",
+                DRIVER,
+                PLANNER,
+                "trureturing-frozen-refresh",
+                "make",
+                "trureturing-interface-inventory",
+                "trureturing-reg-manifest",
+            ] {
+                symlink(&test, bin.join(name)).unwrap();
+            }
+            Self {
+                _temp: temp,
+                host,
+                bin,
+                package,
+            }
+        }
+
+        fn general_package(package: &Path) {
+            fs::create_dir_all(package.join("managed")).unwrap();
             let measured = env::var_os("COMPILED_JUDGE_TEST_PAYLOAD").map(PathBuf::from);
             for name in [
                 "StrataLint.Lean.dll",
@@ -166,30 +199,39 @@ mod controls {
             } else {
                 fs::write(installed_manifest, FILES).unwrap();
             }
-            let test = env::current_exe().unwrap();
-            for name in [
-                "git",
-                "mise",
-                "trureturing-reg-workspace",
-                DRIVER,
-                PLANNER,
-                "trureturing-frozen-refresh",
-                "make",
-                "trureturing-interface-inventory",
-                "trureturing-reg-manifest",
-            ] {
-                symlink(&test, bin.join(name)).unwrap();
-            }
-            Self {
-                _temp: temp,
-                host,
-                bin,
-                package,
+        }
+
+        fn lake_package(package: &Path) {
+            let names = crate::lake_inputs::manifest(false);
+            if let Some(issued) = env::var_os("LAKE_TEST_PAYLOAD").map(PathBuf::from) {
+                assert!(!issued.join("managed").exists());
+                assert!(!issued.join("tools/scripts").exists());
+                assert_eq!(
+                    fs::read(issued.join("runtime-files.txt")).unwrap(),
+                    names.as_bytes()
+                );
+                for name in names.lines().chain(["runtime-files.txt", RUNTIME]) {
+                    let dst = package.join(name);
+                    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                    fs::copy(issued.join(name), dst).unwrap();
+                }
+            } else {
+                fs::write(package.join("runtime-files.txt"), &names).unwrap();
+                for name in names.lines() {
+                    let dst = package.join(name);
+                    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                    fs::write(dst, name).unwrap();
+                }
+                fs::copy(
+                    env!("CARGO_BIN_EXE_trureturing-compiled-judge-runtime"),
+                    package.join(RUNTIME),
+                )
+                .unwrap();
             }
         }
 
         fn judge() -> Self {
-            let f = Self::new();
+            let f = Self::with_package(Self::lake_package);
             let profile = f.host.join("Meta/lean-build-workspace");
             fs::create_dir(&profile).unwrap();
             fs::write(profile.join("mise.toml"), "planner pin").unwrap();
@@ -3651,13 +3693,7 @@ mod controls {
 
     fn cold_warm_clean() {
         let f = Fixture::judge();
-        fs::remove_dir_all(f.package.join("managed")).unwrap();
-        for name in FILES
-            .lines()
-            .filter(|p| p.ends_with(".cs") || p.ends_with(".sh") || p.ends_with(".py"))
-        {
-            fs::remove_file(f.package.join(name)).unwrap();
-        }
+        assert!(!f.package.join("managed").exists());
         fs::create_dir_all(f.host.join("tools/local")).unwrap();
         fs::write(f.host.join("tools/local/notes"), "unrelated").unwrap();
         symlink("notes", f.host.join("tools/local/reference")).unwrap();
@@ -3689,6 +3725,21 @@ mod controls {
         fs::remove_file(&exact).unwrap();
         Fixture::assert_run(f.invoke(), 0, "");
         assert!(exact.exists());
+        let manifest = fs::read_to_string(f.package.join("runtime-files.txt")).unwrap();
+        let mut installed = 0;
+        for name in manifest.lines() {
+            if name == "LICENSE" || name == crate::lake_inputs::MAIN {
+                assert!(!f.host.join(name).exists(), "{name}");
+            } else {
+                assert_eq!(
+                    fs::read(f.host.join(name)).unwrap(),
+                    fs::read(f.package.join(name)).unwrap(),
+                    "{name}"
+                );
+                installed += 1;
+            }
+        }
+        assert_eq!(installed, 145);
         for name in [
             PROBE,
             GIT_ADAPTER,
@@ -3756,6 +3807,33 @@ mod controls {
         );
         assert!(!f.host.join("tools").exists());
 
+        let list = f.package.join("runtime-files.txt");
+        let saved = f.package.join("saved");
+        fs::rename(&list, &saved).unwrap();
+        Fixture::assert_run(f.invoke(), 1, "runtime-files.txt");
+        symlink(&saved, &list).unwrap();
+        Fixture::assert_run(f.invoke(), 1, "runtime-files.txt");
+        fs::remove_file(&list).unwrap();
+        let names = fs::read_to_string(&saved).unwrap();
+        for wrong in [
+            names.trim_end().to_owned(),
+            names.replace(JUDGE_SOURCE, PROBE),
+            format!("{names}{JUDGE_SOURCE}\n"),
+        ] {
+            fs::write(&list, wrong).unwrap();
+            Fixture::assert_run(f.invoke(), 1, "package source manifest");
+        }
+        fs::rename(&saved, &list).unwrap();
+        let input = f.package.join(JUDGE_SOURCE);
+        fs::rename(&input, &saved).unwrap();
+        Fixture::assert_run(f.invoke(), 1, JUDGE_SOURCE);
+        symlink(&saved, &input).unwrap();
+        Fixture::assert_run(f.invoke(), 1, JUDGE_SOURCE);
+        fs::remove_file(&input).unwrap();
+        fs::rename(&saved, &input).unwrap();
+        assert!(!f.host.join("tools").exists());
+        assert!(!f.host.join("judge-order").exists());
+
         let owned = f.host.join(JUDGE_SOURCE);
         fs::create_dir_all(owned.parent().unwrap()).unwrap();
         fs::write(&owned, "user change").unwrap();
@@ -3791,7 +3869,14 @@ mod controls {
     fn frozen_entry() {
         let f = Fixture::judge();
         let profile = f.host.join("Meta/frozen-refresh");
-        let call = || f.runtime().arg("frozen-refresh").output().unwrap();
+        let general = f.host.parent().unwrap().join("frozen");
+        Fixture::general_package(&general);
+        let launch = || {
+            let mut cmd = f.launcher(&general.join(RUNTIME));
+            cmd.env("FAKE_PACKAGE", &general);
+            cmd
+        };
+        let call = || launch().arg("frozen-refresh").output().unwrap();
         for args in [
             &["other"][..],
             &["prepare-cache"],
@@ -3808,6 +3893,21 @@ mod controls {
             2,
             "--host-root",
         );
+        Fixture::assert_run(launch().output().unwrap(), 1, "package source manifest");
+        let selection = f.host.join("selection");
+        fs::write(&selection, r#"{"roots":[],"members":[]}"#).unwrap();
+        for args in [
+            &["frozen-refresh"][..],
+            &["restore-published-reports", "targets"],
+            &["restore-pr-reports", selection.to_str().unwrap()],
+        ] {
+            Fixture::assert_run(
+                f.runtime().args(args).output().unwrap(),
+                1,
+                "package source manifest",
+            );
+        }
+        assert!(!f.host.join("tools").exists());
         Fixture::assert_run(call(), 1, "mise.toml");
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "frozen pin").unwrap();
@@ -3827,7 +3927,7 @@ mod controls {
             .join("tools/StrataLint.Engine/packages.lock.json")
             .exists());
 
-        fs::copy(f.package.join(project), &project_path).unwrap();
+        fs::copy(general.join(project), &project_path).unwrap();
         let inode = fs::metadata(&project_path).unwrap().ino();
         for _ in 0..2 {
             Fixture::assert_run(call(), 17, "");

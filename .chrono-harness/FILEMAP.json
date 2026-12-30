@@ -2881,6 +2881,14 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/runtime.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/tests/activation.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/public_build.rs"
         },
         {

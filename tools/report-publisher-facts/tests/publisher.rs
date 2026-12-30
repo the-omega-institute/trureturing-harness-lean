@@ -157,6 +157,7 @@ mod cases {
         // The protected action checks the words independently for each phase.
         for name in [
             "report-publisher-bindings",
+            "report-observation-retry",
             "report-unit-row",
             "report-unit-writes",
             "report-backfill-units",
@@ -201,6 +202,7 @@ mod cases {
             assert!(words.split_whitespace().any(|s| s == name), "{name}");
         }
         publisher_bindings(install, &words);
+        observation_retry(install);
         let version = invoke(install, "--version", b"");
         assert!(version.status.success() && version.stderr.is_empty());
         assert_eq!(
@@ -471,6 +473,113 @@ mod cases {
             ),
             [reply(without_repair, false, false)]
         );
+    }
+
+    fn observation_retry(install: &Path) {
+        const COMMAND: &str = "report-observation-retry";
+        let check = |input: &str, expected: Value| {
+            assert_eq!(
+                lines(install, COMMAND, input.as_bytes()),
+                [expected],
+                "{input}"
+            );
+        };
+
+        // Read diagnostics join both fields. Quota takes priority even at the retry limit.
+        for input in [
+            r#"["read","HTTP 500","upstream hTtP 4290",0]"#,
+            r#"["read","gh: API rate limit exceeded for installation. (HTTP 403)","",5]"#,
+            r#"["read","SECONDARY","Rate Limit",1]"#,
+            r#"["reconcile",""," \t(HTTp 429)\r\n",0]"#,
+            r#"["reconcile","","gh: RATE LIMIT reached (http 403)  ",5]"#,
+        ] {
+            check(input, json!("quota"));
+        }
+        for (input, seconds) in [
+            (r#"["read","HTTP","408!",0]"#, 5),
+            (r#"["read","(http 500)","",1]"#, 10),
+            (r#"["read","","gh: Server Error (HTTP 502)",2]"#, 20),
+            (r#"["read","xHTTP 503 HTTP 5030","-HtTp 503:",3]"#, 40),
+            // A combining accent is not a word character in the host pattern.
+            (r#"["read","HTTP 504\u0301","",4]"#, 80),
+            (r#"["read","","HTTP 618:",0]"#, 5),
+            (r#"["read","GitHub connection interrupted","",2]"#, 20),
+        ] {
+            check(input, json!(["transient", seconds]));
+        }
+        for input in [
+            r#"["read","permission denied (HTTP 403)","HTTP 501",0]"#,
+            r#"["read","_HTTP 408 HTTP 500_ \u00e9HTTP 502","HTTP 503\u00e9 HTTP 5040 HTTP 618x",0]"#,
+            r#"["read","HTTP  502","HTTP\t500",1]"#,
+            r#"["read","GitHub connection interrupted","HTTP 618:",5]"#,
+            r#"["reconcile","API rate limit exceeded (HTTP 429)","",0]"#,
+            r#"["reconcile","rate limit","gh: Resource not accessible (HTTP 403)",0]"#,
+            r#"["reconcile","","gh: upstream API rate limit exceeded (HTTP 502)",0]"#,
+            r#"["reconcile","","GitHub connection interrupted (HTTP 618)",0]"#,
+            r#"["reconcile","","gh: HTTP 429",0]"#,
+            r#"["reconcile","","(HTTP 429) trailing text",0]"#,
+        ] {
+            check(input, json!("propagate"));
+        }
+
+        // A server reset changes this wait independently of the next fallback delay.
+        for (input, expected) in [
+            (r#"["quota",60,0,800,100]"#, [701_u64, 120]),
+            (r#"["quota",120,null,800,100]"#, [120, 240]),
+            (r#"["quota",240,1,800,100]"#, [240, 480]),
+            (r#"["quota",480,0,null,100]"#, [480, 900]),
+            (r#"["quota",900,0,150,100]"#, [51, 900]),
+            (r#"["quota",60,-9223372036854775808,800,100]"#, [60, 120]),
+            (r#"["quota",60,0,0,0]"#, [1, 120]),
+            (r#"["quota",120,0,-9223372036854775808,100]"#, [1, 240]),
+            (r#"["quota",240,0,800,18446744073709551615]"#, [1, 480]),
+            (
+                r#"["quota",900,0,9223372036854775807,0]"#,
+                [9223372036854775808, 900],
+            ),
+        ] {
+            check(input, json!(expected));
+        }
+
+        for (case, input) in [
+            "",
+            r#"["private-mode","private-error","private-stderr",0]"#,
+            r#"["read",null,"private-stderr",0]"#,
+            r#"["reconcile","private-error",false,0]"#,
+            r#"["read","private-error","private-stderr",-1]"#,
+            r#"["reconcile","private-error","private-stderr",6]"#,
+            r#"["read","private-error","private-stderr",1.0]"#,
+            r#"["read","private-error","private-stderr",0"#,
+            r#"["read","private-error","private-stderr"]"#,
+            r#"["read","private-error","private-stderr",0,"private-extra"]"#,
+            r#"["quota",61,null,null,123456789]"#,
+            r#"["quota",60,false,null,123456789]"#,
+            r#"["quota",60,9223372036854775808,null,123456789]"#,
+            r#"["quota",60,0,-9223372036854775809,123456789]"#,
+            r#"["quota",60,0,"private-reset",123456789]"#,
+            r#"["quota",60,0,123456789,-1]"#,
+            r#"["quota",60,null,null,18446744073709551616]"#,
+            r#"["quota",60,null,null,0,"private-extra"]"#,
+            r#"["read","private-error","private-stderr",0]
+               ["quota",60,null,null,0]"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bad = invoke(install, COMMAND, input.as_bytes());
+            assert_eq!(bad.status.code(), Some(1), "invalid request {case}");
+            assert!(bad.stdout.is_empty(), "partial response to request {case}");
+            let stderr = String::from_utf8_lossy(&bad.stderr).to_lowercase();
+            for marker in [
+                "private-",
+                "123456789",
+                "922337203685477",
+                "184467440737095",
+            ] {
+                assert!(!stderr.contains(marker), "input leaked for request {case}");
+            }
+        }
+        check("[\"quota\",60,null,null,100]\n", json!([60, 120]));
     }
 
     fn inherited_facts(install: &Path) {

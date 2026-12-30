@@ -1478,6 +1478,22 @@ mod controls {
                 if env::var_os("GET_OK").is_none() {
                     process::exit(27);
                 }
+                if env::var("GET_OK").as_deref() == Ok("lose-sources") {
+                    fs::rename(lake.join("packages/mathlib/Mathlib"), root.join("sources"))
+                        .unwrap();
+                } else if env::var("GET_OK").as_deref() == Ok("lose-one") {
+                    fs::rename(
+                        lake.join("packages/mathlib/Mathlib/One.lean"),
+                        root.join("saved.lean"),
+                    )
+                    .unwrap();
+                } else if env::var("GET_OK").as_deref() == Ok("repair") {
+                    fs::write(
+                        lake.join("packages/mathlib/.lake/build/lib/lean/Mathlib/One.olean"),
+                        "ready",
+                    )
+                    .unwrap();
+                }
                 return;
             }
             if env::var_os("NO_FETCH").is_some() {
@@ -1928,11 +1944,12 @@ mod controls {
         assert_eq!(second["status"], "present");
         assert!(out.is_empty());
         assert!(err.starts_with(b"COLD_BUILD_REFUSED"));
-        let (first, second, out, err) = check(full().env("GET_OK", "1").output().unwrap(), 0);
+        let (first, second, out, err) = check(full().env("GET_OK", "1").output().unwrap(), 2);
         assert_eq!(first["mathlib_missing_olean_files"], 1);
         assert_eq!(second["cold_build_consent"], true);
         assert_eq!(out, b"get\xff\n");
-        assert_eq!(err, b"error\xfe\n");
+        assert!(err.starts_with(b"error\xfe\n"));
+        assert!(String::from_utf8_lossy(&err).contains("Mathlib/One"));
         for signal in [libc::SIGTERM, libc::SIGINT] {
             let mut child = invoke()
                 .env("PAUSE_GET", "1")
@@ -2034,7 +2051,42 @@ mod controls {
             File::open(&f.host).unwrap().try_lock().unwrap();
             assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
         }
-        fs::write(products.join("One.olean"), "ready").unwrap();
+        assert_eq!(fs::read_to_string(f.host.join("gets")).unwrap(), "sfssss");
+        fs::remove_file(f.host.join("gets")).unwrap();
+        // A matching trace can make Lake skip a broken product and still exit zero.
+        let one = products.join("One.olean");
+        let trace = products.join("One.trace");
+        fs::write(&trace, "keep").unwrap();
+        fs::write(&one, "").unwrap();
+        let (first, _, out, err) = check(invoke().env("GET_OK", "1").output().unwrap(), 2);
+        assert_eq!(first["mathlib_missing_olean_files"], 1);
+        assert_eq!(
+            first["mathlib_missing_olean_samples"],
+            serde_json::json!(["Mathlib/One"])
+        );
+        assert_eq!(out, b"get\xff\n");
+        assert!(err.starts_with(b"error\xfe\n"));
+        assert!(String::from_utf8_lossy(&err).contains("Mathlib/One"));
+        assert_eq!(fs::metadata(&one).unwrap().len(), 0);
+        let (_, _, _, err) = check(invoke().env("GET_OK", "lose-sources").output().unwrap(), 2);
+        assert!(String::from_utf8_lossy(&err).contains("inventory unavailable"));
+        fs::rename(f.host.join("sources"), package.join("Mathlib")).unwrap();
+        fs::write(package.join("Mathlib/Keep.lean"), "-- keep").unwrap();
+        fs::write(products.join("Keep.olean"), "keep").unwrap();
+        let (_, _, _, err) = check(invoke().env("GET_OK", "lose-one").output().unwrap(), 2);
+        assert!(String::from_utf8_lossy(&err).contains("Mathlib/One.lean"));
+        fs::rename(f.host.join("saved.lean"), package.join("Mathlib/One.lean")).unwrap();
+        let bad = package.join("Mathlib/Unreadable");
+        symlink(package.join("absent"), &bad).unwrap();
+        let (unread, _, _, err) = check(invoke().env("GET_OK", "1").output().unwrap(), 2);
+        assert!(unread["mathlib_missing_olean_files"].is_null());
+        assert!(String::from_utf8_lossy(&err).contains("inventory unavailable"));
+        fs::remove_file(bad).unwrap();
+        let (_, _, out, err) = check(invoke().env("GET_OK", "repair").output().unwrap(), 0);
+        assert_eq!(out, b"get\xff\n");
+        assert_eq!(err, b"error\xfe\n");
+        assert_eq!(fs::read(one).unwrap(), b"ready");
+        assert_eq!(fs::read(trace).unwrap(), b"keep");
         let ok = invoke().output().unwrap();
         assert!(ok.status.success(), "{ok:?}");
         assert_eq!(ok.stdout, fs::read(&receipt).unwrap());
@@ -2048,7 +2100,7 @@ mod controls {
         assert!(denied.stdout.is_empty());
         assert!(fs::read(&receipt).unwrap().is_empty());
         drop(guard);
-        assert_eq!(fs::read_to_string(f.host.join("gets")).unwrap(), "sfssss");
+        assert_eq!(fs::read_to_string(f.host.join("gets")).unwrap(), "sssss");
         fs::rename(&lake, f.host.join("saved")).unwrap();
         let missing = f.host.join("missing");
         symlink(&missing, &lake).unwrap();
@@ -2335,10 +2387,10 @@ mod controls {
         let output = package.join(".lake/build/lib/lean/Mathlib");
         fs::create_dir_all(&output).unwrap();
         let present = || receipt(invoke().env("FETCH_FAIL", "1").output().unwrap(), 0);
-        let missing = present();
+        let missing = receipt(invoke().env("GET_OK", "repair").output().unwrap(), 0);
         assert_eq!(missing["status"], "present");
         assert_eq!(missing["mathlib_missing_olean_files"], 1);
-        fs::write(output.join("One.olean"), "ready").unwrap();
+        assert_eq!(fs::read(output.join("One.olean")).unwrap(), b"ready");
         let ready = present();
         assert_eq!(ready["mathlib_missing_olean_files"], 0);
         assert_eq!(ready["mathlib_olean_state"], "warm");

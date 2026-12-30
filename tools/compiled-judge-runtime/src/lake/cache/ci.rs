@@ -105,6 +105,15 @@ fn exit_code(result: u8, signal: Option<u8>) -> u8 {
     }
 }
 
+// A matching trace may suppress extraction even when the product is absent.
+// An empty source tree keeps the Lake status only when no source disappeared.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> (lost == 0 && (remaining.is_none() || remaining == Some(0usize))),
+))]
+fn fetch_complete(lost: usize, remaining: Option<usize>) -> bool {
+    lost == 0 && remaining.unwrap_or(0) == 0
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::ensure;
 #[cfg(not(verus_keep_ghost))]
@@ -120,6 +129,7 @@ mod native {
     use archive::Attempt;
     use observation::Journal;
     use receipt::Receipt;
+    use std::collections::BTreeSet;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::time::SystemTime;
 
@@ -323,7 +333,14 @@ mod native {
         admission: &Admission,
         program: &Path,
         journal: Option<&Journal>,
+        sources: &mut BTreeSet<PathBuf>,
     ) -> Result<Outcome> {
+        let mut inventory = |lake: &Path| {
+            scan(lake, |path| {
+                sources.insert(path);
+            })
+            .unwrap_or_default()
+        };
         let root = admission.root();
         let lake = admission.owned_lake()?;
         let mut receipt = Receipt::new("failed", root, Some(&admission.pins.identity));
@@ -392,22 +409,23 @@ mod native {
                     }
                     created
                 };
-                let produced = fetch::produce(lake, Some(&partition), revision, || {
-                    let mut cmd = command(program);
-                    admission.protect(&mut cmd);
-                    if let Some(journal) = journal {
-                        journal.child(&mut cmd, root);
-                        cmd.env("FULL_BUILD", "1");
-                    }
-                    cmd.current_dir(root)
-                        .args(["exe", "cache", "get"])
-                        .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY");
-                    Ok(process::run_for(
-                        &mut cmd,
-                        process::Check::Producer,
-                        dependencies::fetch_budget(),
-                    )?)
-                });
+                let produced =
+                    fetch::produce(lake, Some(&partition), revision, &mut inventory, || {
+                        let mut cmd = command(program);
+                        admission.protect(&mut cmd);
+                        if let Some(journal) = journal {
+                            journal.child(&mut cmd, root);
+                            cmd.env("FULL_BUILD", "1");
+                        }
+                        cmd.current_dir(root)
+                            .args(["exe", "cache", "get"])
+                            .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY");
+                        Ok(process::run_for(
+                            &mut cmd,
+                            process::Check::Producer,
+                            dependencies::fetch_budget(),
+                        )?)
+                    });
                 match produced {
                     Ok(items) => {
                         receipt.status = "fetched";
@@ -512,22 +530,18 @@ mod native {
         Ok(Outcome::Ready(bytes))
     }
 
-    fn fetch(
-        guard: &mut Admission,
-        tmp: &Path,
-        owner: &[u8],
-        interfaces: Vec<(&'static str, PathBuf)>,
-    ) -> Result<u8> {
+    fn fetch(mut ready: Prepared, tmp: &Path) -> Result<u8> {
         if let Some(code) = process::signal_exit() {
             return Ok(code);
         }
+        let guard = &mut ready.guard;
         // The owner's private prepare response selects exactly the revisions
         // that check would read from a mutable shared tools installation.
-        guard.workspace = Some(reg::parse(owner)?);
-        guard.reader = Some(git::Reader::new(guard.root(), tmp, interfaces)?);
+        guard.workspace = Some(reg::parse(&ready.owner)?);
+        guard.reader = Some(git::Reader::new(guard.root(), tmp, ready.interfaces)?);
         let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
         let outcome = if full {
-            prepare(guard, Path::new("lake"), None)?
+            prepare(guard, Path::new("lake"), None, &mut ready.sources)?
         } else {
             scoped(guard)?
         };
@@ -559,6 +573,28 @@ mod native {
                 .env("CURL", "false");
         }
         match command::fetch(&mut cmd, dependencies::fetch_budget()) {
+            Ok(0) => {
+                let (remaining, samples) = scan(guard.owned_lake()?, |path| {
+                    ready.sources.remove(&path);
+                })
+                .map_err(|e| {
+                    format!("Mathlib inventory unavailable after lake exe cache get: {e}")
+                })?;
+                if super::fetch_complete(ready.sources.len(), remaining) {
+                    return Ok(0);
+                }
+                if let Some(lost) = ready.sources.first() {
+                    return Err(format!(
+                        "Mathlib inventory unavailable after lake exe cache get: lost {lost:?}"
+                    )
+                    .into());
+                }
+                Err(format!(
+                    "lake exe cache get left {} missing Mathlib products: {samples:?}",
+                    remaining.unwrap_or(0)
+                )
+                .into())
+            }
             Ok(code) => Ok(code),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(2),
             Err(e) => {
@@ -570,6 +606,7 @@ mod native {
 
     struct Prepared {
         guard: Admission,
+        sources: BTreeSet<PathBuf>,
         line: Vec<u8>,
         owner: Vec<u8>,
         interfaces: Vec<(&'static str, PathBuf)>,
@@ -609,12 +646,14 @@ mod native {
                 return Ok(None);
             }
         };
-        match prepare(&guard, &program, Some(journal))? {
+        let mut sources = BTreeSet::new();
+        match prepare(&guard, &program, Some(journal), &mut sources)? {
             Outcome::Ready(line) => {
                 journal.receipt(&line, true);
                 command::emit(io::stdout(), &line)?;
                 Ok(Some(Prepared {
                     guard,
+                    sources,
                     line,
                     owner,
                     interfaces,
@@ -644,8 +683,7 @@ mod native {
             .map_or_else(Vec::new, |ready| std::mem::take(&mut ready.line));
         fallback::finish(&mut log, code, &line, |tmp| {
             let ready = first.ok_or("missing prepared checkout")?;
-            let mut guard = ready.guard;
-            fetch(&mut guard, tmp, &ready.owner, ready.interfaces)
+            fetch(ready, tmp)
         })
     }
 

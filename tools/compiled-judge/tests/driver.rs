@@ -5,60 +5,36 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, DirBuilderExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
 
+const CHECKOUT_FD: &str = "TRURETURING_JUDGE_CHECKOUT_FD";
+
 fn child(program: &str) {
+    assert!(env::var_os(CHECKOUT_FD).is_none());
     let base = PathBuf::from(env::var_os("BASE").unwrap());
     let host = base.join("host with spaces");
-    let caller = base.join("caller");
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input).unwrap();
+    assert_eq!(input, "inherited stdin\n");
     let mut args: Vec<OsString> = Vec::new();
-    let (cwd, previous) = match program {
-        "make" => {
-            let mut input = String::new();
-            std::io::stdin().read_to_string(&mut input).unwrap();
-            assert_eq!(input, "inherited stdin\n");
-            args.extend([
-                "-C".into(),
-                host.into_os_string(),
-                "lean".into(),
-                concat!(
-                    "LEAN_TARGETS=regInspector/LeanInformationAuditRegTests ",
-                    "regInspector/compiledJudgeTests leanInspector/reportInspector ",
-                    "leanInspector/inputDiscovery"
-                )
-                .into(),
-            ]);
-            (caller, base)
-        }
-        "bash" => {
-            args.extend(
-                [
-                    "tools/scripts/worktree/lean-cache-run.sh",
-                    "lake",
-                    "-d",
-                    "tools/lean-inspector-reg",
-                    "env",
-                    ".lake/build/lean-inspector/reg/bin/compiledJudgeTests",
-                ]
-                .map(Into::into),
-            );
-            (host, caller)
-        }
-        "python3" => {
-            if env::var_os("EXPECT_CHARGE").is_some() {
-                args.push(
-                    host.join("tools/scripts/workflow/ci_compute.py")
-                        .into_os_string(),
-                );
-                args.extend(["run", "--", "python3"].map(Into::into));
-            }
-            args.extend(["-B", "-m", "unittest", "test_typed_capacity", "-v"].map(Into::into));
-            (host.join("tools/lean-inspector/tests"), host)
-        }
-        _ => unreachable!(),
-    };
+    if env::var_os("EXPECT_CHARGE").is_some() {
+        args.push(
+            host.join("tools/scripts/workflow/ci_compute.py")
+                .into_os_string(),
+        );
+        args.extend(["run", "--", "python3"].map(Into::into));
+    }
+    args.extend(["-B", "-m", "unittest", "test_typed_capacity", "-v"].map(Into::into));
+    let cwd = host.join("tools/lean-inspector/tests");
+    assert!(matches!(
+        fs::File::open(&host).unwrap().try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    let previous = host;
     assert_eq!(env::args_os().skip(1).collect::<Vec<_>>(), args);
     assert_eq!(env::current_dir().unwrap(), cwd);
     assert_eq!(env::var_os("PWD").unwrap(), cwd);
@@ -103,17 +79,32 @@ impl Fixture {
         ] {
             fs::create_dir_all(fixture.0.join(dir)).unwrap();
         }
-        for name in ["make", "bash", "python3"] {
-            symlink(
-                env::current_exe().unwrap(),
-                fixture.0.join("bin").join(name),
-            )
-            .unwrap();
-        }
+        symlink(env::current_exe().unwrap(), fixture.0.join("bin/python3")).unwrap();
         fixture
     }
 
     fn command(&self) -> Command {
+        let checkout = fs::File::open(self.0.join("host with spaces")).unwrap();
+        checkout.try_lock().unwrap();
+        self.with_guard(checkout)
+    }
+
+    fn with_guard(&self, guard: fs::File) -> Command {
+        let mut cmd = self.bare();
+        cmd.env(CHECKOUT_FD, guard.as_raw_fd().to_string());
+        // SAFETY: keep the file alive through spawn and only clear CLOEXEC in the child.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(guard.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd
+    }
+
+    fn bare(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiled-judge"));
         cmd.env_clear()
             .current_dir(self.0.join("caller"))
@@ -125,9 +116,9 @@ impl Fixture {
         cmd
     }
 
-    fn run(&self, mut cmd: Command, expected: i32, stages: &[&str]) {
+    fn run(&self, mut cmd: Command, expected: i32) {
         let mut child = cmd
-            .args(["--host-root", "../host with spaces"])
+            .args(["--typed-capacity-root", "../host with spaces"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -142,7 +133,7 @@ impl Fixture {
         let output = child.wait_with_output().unwrap();
         check(&output, expected);
         for (data, label) in [(output.stdout, "stdout"), (output.stderr, "stderr")] {
-            let lines: String = stages.iter().map(|p| format!("{p} {label}\n")).collect();
+            let lines = format!("python3 {label}\n");
             assert_eq!(String::from_utf8(data).unwrap(), lines);
         }
     }
@@ -155,17 +146,18 @@ fn check(output: &Output, code: i32) {
 fn main() {
     let exe = env::args_os().next().unwrap();
     let name = Path::new(&exe).file_name().unwrap().to_str().unwrap();
-    if matches!(name, "make" | "bash" | "python3") {
+    if name == "python3" {
         return child(name);
     }
     let f = Fixture::new();
     for args in [
         &[][..],
-        &["--host-root"],
-        &["--host-root", ""],
+        &["--typed-capacity-root"],
+        &["--typed-capacity-root", ""],
         &["wrong"],
-        &["--host-root", "--help"],
-        &["--host-root", "../host with spaces", "extra"],
+        &["--host-root", "../host with spaces"],
+        &["--typed-capacity-root", "--help"],
+        &["--typed-capacity-root", "../host with spaces", "extra"],
     ] {
         let output = f.command().args(args).output().unwrap();
         check(&output, 2);
@@ -179,12 +171,34 @@ fn main() {
     }
     check(
         &f.command()
-            .args(["--host-root", "missing"])
+            .args(["--typed-capacity-root", "missing"])
             .output()
             .unwrap(),
         1,
     );
-    let stages = ["make", "bash", "python3"];
+    let reject = |mut cmd: Command| {
+        let output = cmd
+            .args(["--typed-capacity-root", "../host with spaces"])
+            .output()
+            .unwrap();
+        check(&output, 1);
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("checkout guard"));
+    };
+    reject(f.bare());
+    let mut invalid = f.bare();
+    invalid.env(CHECKOUT_FD, "2147483647");
+    reject(invalid);
+    let root = f.0.join("host with spaces");
+    reject(f.with_guard(fs::File::open(&root).unwrap()));
+    {
+        let owner = fs::File::open(&root).unwrap();
+        owner.try_lock().unwrap();
+        reject(f.with_guard(fs::File::open(&root).unwrap()));
+        let other = fs::File::open(f.0.join("caller")).unwrap();
+        other.try_lock().unwrap();
+        reject(f.with_guard(other));
+    }
     for (budget, active, charged) in [
         (None, None, false),
         (Some(""), Some("0"), false),
@@ -202,35 +216,29 @@ fn main() {
         if charged {
             cmd.env("EXPECT_CHARGE", "1");
         }
-        f.run(cmd, 0, &stages);
+        f.run(cmd, 0);
     }
-    for (stage, code, expected) in [
-        (0, "7", 7),
-        (1, "124", 124),
-        (2, "41", 41),
-        (1, "signal", 143),
-        (2, "124", 124),
-    ] {
+    for (code, expected) in [("41", 41), ("signal", 143), ("124", 124)] {
         let mut cmd = f.command();
-        cmd.env("FAIL", stages[stage])
+        cmd.env("FAIL", "python3")
             .env("EXIT", code)
             .env("STRATALINT_CI_COMPUTE_BUDGET", "allowance")
             .env("EXPECT_CHARGE", "1");
-        f.run(cmd, expected, &stages[..=stage]);
+        f.run(cmd, expected);
     }
-    let make = f.0.join("bin/make");
-    fs::remove_file(&make).unwrap();
+    let python = f.0.join("bin/python3");
+    fs::remove_file(&python).unwrap();
     let missing = || {
         f.command()
-            .args(["--host-root", "../host with spaces"])
+            .args(["--typed-capacity-root", "../host with spaces"])
             .output()
             .unwrap()
     };
     check(&missing(), 127);
-    fs::write(&make, b"not executable").unwrap();
+    fs::write(&python, b"not executable").unwrap();
     check(&missing(), 126);
-    fs::remove_file(&make).unwrap();
-    symlink(env::current_exe().unwrap(), &make).unwrap();
-    f.run(f.command(), 0, &stages);
+    fs::remove_file(&python).unwrap();
+    symlink(env::current_exe().unwrap(), &python).unwrap();
+    f.run(f.command(), 0);
     println!("Driver command, budget, failure and recovery checks passed");
 }

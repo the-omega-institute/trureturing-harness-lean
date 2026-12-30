@@ -1,25 +1,21 @@
-# Compiled Lean judge
+# Typed capacity for the compiled Lean judge
+
+Run the [matching runtime](../compiled-judge-runtime/README.md#run) to build and check the four targets. It calls this driver only after the compiled judge succeeds and keeps the checkout locked through the driver's exit. The runtime supplies the open checkout descriptor in `TRURETURING_JUDGE_CHECKOUT_FD`. Before it starts a child, the driver checks the directory device and inode, verifies that another reader is excluded, and confirms ownership on a duplicate of the inherited descriptor. Missing, unlocked and mismatched descriptors exit 1. These checks assume a cooperating launcher and filesystem flock semantics.
 
 ```sh
-trureturing-compiled-judge --host-root ROOT
+trureturing-compiled-judge --typed-capacity-root ROOT
 trureturing-compiled-judge --help
 trureturing-compiled-judge --version
 ```
 
-Pass the host checkout containing the Makefile and installed `tools/` as `ROOT`. A relative root resolves from the caller's working directory. Help and version are standalone options. Invalid arguments exit 2 before any child starts. The [hosted cache planner](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1195) reads its own packaged target list.
+A relative root resolves from the caller's directory. Invalid arguments, including the previous `--host-root` interface, exit 2 before any child starts. Pin a compatible runtime and driver together. The [hosted cache planner](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1195) reads its own packaged target list.
 
-| Stage | Working directory | Command |
-| --- | --- | --- |
-| Build | Caller's directory | `make -C ROOT lean 'LEAN_TARGETS=regInspector/LeanInformationAuditRegTests regInspector/compiledJudgeTests leanInspector/reportInspector leanInspector/inputDiscovery'` |
-| Judge | `ROOT` | `bash tools/scripts/worktree/lean-cache-run.sh lake -d tools/lean-inspector-reg env .lake/build/lean-inspector/reg/bin/compiledJudgeTests` |
-| Typed capacity | `ROOT/tools/lean-inspector/tests` | `python3 -B -m unittest test_typed_capacity -v` |
+The driver runs `python3 -B -m unittest test_typed_capacity -v` under `ROOT/tools/lean-inspector/tests` with inherited standard streams. It sets `PWD` to that directory and `OLDPWD` to the resolved host root. When `STRATALINT_CI_COMPUTE_BUDGET` is nonempty and `STRATALINT_CI_COMPUTE_ACTIVE` differs from `1`, it first prefixes the command with `python3 ROOT/tools/scripts/workflow/ci_compute.py run --`. This wrapper requires the host's timeout command. Exhaustion exits 124.
 
-When `STRATALINT_CI_COMPUTE_BUDGET` is nonempty and `STRATALINT_CI_COMPUTE_ACTIVE` differs from `1`, the driver runs the capacity suite through `python3 ROOT/tools/scripts/workflow/ci_compute.py run --`. The absolute wrapper path allows the suite to run from its own directory. An exhausted allowance exits 124. An empty or unset budget, or an already active allowance, runs the unittest directly.
+Host directory errors exit 1. A missing executable exits 127 and other launch errors exit 126. The driver propagates the child's exit code and maps signals to `128 + signal`. Verus checks the production argument bytes, checkout admission, allowance selection and exit mapping. File resolution, environment, child execution and reported status are external inputs.
 
-The driver inherits stdin, stdout, stderr, `PATH`, and other environment variables, including host Make, Lean, cache and compute settings. The last two stages receive `PWD` and `OLDPWD` for the directory changes. Each stage waits for its child and returns the first failure unchanged. A child killed by a signal maps to `128 + signal`. Host directory errors exit 1. A missing child executable exits 127 and other launch errors exit 126. Verus checks the actual argument bytes, allowance selection, exit mapping and stage transitions. The driver reads the environment, resolves paths, starts children and observes their status outside the proof.
-
-The host selects its Lake build. The [compiled check](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1192) still requires the cache reader. The [capacity suite](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1193) uses the host's Python helpers, managed inputs and compiled `inputDiscovery` and `reportInspector`. The compute wrapper requires the host's timeout command.
+The [capacity fixture](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1193) still uses Python, managed inputs, copied scripts and the compiled `inputDiscovery` and `reportInspector`. It can start a new session. Killing the runtime's process group alone cannot establish that all its descendants have exited.
 
 ## Prerelease
 
-On Linux x86-64, Linux ARM64 and macOS ARM64, Cargo runs the built driver with Rust doubles for Make, Bash and Python. The checks cover arguments, working directories, inherited streams, budget selection, signals, early failures and recovery. The workflow uploads the driver for each platform. Linux x86-64 and macOS ARM64 also run Verus.
+On Linux x86-64, Linux ARM64 and macOS ARM64, Cargo exercises the built driver with a Rust double for Python. The checks cover arguments, working directory, inherited streams, budget selection, signals, failures and recovery. The workflow uploads the driver for each platform. Linux x86-64 and macOS ARM64 also run Verus.

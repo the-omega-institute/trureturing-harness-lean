@@ -2,7 +2,7 @@
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[path = "byte_match.rs"]
-mod byte_match;
+pub(crate) mod byte_match;
 use self::byte_match::same_bytes;
 
 enum Entry {
@@ -146,8 +146,13 @@ mod native {
     fn judge_command(root: &Path, dll: &Path) -> Command {
         let mut driver = command(DRIVER);
         driver
-            .arg("--host-root")
+            .current_dir(root)
+            .arg("--typed-capacity-root")
             .arg(root)
+            .env("PWD", root)
+            .env_remove("STRATALINT_NATIVE_SOURCE_ROOT")
+            .env_remove("LEAN_PATH")
+            .env_remove("LEAN_SRC_PATH")
             .env("STRATALINT_LEAN_PRODUCER_DLL", dll)
             .env("STRATALINT_NATIVE_DOTNET_CLI", dll);
         driver
@@ -240,6 +245,13 @@ mod native {
 
     fn run(host: &OsStr, entry: Entry, targets: &[OsString]) -> Result<u8> {
         let root = Path::new(host).canonicalize()?;
+        if matches!(entry, Entry::Judge)
+            && env::var_os("STRATALINT_NATIVE_SOURCE_ROOT").is_some_and(|source| {
+                Path::new(&source).canonicalize().as_deref().ok() != Some(root.as_path())
+            })
+        {
+            return Err("STRATALINT_NATIVE_SOURCE_ROOT must resolve to the judge host".into());
+        }
         let input = match entry {
             Entry::RestorePrReports => Some(ReportInput::Selection(snapshot_report_selection(
                 &targets[0],
@@ -315,8 +327,13 @@ mod native {
                 (frozen, FROZEN)
             }
         };
-        driver.env(REG_CONFIG, &config).envs(interfaces);
+        driver
+            .env(REG_CONFIG, &config)
+            .envs(interfaces.iter().cloned());
         install_snapshot(&root, stage.path(), &paths, &guard, false, check_host)?;
+        if matches!(entry, Entry::Judge) {
+            return crate::public_build::judge(&root, &config, &interfaces, &guard, driver);
+        }
         Ok(run_driver(&mut driver, name, &guard))
     }
 

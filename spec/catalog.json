@@ -19,23 +19,25 @@
     },
     {
       "id": "lean/compiled-judge",
-      "title": "Compiled Lean judge and typed-capacity checks",
-      "behavior": "The host Make target runs the released Rust driver through the selected runtime. The driver builds the four Lake targets in order, runs the compiled judge and checks typed capacity across processes. Hosted cache selection reads the target list in its own package.",
+      "title": "Typed capacity for the compiled Lean judge",
+      "behavior": "The matching runtime calls the Rust driver for typed capacity after the compiled check succeeds. Hosted cache selection reads the target list in its own package.",
       "acceptance": [
-        "The build receives the Reg tests, compiled judge, report Inspector and input discovery targets in that order. Preserve each stage's arguments, working directory, inherited streams, compute allowance and failure status.",
-        "Verus verifies argument admission, compute-wrapper selection, child status and the production transition. Stop at the first failure and complete only after typed capacity succeeds.",
+        "Run the capacity suite under the host Inspector tests directory with inherited streams. Respect the compute allowance and propagate failure. Reject the former full-judge arguments and any missing, unlocked or mismatched checkout descriptor before launching a child.",
+        "Verus verifies argument and checkout admission, compute-wrapper selection, child status and launch failures.",
         "The PR workflow exercises native binaries on Linux x86-64, Linux ARM64 and macOS ARM64. Those tested binaries form the PR prerelease."
       ],
       "requires": [],
       "evidence": [
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/1192",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/1193",
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/1195"
       ]
     },
     {
       "id": "lean/compiled-judge-runtime",
       "title": "Independent runtime for the compiled Lean judge",
-      "behavior": "With a genuinely absent aggregate lock and both components pinned, the host can activate the exact compiled judge tools in the live checkout and run the #112 driver against the original managed cache reader.",
+      "behavior": "With an absent aggregate lock and a compatible pair of pins, the runtime builds and checks the current Reg inputs and hands the same checkout to the typed-capacity driver.",
       "acceptance": [
         "The Actions dependency check and the compile layer can use the released launcher and native reader, including the maintenance observer and guarded Mathlib cache fallback.",
         "The Actions dependency archive contains only the current native report worker, LICENSE and three Inspector Lake manifest and configuration pairs from the platform-pinned #451 archive. The extracted worker runs prepare-dependencies without a managed installation. Each supported platform produces reproducible archives and preserves the separate public Lake distribution.",
@@ -43,8 +45,9 @@
         "In Actions the first stage of prepare-dependencies validates the live root and Reg pins against private Inspector inputs. With FULL_BUILD=1 it checks Mathlib, protects only the checkout, preserves the receipt and maintenance outcomes and settles the producer on failure or interruption. It does not acquire a shared installation or HOME guard, borrow another tree, or call a managed reader.",
         "Public make lean and make build validate the pinned plan and the live Reg manifests before starting Lake. Named and explicitly authorized full builds preserve group order, target multiplicity and first failure. Inspector inputs are private to each invocation. Protect the same physical output without acquiring the shared installation or common Git lock or invoking the managed cache reader.",
         "The standalone Lake archive contains the native launcher, the manifest, the license and only the Inspector Lean and Lake inputs from the pinned #451 release. The same selected runtime builds the dependency reader and serves read-dependencies in a private Reg environment. A failed read leaves no partial raw.json and cannot replace an existing result.",
-        "The runtime activates missing unindexed files, preserves existing matching and unrelated files, and refuses owned collisions. It uses the real Reg workspace binding and runs the original driver with the shared installer lock held.",
-        "Only the scoped make lean command receives the runtime marker. The original driver keeps its statuses and reads live D5 and Reg inputs.",
+        "Activate missing unindexed files, preserve matching and unrelated files, and refuse owned collisions or a different source root. Hold the installation read lock and one checkout lock across build, compiled judge and capacity.",
+        "Accept a single ordered Reg group for the Reg tests, compiled judge, report Inspector and input discovery. Reject links in the Inspector Lean libraries. Run the compiled judge directly with Lake and the checked Reg overrides. Preserve working directory, streams and named errors. Stop the active process group on cancellation.",
+        "Verus verifies the ordered group comparison, stage transitions, first failure and signal precedence. Complete only after typed capacity succeeds. The existing capacity fixture still needs its managed inputs and can create a separate session.",
         "Linux x86-64, Linux ARM64 and macOS ARM64 CI package the pinned tools blobs, the native runtime and the 39 managed files, verify archive repeatability and exercise the archived executable.",
         "The frozen-refresh invocation resolves the host's fixed frozen driver and runs it from the live root under the same shared install lock. It preserves the frozen driver's producer selection and exit status."
       ],
@@ -53,6 +56,8 @@
       ],
       "evidence": [
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/109",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/1192",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/issues/1193",
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/135",
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/142",
         "https://github.com/the-omega-institute/trureturing-harness-lean/issues/153",

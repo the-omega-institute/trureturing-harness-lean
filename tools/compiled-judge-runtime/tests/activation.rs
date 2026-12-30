@@ -47,10 +47,14 @@ mod controls {
     const RUNTIME: &str = "trureturing-compiled-judge-runtime";
     const DRIVER: &str = "trureturing-compiled-judge";
     const MARKER: &str = "TRURETURING_COMPILED_JUDGE_RUNTIME";
-    const JUDGE_TARGETS: &str = concat!(
-        "LEAN_TARGETS=regInspector/LeanInformationAuditRegTests regInspector/compiledJudgeTests ",
-        "leanInspector/reportInspector leanInspector/inputDiscovery"
-    );
+    const JUDGE_TARGETS: [&str; 4] = [
+        "regInspector/LeanInformationAuditRegTests",
+        "regInspector/compiledJudgeTests",
+        "leanInspector/reportInspector",
+        "leanInspector/inputDiscovery",
+    ];
+    const JUDGE_LIBRARY: &str = ".lake/build/lean-inspector/reg/lib/lean";
+    const JUDGE_PROGRAM: &str = ".lake/build/lean-inspector/reg/bin/compiledJudgeTests";
     const CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
     const FILES: &str = include_str!("../runtime-files.txt");
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
@@ -182,6 +186,16 @@ mod controls {
                 bin,
                 package,
             }
+        }
+
+        fn judge() -> Self {
+            let f = Self::new();
+            let profile = f.host.join("Meta/lean-build-workspace");
+            fs::create_dir(&profile).unwrap();
+            fs::write(profile.join("mise.toml"), "planner pin").unwrap();
+            fs::remove_file(f.bin.join("make")).unwrap();
+            symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
+            f
         }
 
         fn runtime(&self) -> Command {
@@ -367,9 +381,128 @@ mod controls {
         }
     }
 
+    fn record_judge_stage(name: &str) {
+        let root = host();
+        assert_eq!(env::current_dir().unwrap(), root);
+        env_assert("PWD", &root);
+        for key in [
+            "LEAN_PATH",
+            "LEAN_SRC_PATH",
+            "STRATALINT_NATIVE_SOURCE_ROOT",
+            "_TRURETURING_COMPILED_JUDGE_MAKE_ROOT",
+            "_TRURETURING_COMPILED_JUDGE_MAKE_PATH",
+        ] {
+            assert_eq!(env::var_os(key), None, "{key}");
+        }
+        for path in [root.clone(), root.join(CACHE).join("install.lock")] {
+            assert!(matches!(
+                File::open(path).unwrap().try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+        }
+        let mut order = File::options()
+            .append(true)
+            .create(true)
+            .open(root.join("judge-order"))
+            .unwrap();
+        writeln!(order, "{name}").unwrap();
+    }
+
+    fn judge_lake(args: &[String]) {
+        let root = host();
+        assert_eq!(args[0], "-d");
+        assert_eq!(Path::new(&args[1]), root.join("tools/lean-inspector-reg"));
+        env_assert("FULL_BUILD", "0");
+        assert!(env::var_os("TRURETURING_JUDGE_CHECKOUT_FD").is_none());
+        let program = root.join(JUDGE_PROGRAM);
+        let source = fs::read(root.join("D5/untracked.lean")).unwrap();
+        let failure = env::var("JUDGE_FAILURE").unwrap_or_default();
+        match args[2].as_str() {
+            "build" => {
+                record_judge_stage("build");
+                assert_eq!(args[3..], JUDGE_TARGETS);
+                if failure == "build" {
+                    process::exit(42);
+                }
+                if failure == "missing" {
+                    return;
+                }
+                fs::create_dir_all(program.parent().unwrap()).unwrap();
+                if failure == "symlink" {
+                    symlink(root.join("D5/untracked.lean"), program).unwrap();
+                } else {
+                    let lib = root.join(JUDGE_LIBRARY);
+                    if failure == "linked-lib" {
+                        fs::create_dir_all(lib.parent().unwrap()).unwrap();
+                        symlink(env::var_os("FAKE_BIN").unwrap(), &lib).unwrap();
+                    } else if failure != "missing-lib" {
+                        fs::create_dir_all(&lib).unwrap();
+                        fs::write(lib.join("Fixture.olean"), &source).unwrap();
+                    }
+                    let producer = root.join(".lake/build/lean-inspector/producer/bin");
+                    fs::create_dir_all(&producer).unwrap();
+                    for output in [
+                        program,
+                        producer.join("inputDiscovery"),
+                        producer.join("reportInspector"),
+                    ] {
+                        fs::write(&output, &source).unwrap();
+                        let mode = if matches!(failure.as_str(), "mode" | "double")
+                            && output.ends_with("inputDiscovery")
+                        {
+                            0o644
+                        } else {
+                            0o755
+                        };
+                        fs::set_permissions(output, fs::Permissions::from_mode(mode)).unwrap();
+                    }
+                }
+            }
+            "env" => {
+                record_judge_stage("compiled");
+                assert_eq!(args.len(), 4);
+                assert_eq!(Path::new(&args[3]), program);
+                assert_eq!(fs::read(program).unwrap(), source);
+                assert_eq!(
+                    fs::read(root.join(JUDGE_LIBRARY).join("Fixture.olean")).unwrap(),
+                    source
+                );
+                if failure == "judge" || failure == "double" {
+                    eprintln!("missing compiled fixture binding");
+                    process::exit(47);
+                }
+                if failure == "signal" {
+                    // SAFETY: signal this mock, not its parent.
+                    unsafe {
+                        libc::raise(libc::SIGTERM);
+                    }
+                }
+                if failure == "hold" || failure == "orphan" {
+                    let mut descendant =
+                        Command::new("lake").env("CI_DELAYED", "1").spawn().unwrap();
+                    if failure == "orphan" {
+                        process::exit(49);
+                    }
+                    println!("root");
+                    io::stdout().flush().unwrap();
+                    descendant.wait().unwrap();
+                    panic!("unsettled judge");
+                }
+            }
+            _ => panic!("unexpected judge args {args:?}"),
+        }
+    }
+
     fn mock_driver(args: &[String]) {
         let host = host();
-        assert_eq!(args, ["--host-root", host.to_str().unwrap()]);
+        assert_eq!(args, ["--typed-capacity-root", host.to_str().unwrap()]);
+        record_judge_stage("capacity");
+        let fd: i32 = env::var("TRURETURING_JUDGE_CHECKOUT_FD")
+            .unwrap()
+            .parse()
+            .unwrap();
+        // SAFETY: fcntl only checks that the runtime kept its descriptor open.
+        assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
         let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
         let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
         let managed = package.join("managed/StrataLint.Lean.dll");
@@ -387,24 +520,14 @@ mod controls {
             bin.join("trureturing-reg-manifest"),
         );
         assert_eq!(
-            fs::read(host.join("D5/untracked.lean")).unwrap(),
-            b"live untracked input"
-        );
-        assert_eq!(
-            fs::read(host.join(PROBE)).unwrap(),
-            fs::read(package.join(PROBE)).unwrap()
+            fs::read(host.join(JUDGE_PROGRAM)).unwrap(),
+            fs::read(host.join("D5/untracked.lean")).unwrap()
         );
         for workspace in SPACES {
             assert_eq!(
                 fs::read(host.join(workspace).join(".lake/package-overrides.json")).unwrap(),
                 fs::read(host.join("Reg/lake-manifest.json")).unwrap(),
             );
-        }
-        for args in [
-            vec!["-C", host.to_str().unwrap(), "lean", JUDGE_TARGETS],
-            vec!["unrelated"],
-        ] {
-            assert!(Command::new("make").args(args).status().unwrap().success());
         }
         driver_exit();
     }
@@ -872,6 +995,25 @@ mod controls {
                         print!("build\0Example\0\0-d\0{root}/tools/lean-inspector\0build\0leanInspector/dependencyReadout\0\0");
                         return;
                     }
+                    if targets == JUDGE_TARGETS {
+                        let mut names = JUDGE_TARGETS;
+                        let mut dir = "lean-inspector-reg";
+                        match env::var("JUDGE_PLAN").as_deref() {
+                            Ok("reordered") => names.swap(0, 1),
+                            Ok("wrong-workspace") => dir = "lean-inspector",
+                            Ok("split") => {
+                                print!(
+                                    "build\0{}\0\0-d\0{root}/tools/{dir}\0build\0{}\0\0",
+                                    names[0],
+                                    names[1..].join("\0")
+                                );
+                                return;
+                            }
+                            _ => (),
+                        }
+                        print!("-d\0{root}/tools/{dir}\0build\0{}\0\0", names.join("\0"));
+                        return;
+                    }
                     assert_eq!(targets, TEST_TARGETS);
                     print!("build\0argument with space\0argument with space\0\0-d\0{root}/Reg\0build\0Reg.Example\0\0-d\0{root}/tools/lean-inspector-reg\0build\0regInspector/Y\0LeanInformationAudit.A\0");
                     if env::var_os("TRUNCATE_PLAN").is_none() {
@@ -890,6 +1032,10 @@ mod controls {
                     "LEAN_SKIP_LOCK",
                 ] {
                     assert_eq!(env::var_os(key), None, "{key}");
+                }
+                if args[1] == "-d" && Path::new(&args[2]) == host().join("tools/lean-inspector-reg")
+                {
+                    return judge_lake(&args[1..]);
                 }
                 let (group, rest) = if args[1] == "-d" {
                     let path = Path::new(&args[2]);
@@ -1008,25 +1154,6 @@ mod controls {
             }
 
             DRIVER => mock_driver(&args),
-            "make" => {
-                let reader = File::options()
-                    .append(true)
-                    .open(host().join(CACHE).join("install.lock"))
-                    .unwrap();
-                reader.try_lock_shared().unwrap();
-                env_assert("PATH", env::var_os("FAKE_BIN").unwrap());
-                assert_eq!(env::var_os("_TRURETURING_COMPILED_JUDGE_MAKE_ROOT"), None);
-                assert_eq!(env::var_os("_TRURETURING_COMPILED_JUDGE_MAKE_PATH"), None);
-                if args != ["unrelated"] {
-                    assert_eq!(
-                        args,
-                        ["-C", host().to_str().unwrap(), "lean", JUDGE_TARGETS]
-                    );
-                }
-                if env::var_os("CHECK_MAKE_FLAGS").is_some() {
-                    env_assert("MAKEFLAGS", "--no-print-directory");
-                }
-            }
             _ => panic!("unexpected invocation {name}"),
         }
     }
@@ -3199,7 +3326,7 @@ mod controls {
         fs::remove_file(f.bin.join("dotnet")).unwrap();
         f.refuse(f.launch(WORK).env_remove("INPUT_OPERATION"), UNBOUND);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        shared_snapshot(&f, || f.launch(WORK));
+        shared_snapshot(&f, || f.launch(WORK), false);
     }
 
     const NATIVE: &str = "tools/lean-inspector/native.py";
@@ -3485,7 +3612,7 @@ mod controls {
     }
 
     fn cold_warm_clean() {
-        let f = Fixture::new();
+        let f = Fixture::judge();
         fs::create_dir_all(f.host.join("tools/local")).unwrap();
         fs::write(f.host.join("tools/local/notes"), "unrelated").unwrap();
         symlink("notes", f.host.join("tools/local/reference")).unwrap();
@@ -3501,8 +3628,8 @@ mod controls {
                     .env("TRURETURING_INTERFACE_INVENTORY", "/caller inventory")
                     .env("_TRURETURING_COMPILED_JUDGE_MAKE_PATH", "/stale")
                     .env("_TRURETURING_COMPILED_JUDGE_MAKE_ROOT", &f.host)
-                    .env("CHECK_MAKE_FLAGS", "1")
-                    .env("MAKEFLAGS", "--no-print-directory")
+                    .env("LEAN_SRC_PATH", "/another/worktree")
+                    .env("LEAN_PATH", "/another/worktree")
                     .output()
                     .unwrap(),
                 0,
@@ -3521,7 +3648,7 @@ mod controls {
     }
 
     fn refusals_and_recovery() {
-        let f = Fixture::new();
+        let f = Fixture::judge();
         let pin = f.host.join("Meta/tools-release.json");
         symlink("missing", &pin).unwrap();
         Fixture::assert_run(f.invoke(), 1, "Meta/tools-release.json is present");
@@ -3608,7 +3735,7 @@ mod controls {
     }
 
     fn frozen_entry() {
-        let f = Fixture::new();
+        let f = Fixture::judge();
         let profile = f.host.join("Meta/frozen-refresh");
         let call = || f.runtime().arg("frozen-refresh").output().unwrap();
         for args in [
@@ -3669,7 +3796,7 @@ mod controls {
 
     fn wait_for_root(child: &mut process::Child) {
         let mut first = String::new();
-        BufReader::new(child.stdout.take().unwrap())
+        BufReader::new(child.stdout.as_mut().unwrap())
             .read_line(&mut first)
             .unwrap();
         assert_eq!(first, "root\n");
@@ -3912,8 +4039,130 @@ mod controls {
         Fixture::assert_run(named().output().unwrap(), 1, "expected a directory");
     }
 
+    fn judge_batch() {
+        let f = Fixture::judge();
+        let order = f.host.join("judge-order");
+        let check = |expected: &str| {
+            assert_eq!(fs::read_to_string(&order).unwrap(), expected);
+            fs::remove_file(&order).unwrap();
+            File::open(&f.host).unwrap().try_lock().unwrap();
+        };
+        for source in [f.bin.clone(), f.host.join("missing")] {
+            Fixture::assert_run(
+                f.runtime()
+                    .env("STRATALINT_NATIVE_SOURCE_ROOT", source)
+                    .output()
+                    .unwrap(),
+                1,
+                "STRATALINT_NATIVE_SOURCE_ROOT",
+            );
+            assert!(!order.exists() && !f.host.join("tools").exists());
+        }
+        for plan in ["reordered", "wrong-workspace", "split"] {
+            Fixture::assert_run(
+                f.runtime().env("JUDGE_PLAN", plan).output().unwrap(),
+                2,
+                "ordered four-target",
+            );
+            assert!(!order.exists());
+        }
+        Fixture::assert_run(f.runtime().env("PLAN_FAIL", "1").output().unwrap(), 73, "");
+        assert!(!order.exists());
+        for (phase, exit, reason, events) in [
+            ("build", 42, "", "build\n"),
+            ("missing", 1, "compiledJudgeTests", "build\n"),
+            ("symlink", 1, "expected a regular file", "build\n"),
+            ("missing-lib", 1, "missing judge library", "build\n"),
+            ("linked-lib", 1, "expected a directory", "build\n"),
+            (
+                "mode",
+                1,
+                "inputDiscovery is not executable",
+                "build\ncompiled\n",
+            ),
+            (
+                "double",
+                47,
+                "missing compiled fixture binding",
+                "build\ncompiled\n",
+            ),
+            (
+                "judge",
+                47,
+                "missing compiled fixture binding",
+                "build\ncompiled\n",
+            ),
+            ("signal", 143, "", "build\ncompiled\n"),
+            ("orphan", 49, "", "build\ncompiled\n"),
+        ] {
+            Fixture::assert_run(
+                f.runtime().env("JUDGE_FAILURE", phase).output().unwrap(),
+                exit,
+                reason,
+            );
+            check(events);
+            if phase == "linked-lib" {
+                Fixture::assert_run(f.invoke(), 1, "expected a directory");
+                assert!(!order.exists());
+                fs::remove_file(f.host.join(JUDGE_LIBRARY)).unwrap();
+            }
+            if phase == "symlink" {
+                Fixture::assert_run(f.invoke(), 1, "expected a regular file");
+                assert!(!order.exists());
+                fs::remove_file(f.host.join(JUDGE_PROGRAM)).unwrap();
+            }
+            assert!(!f.host.join("late").exists());
+        }
+        {
+            let other = Fixture::judge();
+            let writer = File::open(&other.host).unwrap();
+            writer.try_lock().unwrap();
+            let path = f.host.join(JUDGE_LIBRARY).join("Other.olean");
+            symlink(other.host.join("D5/untracked.lean"), &path).unwrap();
+            Fixture::assert_run(f.invoke(), 1, "unexpected judge library entry");
+            assert!(!order.exists());
+            fs::remove_file(path).unwrap();
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let mut cmd = f
+                .runtime()
+                .env("JUDGE_FAILURE", "hold")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            wait_for_root(&mut cmd);
+            assert!(matches!(
+                File::open(&f.host).unwrap().try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            cancel(&mut cmd, signal);
+            // The late writer inherits stdout. EOF also accounts for that child.
+            assert_eq!(
+                BufReader::new(cmd.stdout.take().unwrap())
+                    .read_line(&mut String::new())
+                    .unwrap(),
+                0
+            );
+            assert!(!f.host.join("late").exists());
+            check("build\ncompiled\n");
+        }
+        for input in ["live revision one", "changed and untracked"] {
+            fs::write(f.host.join("D5/untracked.lean"), input).unwrap();
+            Fixture::assert_run(
+                f.runtime()
+                    .env("STRATALINT_NATIVE_SOURCE_ROOT", f.host.join("D5/.."))
+                    .output()
+                    .unwrap(),
+                0,
+                "",
+            );
+            check("build\ncompiled\ncapacity\n");
+        }
+        assert!(!f.host.join("late").exists());
+    }
+
     fn exits_and_shared_snapshot() {
-        let f = Fixture::new();
+        let f = Fixture::judge();
         Fixture::assert_run(
             f.runtime().env("DRIVER_STATUS", "41").output().unwrap(),
             41,
@@ -3921,7 +4170,7 @@ mod controls {
         );
         Fixture::assert_run(f.runtime().env("TERMINATE", "1").output().unwrap(), 143, "");
 
-        shared_snapshot(&f, || f.runtime());
+        shared_snapshot(&f, || f.runtime(), true);
 
         fs::remove_file(f.bin.join(DRIVER)).unwrap();
         Fixture::assert_run(f.invoke(), 127, DRIVER);
@@ -3929,7 +4178,7 @@ mod controls {
         Fixture::assert_run(f.invoke(), 126, DRIVER);
     }
 
-    fn shared_snapshot(f: &Fixture, launch: impl Fn() -> Command) {
+    fn shared_snapshot(f: &Fixture, launch: impl Fn() -> Command, judge: bool) {
         let mut runtime = launch()
             .env("HOLD", "1")
             .stdin(Stdio::piped())
@@ -3948,8 +4197,16 @@ mod controls {
             writer.try_lock(),
             Err(fs::TryLockError::WouldBlock)
         ));
-        // A second warm activation and both of its mock commands can take a reader lock.
-        Fixture::assert_run(launch().output().unwrap(), 0, "");
+        // A second reader can share the installation. A judge also needs the checkout.
+        if judge {
+            Fixture::assert_run(
+                launch().env("HOME", &f.bin).output().unwrap(),
+                1,
+                "Lake output is busy",
+            );
+        } else {
+            Fixture::assert_run(launch().output().unwrap(), 0, "");
+        }
         let mut release = runtime.stdin.take().unwrap();
         runtime.kill().unwrap();
         assert!(!runtime.wait().unwrap().success());
@@ -3957,6 +4214,12 @@ mod controls {
             writer.try_lock(),
             Err(fs::TryLockError::WouldBlock)
         ));
+        if judge {
+            assert!(matches!(
+                File::open(&f.host).unwrap().try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+        }
         release.write_all(b"release\n").unwrap();
         // The last child closes stdout on exit. Wait for it before asserting recovery.
         assert_eq!(output.read_line(&mut String::new()).unwrap(), 0);
@@ -6006,6 +6269,7 @@ assert worker.returncode == 0
             report_output,
             cold_warm_clean,
             refusals_and_recovery,
+            judge_batch,
             exits_and_shared_snapshot,
             frozen_entry,
             bindonly_probe,

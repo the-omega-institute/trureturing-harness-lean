@@ -45,7 +45,7 @@ jobs:
           version: 2026.11.12
           install: false
           cache: false
-      - name: Verify driver entry, budget and stage decisions
+      - name: Verify driver entry, budget and exit status
         if: matrix.platform != 'linux-aarch64'
         run: |
           set -euo pipefail

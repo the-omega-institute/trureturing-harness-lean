@@ -25,18 +25,21 @@ pub(crate) const MAIN: &str = "tools/lean-inspector/DependencyReadoutMain.lean";
 pub(crate) fn manifest(dependencies: bool) -> String {
     let mut names: Vec<_> = include_str!("../../runtime-files.txt")
         .lines()
-        .filter(|p| {
-            selected(
-                *p == "LICENSE",
-                p.starts_with("tools/lean-inspector"),
-                p.ends_with(".lean"),
-                p.ends_with("/lake-manifest.json"),
-                p.ends_with("/lakefile.toml") || p.ends_with("/lakefile.lean"),
-                dependencies,
-            )
-        })
+        .filter(|p| included(p, dependencies))
         .chain((!dependencies).then_some(MAIN))
         .collect();
     names.sort_unstable();
     names.join("\n") + "\n"
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn included(p: &str, dependencies: bool) -> bool {
+    selected(
+        p == "LICENSE",
+        p.starts_with("tools/lean-inspector"),
+        p.ends_with(".lean"),
+        p.ends_with("/lake-manifest.json"),
+        p.ends_with("/lakefile.toml") || p.ends_with("/lakefile.lean"),
+        dependencies,
+    )
 }

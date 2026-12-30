@@ -1,6 +1,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #[path = "../../compiled-judge-runtime/src/byte_match.rs"]
 mod byte_match;
+mod capacity;
 mod policy;
 
 #[cfg(verus_keep_ghost)]
@@ -13,39 +14,13 @@ mod driver {
     use std::io;
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::MetadataExt;
-    use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use std::{env, fs};
 
-    const CAPACITY_ARGS: [&str; 5] = ["-B", "-m", "unittest", "test_typed_capacity", "-v"];
     const USAGE: &str = "Usage: trureturing-compiled-judge --typed-capacity-root ROOT\n       trureturing-compiled-judge --help | --version";
 
     fn diagnostic(subject: &str, error: io::Error) {
         eprintln!("trureturing-compiled-judge: {subject}: {error}");
-    }
-
-    fn status(command: &mut Command) -> u8 {
-        match command.status() {
-            Ok(status) => policy::child_status(
-                status.code().map(|code| code as u8),
-                status.signal().map(|signal| signal as u8),
-            ),
-            Err(error) => {
-                let code = policy::launch_failure(error.kind() == io::ErrorKind::NotFound);
-                diagnostic(&command.get_program().to_string_lossy(), error);
-                code
-            }
-        }
-    }
-
-    fn in_directory(command: &mut Command, directory: &Path, previous: &Path) -> u8 {
-        // Change directory before resolving the executable, including relative PATH entries.
-        if let Err(error) = env::set_current_dir(directory) {
-            diagnostic(&format!("cd {}", directory.display()), error);
-            return 1;
-        }
-        status(command.env("PWD", directory).env("OLDPWD", previous))
     }
 
     const CHECKOUT_FD: &str = "TRURETURING_JUDGE_CHECKOUT_FD";
@@ -113,32 +88,35 @@ mod driver {
                 return 1;
             }
         }
-        let charge_capacity = policy::charge_capacity(
-            env::var_os("STRATALINT_CI_COMPUTE_BUDGET")
-                .unwrap_or_default()
-                .as_encoded_bytes(),
-            env::var_os("STRATALINT_CI_COMPUTE_ACTIVE")
-                .unwrap_or_default()
-                .as_encoded_bytes(),
-        );
-        // The runtime owns the checkout from Lake build through this last read.
-        let mut command = Command::new("python3");
-        command
-            .env_remove("STRATALINT_NATIVE_SOURCE_ROOT")
-            .env_remove(CHECKOUT_FD);
-        if charge_capacity {
-            command
-                .arg(root.join("tools/scripts/workflow/ci_compute.py"))
-                .args(["run", "--", "python3"]);
+        // The runtime owns the process group, allowance and private directory.
+        // This CLI stays single-threaded while setting the Inspector environment.
+        env::remove_var(CHECKOUT_FD);
+        match crate::capacity::run(&root) {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("trureturing-compiled-judge: {error}");
+                error
+                    .downcast_ref::<crate::capacity::ChildFailure>()
+                    .map_or(1, |e| e.0)
+            }
         }
-        in_directory(
-            command.args(CAPACITY_ARGS),
-            &root.join("tools/lean-inspector/tests"),
-            &root,
-        )
     }
 
-    pub fn main() -> u8 {
+    pub fn main() -> std::process::ExitCode {
+        let name = env::args_os().next().unwrap_or_default();
+        if Path::new(&name).file_name().is_some_and(|n| n == "python3") {
+            let args: Vec<_> = env::args_os().skip(1).collect();
+            let bytes: Vec<_> = args.iter().map(|arg| arg.as_encoded_bytes()).collect();
+            if policy::writer(&bytes) {
+                return trureturing_compiler_cache::typed::stream(&args[3]);
+            }
+            eprintln!("unexpected Inspector material command");
+            return std::process::ExitCode::from(2);
+        }
+        normal().into()
+    }
+
+    fn normal() -> u8 {
         let args: Vec<_> = env::args_os().skip(1).collect();
         let bytes: Vec<_> = args.iter().map(|arg| arg.as_encoded_bytes()).collect();
         match policy::entry(&bytes) {
@@ -156,5 +134,5 @@ mod driver {
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
-    driver::main().into()
+    driver::main()
 }

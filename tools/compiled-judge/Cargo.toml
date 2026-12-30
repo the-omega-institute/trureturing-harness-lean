@@ -6,6 +6,10 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+trureturing-compiler-cache = { path = "../../compiler-cache" }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "9.9.0", default-features = false }
 
 [[test]]
 name = "driver"

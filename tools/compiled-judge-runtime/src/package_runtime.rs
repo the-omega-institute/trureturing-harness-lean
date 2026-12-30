@@ -82,10 +82,10 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (count == 181 && unique == 181 && license && valid_paths),
+    ok == (count == 179 && unique == 179 && license && valid_paths),
 ))]
 fn runtime_manifest(count: usize, unique: usize, license: bool, valid_paths: bool) -> bool {
-    count == 181 && unique == 181 && license && valid_paths
+    count == 179 && unique == 179 && license && valid_paths
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures

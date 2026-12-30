@@ -311,7 +311,11 @@ pub mod runtime {
         pub root: std::path::PathBuf,
     }
 
-    fn fingerprint(root: &File, document: &[u8], paths: BTreeSet<String>) -> Result<String> {
+    pub(crate) fn fingerprint(
+        root: &File,
+        document: &[u8],
+        paths: BTreeSet<String>,
+    ) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut overall = Sha256::new();
         for path in paths {

@@ -549,7 +549,6 @@ mod native {
     const READER_HOST: &str = "TRURETURING_SHARD_READER_HOST";
     const READER_DLL: &str = "TRURETURING_SHARD_READER_DLL";
     pub(crate) const READER_GIT: &str = "TRURETURING_SHARD_READER_GIT";
-    const READER_DOTNET: &str = "TRURETURING_SHARD_READER_DOTNET";
     const PRODUCER_DLL: &str = "STRATALINT_LEAN_PRODUCER_DLL";
     const WORKER_PYTHON: &str = "TRURETURING_REPORT_WORKER_PYTHON";
     pub(crate) const WORKER_STAGE: &str = "TRURETURING_REPORT_WORKER_STAGE";
@@ -610,8 +609,45 @@ mod native {
         read_guard(&guard, true)?;
         let stage = tempfile::Builder::new().prefix(STAGE).tempdir_in(cache)?;
         let path = search_path(root, exe);
-        let python = executable(root, &path, "python3");
-        let mut child = command(python.as_deref().unwrap_or(Path::new("python3")));
+        let git = executable(root, &path, "git").ok_or("git is required")?;
+        let paired =
+            matches!(source_pin(root), Ok(false)) && require_file(&package.join(COMPANION)).is_ok();
+        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
+        let targets = env::var_os("TRURETURING_REPORT_TARGETS")
+            .map(PathBuf::from)
+            .is_some_and(|file| file.is_absolute() && is_executable(&file));
+        let operation = env::var_os("INPUT_OPERATION").unwrap_or_default();
+        let words: Vec<_> = tail.iter().map(|arg| arg.as_bytes()).collect();
+        if !super::native_lane(
+            paired,
+            full,
+            targets,
+            script.file_name().unwrap_or_default().as_bytes(),
+            operation.as_bytes(),
+            &words,
+        ) {
+            return Err("expected a bound Report publisher command".into());
+        }
+        let Some(python) = executable(root, &path, "python3") else {
+            // Search only the filtered PATH. Like execvp, skip entries
+            // that cannot contain a program, including non-directories.
+            use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+            let error =
+                path.iter()
+                    .find_map(|dir| match fs::metadata(root.join(dir).join("python3")) {
+                        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => None,
+                        Err(e) => Some(e),
+                        Ok(_) => Some(PermissionDenied.into()),
+                    });
+            return Ok(exec_error(
+                "Report worker",
+                error.unwrap_or_else(|| NotFound.into()),
+            ));
+        };
+        for tool in ["git", "dotnet", "python3", "bash"] {
+            symlink(exe, stage.path().join(tool))?;
+        }
+        let mut child = command(&python);
         child
             .current_dir(root)
             .arg("-B")
@@ -622,44 +658,10 @@ mod native {
             .env(READER_HOST, root)
             .env_remove("STRATALINT_LEAN_CACHE_DONOR_REPOSITORY")
             .env_remove(crate::lake::git::STAGE)
-            .env_remove(WORKER_STAGE)
-            .env_remove(WORKER_PYTHON);
-        let git = executable(root, &path, "git").ok_or("git is required")?;
-        symlink(exe, stage.path().join("git"))?;
-        child.env(READER_GIT, git);
-        let paired = python.filter(|_| {
-            matches!(source_pin(root), Ok(false)) && require_file(&package.join(COMPANION)).is_ok()
-        });
-        let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
-        let targets = env::var_os("TRURETURING_REPORT_TARGETS")
-            .map(PathBuf::from)
-            .is_some_and(|file| file.is_absolute() && is_executable(&file));
-        let operation = env::var_os("INPUT_OPERATION").unwrap_or_default();
-        let words: Vec<_> = tail.iter().map(|arg| arg.as_bytes()).collect();
-        if super::native_lane(
-            paired.is_some(),
-            full,
-            targets,
-            script.file_name().unwrap_or_default().as_bytes(),
-            operation.as_bytes(),
-            &words,
-        ) {
-            // Keep the private reader identity but never forward a miss to .NET.
-            child.env_remove(READER_DOTNET);
-        } else {
-            let dotnet = executable(root, &path, "dotnet").ok_or("dotnet is required")?;
-            child.env(READER_DOTNET, dotnet);
-        }
-        symlink(exe, stage.path().join("dotnet"))?;
-        if let Some(python) = paired {
-            symlink(exe, stage.path().join("python3"))?;
-            if full {
-                symlink(exe, stage.path().join("bash"))?;
-            }
-            child
-                .env(WORKER_PYTHON, python)
-                .env(WORKER_STAGE, stage.path());
-        }
+            .env_remove("TRURETURING_SHARD_READER_DOTNET")
+            .env(READER_GIT, git)
+            .env(WORKER_PYTHON, python)
+            .env(WORKER_STAGE, stage.path());
         child.env(
             "PATH",
             env::join_paths(
@@ -759,25 +761,16 @@ mod native {
                     .exec(),
             ));
         }
-        if let Some(name @ ("git" | "dotnet")) = name {
-            if name == "git" {
-                if let Some(code) = crate::lake::git::proxy(&exe, args) {
-                    return Ok(code);
-                }
+        if name == Some("dotnet") {
+            return crate::lake::dispatch(args, READER_HOST, READER_DLL, PRODUCER_DLL)
+                .ok_or_else(|| "missing shard reader command".into());
+        }
+        if let Some(name @ "git") = name {
+            if let Some(code) = crate::lake::git::proxy(&exe, args) {
+                return Ok(code);
             }
-            if name == "dotnet" {
-                if let Some(code) =
-                    crate::lake::dispatch(args, READER_HOST, READER_DLL, PRODUCER_DLL)
-                {
-                    return Ok(code);
-                }
-            }
-            let key = if name == "git" {
-                READER_GIT
-            } else {
-                READER_DOTNET
-            };
-            let program = PathBuf::from(env::var_os(key).ok_or("missing shard reader command")?);
+            let program =
+                PathBuf::from(env::var_os(READER_GIT).ok_or("missing shard reader command")?);
             if !program.is_absolute() || program.canonicalize().as_deref().ok() == Some(&exe) {
                 return Err(format!("invalid shard reader {name}").into());
             }

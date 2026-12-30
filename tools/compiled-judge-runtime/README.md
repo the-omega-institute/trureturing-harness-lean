@@ -141,9 +141,10 @@ With the paired worker and companion on a checkout without a tools pin,
 the publisher runs `report_progress.py` for `publish` (`work`) and
 `finalize-lane` (`cache-final-lane`). These exact calls require
 `FULL_BUILD=1` and an absolute executable `TRURETURING_REPORT_TARGETS`
-to run without a system .NET host. The private `dotnet` shim still routes
-the Rust shard reader and rejects other requests. Package checks still
-require the managed reader files. Other calls still require system .NET.
+as selected by the protected publisher. Unbound calls fail before the
+driver starts. The private `dotnet` shim accepts only the Rust shard
+reader command and never forwards to a system .NET host. Package checks
+still require the managed reader files.
 
 Both Report lanes use the selected checkout. The worker drops the donor
 environment setting. A source argument from an issued launcher is consumed

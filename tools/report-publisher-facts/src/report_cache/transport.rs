@@ -279,8 +279,6 @@ pub(super) fn compiler_inventory(
             return Ok(std::mem::take(rows));
         }
         let (parts, body) = reply.into_parts();
-        let mut message = Vec::new();
-        body.into_reader().take(8192).read_to_end(&mut message)?;
         let mut headers = std::collections::BTreeMap::new();
         for k in [
             "retry-after",
@@ -292,13 +290,20 @@ pub(super) fn compiler_inventory(
                 headers.insert(k.to_owned(), s.to_owned());
             }
         }
-        let suggested = crate::catalog_rate::runtime::retry_delay(
-            code,
-            &headers,
-            &String::from_utf8_lossy(&message),
-            attempt,
-        )
-        .map_err(|_| Failure::invalid("invalid GitHub rate limit header"))?;
+        // An interrupted error body must not discard a delay we already know.
+        let delay_for = |message: &str| {
+            crate::catalog_rate::runtime::retry_delay(code, &headers, message, attempt)
+                .map_err(|_| Failure::invalid("invalid GitHub rate limit header"))
+        };
+        let mut suggested = delay_for("")?;
+        if code == 403 && suggested.is_none() {
+            let mut message = Vec::new();
+            let read = body.into_reader().take(8192).read_to_end(&mut message);
+            suggested = delay_for(&String::from_utf8_lossy(&message))?;
+            if suggested.is_none() {
+                read?;
+            }
+        }
         let Some(seconds) = suggested else {
             return Err(Failure {
                 status: Some(code),

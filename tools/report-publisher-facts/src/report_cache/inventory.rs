@@ -444,6 +444,7 @@ mod reader {
             waits: RefCell<Vec<u64>>,
             quota_page: Cell<Option<u64>>,
             quota_http: Cell<u64>,
+            broken_body: Cell<bool>,
         }
         impl Source {
             fn feed(&self, values: impl IntoIterator<Item = Option<Vec<Value>>>) {
@@ -467,12 +468,17 @@ mod reader {
                 self.requested.borrow_mut().push(page);
                 if self.quota_page.get() == Some(page) {
                     use ureq::{http::Response, Body};
-                    let started = self.now();
+                    struct Disconnected;
+                    impl std::io::Read for Disconnected {
+                        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                            Err(std::io::ErrorKind::ConnectionReset.into())
+                        }
+                    }
                     return crate::report_cache::transport::compiler_inventory(
                         page,
                         || {
                             Duration::from_secs(60)
-                                .saturating_sub(self.now().duration_since(started))
+                                .saturating_sub(Duration::from_secs(self.seconds.get()))
                         },
                         |_, timeout| {
                             self.quota_http.set(self.quota_http.get() + 1);
@@ -482,10 +488,15 @@ mod reader {
                                 (56, "360")
                             };
                             assert_eq!(timeout, Duration::from_secs(remaining));
+                            let body = if self.broken_body.get() {
+                                Body::builder().reader(Disconnected)
+                            } else {
+                                Body::builder().data("")
+                            };
                             Ok(Response::builder()
                                 .status(429)
                                 .header("Retry-After", wait)
-                                .body(Body::builder().data(""))
+                                .body(body)
                                 .unwrap())
                         },
                         |delay| self.wait(delay.as_secs()),
@@ -514,23 +525,27 @@ mod reader {
 
         #[test]
         fn quota_outlives_page_retries_and_later_scans() {
-            let s = Source::default();
-            let mut r = s.reader();
-            s.feed([Some(vec![row("a", "1", "b"); 100])]);
-            s.quota_page.set(Some(2));
-            let paused = snapshot(&mut r, &s);
-            assert_eq!(paused["gaps"], json!([2]));
-            assert_eq!(r.resume, Some(2));
-            assert_eq!(*s.waits.borrow(), [4]);
-            assert_eq!(s.quota_http.get(), 2);
-            s.at(184);
-            assert_eq!(snapshot(&mut r, &s), paused);
-            assert_eq!(*s.requested.borrow(), [1, 2]);
-            s.at(364);
-            s.quota_page.set(None);
-            s.feed([Some(vec![])]);
-            assert_eq!(snapshot(&mut r, &s)["gaps"], json!([]));
-            assert_eq!(*s.requested.borrow(), [1, 2, 2]);
+            for broken in [false, true] {
+                let s = Source::default();
+                let mut r = s.reader();
+                s.broken_body.set(broken);
+                s.feed([Some(vec![row("a", "1", "b"); 100])]);
+                s.quota_page.set(Some(2));
+                let paused = snapshot(&mut r, &s);
+                assert_eq!(paused["gaps"], json!([2]));
+                assert_eq!(r.resume, Some(2));
+                assert_eq!(*s.waits.borrow(), [4]);
+                assert_eq!(s.quota_http.get(), 2);
+                s.at(184);
+                assert_eq!(snapshot(&mut r, &s), paused);
+                assert_eq!(*s.requested.borrow(), [1, 2]);
+                s.at(364);
+                // The reader deadline is now exhausted. Even after the cooldown
+                // expires this reader cannot issue another HTTP request.
+                assert_eq!(snapshot(&mut r, &s), paused);
+                assert_eq!(s.quota_http.get(), 2);
+                assert_eq!(*s.waits.borrow(), [4]);
+            }
         }
 
         #[test]

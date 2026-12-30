@@ -136,6 +136,13 @@ fn judge_plan(groups: usize, downstream: bool, actual: &[&[u8]], expected: &[&[u
     true
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(accept => ensures
+    accept == (regular && executable),
+))]
+fn usable_driver(regular: bool, executable: bool) -> bool {
+    regular && executable
+}
+
 // Only the owner charges the child. Signed zero also means exhausted.
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid == (bits <= 0x40d5180000000000u64 || bits == 0x8000000000000000u64),
@@ -449,8 +456,9 @@ mod native {
                                     ))
                                 }
                             };
-                            capacity.env("PATH", &path);
-                            launch(reg().env("PATH", path).arg("env").arg(program))?
+                            // Restrict the Inspector's search *after* Lake has
+                            // constructed its environment, including package bins.
+                            launch(reg().args(["env", "/usr/bin/env"]).arg(path).arg(program))?
                         }
                         Stage::TypedCapacity => {
                             require_program(root, PRODUCER_BIN, "inputDiscovery")?;
@@ -553,18 +561,31 @@ mod native {
     // inside compiledJudgeTests. Bind it privately to the matching Rust driver.
     // The driver accepts only the Inspector stream protocol under that name.
     fn writer_path(root: &Path, private: &Path, program: &OsStr) -> io::Result<OsString> {
-        use std::os::unix::fs::{symlink, PermissionsExt};
+        use rustix::fs::{access, Access};
+        use std::os::unix::fs::symlink;
         let path = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let name = Path::new(program)
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let mut failure = io::ErrorKind::NotFound;
         for dir in env::split_paths(&path) {
-            let driver = root.join(dir).join(program);
+            let driver = root.join(dir).join(name);
             match fs::metadata(&driver) {
-                Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {
+                Ok(m) if usable_driver(m.is_file(), access(&driver, Access::EXEC_OK).is_ok()) => {
                     let bin = private.join("writer");
+                    let mut binding = OsString::from("PATH=");
+                    binding.push(env::join_paths([&bin]).map_err(io::Error::other)?);
                     fs::create_dir(&bin)?;
-                    symlink(&driver, bin.join("python3"))?;
-                    return env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))
-                        .map_err(io::Error::other);
+                    // Both invocations use the very same selected file. No
+                    // second PATH search for the driver or interpreter fallback.
+                    symlink(&driver, program)?;
+                    symlink(name, bin.join("python3"))?;
+                    if env::var_os("STRATALINT_INSPECTOR_PROFILE").as_deref()
+                        == Some(OsStr::new("1"))
+                    {
+                        symlink("/bin/ps", bin.join("ps"))?;
+                    }
+                    return Ok(binding);
                 }
                 Ok(_) => failure = io::ErrorKind::PermissionDenied,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),

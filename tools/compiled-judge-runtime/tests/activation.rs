@@ -408,17 +408,16 @@ mod controls {
         writeln!(order, "{name}").unwrap();
     }
 
-    fn assert_writer(root: &Path, bin: &Path) {
-        let path = env::var_os("PATH").unwrap();
-        let mut dirs = env::split_paths(&path);
-        let private = dirs.next().unwrap();
+    fn assert_writer(root: &Path, bin: &Path, private: &Path) {
         assert!(private.starts_with(root.join(CACHE)));
         assert_eq!(
             fs::read_link(private.join("python3")).unwrap(),
+            Path::new(DRIVER)
+        );
+        assert_eq!(
+            fs::read_link(private.join(DRIVER)).unwrap(),
             bin.join(DRIVER)
         );
-        assert_eq!(dirs.next().unwrap(), bin);
-        assert_eq!(dirs.next(), None);
     }
 
     fn judge_lake(args: &[String]) {
@@ -473,9 +472,11 @@ mod controls {
             }
             "env" => {
                 record_judge_stage("compiled");
-                assert_writer(&root, Path::new(&env::var_os("FAKE_BIN").unwrap()));
-                assert_eq!(args.len(), 4);
-                assert_eq!(Path::new(&args[3]), program);
+                assert_eq!(args.len(), 6);
+                assert_eq!(args[3], "/usr/bin/env");
+                let private = Path::new(args[4].strip_prefix("PATH=").unwrap());
+                assert_writer(&root, Path::new(&env::var_os("FAKE_BIN").unwrap()), private);
+                assert_eq!(Path::new(&args[5]), program);
                 assert_eq!(fs::read(program).unwrap(), source);
                 assert_eq!(
                     fs::read(root.join(JUDGE_LIBRARY).join("Fixture.olean")).unwrap(),
@@ -518,7 +519,8 @@ mod controls {
         // SAFETY: fcntl only checks that the runtime kept its descriptor open.
         assert_ne!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
         let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
-        assert_writer(&host, &bin);
+        let invoked = PathBuf::from(env::args_os().next().unwrap());
+        assert_writer(&host, &bin, invoked.parent().unwrap());
         for key in [
             "STRATALINT_LEAN_PRODUCER_DLL",
             "STRATALINT_NATIVE_DOTNET_CLI",
@@ -4303,6 +4305,17 @@ mod controls {
         Fixture::assert_run(f.runtime().env("TERMINATE", "1").output().unwrap(), 143, "");
 
         shared_snapshot(&f, || f.runtime(), true);
+
+        let shadow = f.host.join("shadow");
+        fs::create_dir(&shadow).unwrap();
+        let denied = shadow.join(DRIVER);
+        fs::write(&denied, "wrong executable").unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o001)).unwrap();
+        // A privileged process can execute a file with just the other bit.
+        if rustix::fs::access(&denied, rustix::fs::Access::EXEC_OK).is_err() {
+            let path = env::join_paths([&shadow, &f.bin]).unwrap();
+            Fixture::assert_run(f.runtime().env("PATH", path).output().unwrap(), 0, "");
+        }
 
         fs::remove_file(f.bin.join(DRIVER)).unwrap();
         Fixture::assert_run(f.invoke(), 127, DRIVER);

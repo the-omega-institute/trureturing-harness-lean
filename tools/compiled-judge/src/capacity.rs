@@ -77,25 +77,39 @@ struct Fixture {
 impl Fixture {
     fn prepare(host: &Path, root: PathBuf) -> Result<Self> {
         fs::create_dir(&root)?;
-        let search = execute(
-            Command::new("lake")
-                .current_dir(host)
-                .env("PWD", host)
-                .args([
-                    "-d",
-                    "tools/lean-inspector-reg",
-                    "env",
-                    "printenv",
-                    "LEAN_PATH",
-                ]),
-            &root,
-        )?;
+        // BSD printenv accepts a single name. Do not dump the full environment.
+        let query = |name: &str| {
+            execute(
+                Command::new("lake")
+                    .current_dir(host)
+                    .env("PWD", host)
+                    .args(["-d", "tools/lean-inspector-reg", "env", "printenv", name]),
+                &root,
+            )
+        };
+        let search = query("LEAN_PATH")?;
         let search = search.trim_end_matches(['\n', '\r']);
-        if search.is_empty() || search.contains('\n') {
-            return Err("invalid Reg LEAN_PATH".into());
+        let sysroot = query("LEAN_SYSROOT")?;
+        let sysroot = sysroot.trim_end_matches(['\n', '\r']);
+        if !policy::lean_environment(
+            !search.is_empty(),
+            !search.contains(['\n', '\r']),
+            Path::new(sysroot).is_absolute(),
+            !sysroot.contains(['\n', '\r']),
+        ) {
+            return Err("invalid Reg LEAN_PATH or LEAN_SYSROOT".into());
         }
+        // Lean.findSysroot otherwise invokes lean through the private PATH.
+        env::set_var("LEAN_SYSROOT", sysroot);
         let paths = env::split_paths(search).map(|p| host.join(p));
         env::set_var("LEAN_PATH", env::join_paths(paths)?);
+        // The launcher binds the selected executable in a private sibling.
+        // Discovery and Inspector have absolute paths and need no other bins.
+        let writer = root
+            .parent()
+            .ok_or("invalid runtime scratch")?
+            .join("writer");
+        env::set_var("PATH", env::join_paths([writer])?);
         env::set_var("PWD", &root);
         env::set_var("TMPDIR", &root);
         let bin = host.join(BUILD).join("producer/bin");
@@ -335,7 +349,8 @@ fn artifact(row: &[String; 6], bytes: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>)> {
     zip.by_name("raw-lean-report.json")?.read_to_end(&mut raw)?;
     let data: Value = serde_json::from_slice(&raw)?;
     let module = &data["modules"][0];
-    let records = module["information_templates"]["records"]
+    let templates = &module["information_templates"];
+    let records = templates["records"]
         .as_array()
         .ok_or("missing typed records")?;
     let source = Path::new(&row[2]).strip_prefix(&row[0])?;
@@ -343,7 +358,20 @@ fn artifact(row: &[String; 6], bytes: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>)> {
     if !policy::evidence(
         records.len(),
         records.iter().all(|v| {
-            policy::binding(
+            let key = &v["key"];
+            let matches = |field: &str| {
+                templates[field]
+                    .as_array()
+                    .is_some_and(|a| a.as_slice() == std::slice::from_ref(key))
+            };
+            policy::occurrence(
+                key["root"] == row[1],
+                ["theorem", "catalog", "object_arena"]
+                    .iter()
+                    .all(|k| key[*k].as_str().is_some_and(|s| !s.is_empty())),
+                matches("inventory"),
+                matches("registered"),
+            ) && policy::binding(
                 v["state"] == "declared_validated",
                 v["bridge_kind"] == "source-equivalence",
                 v["key"]["registration_module"] == row[1],
@@ -362,6 +390,10 @@ fn artifact(row: &[String; 6], bytes: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>)> {
     // The batch validator has checked the material bindings. Consume every
     // member again from the published bytes, including its CRC.
     let mut nested = ZipArchive::new(Cursor::new(&materials))?;
+    let declarations = module["declarations"].as_array().map_or(0, Vec::len);
+    if !policy::populated(declarations, nested.len()) {
+        return Err(format!("empty declarations or materials for {}", row[1]).into());
+    }
     for i in 0..nested.len() {
         io::copy(&mut nested.by_index(i)?, &mut io::sink())?;
     }

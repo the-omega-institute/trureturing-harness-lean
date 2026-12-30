@@ -150,10 +150,26 @@ pub fn split_trace(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (count > 0 && records && module && source && digest),
+    ok == (count == 1 && records && module && source && digest),
 ))]
 pub fn evidence(count: usize, records: bool, module: bool, source: bool, digest: bool) -> bool {
-    count > 0 && records && module && source && digest
+    count == 1 && records && module && source && digest
+}
+
+// Each NativeCapacity target registers exactly one source-bound occurrence.
+// This is a fixture invariant, not a restriction on ordinary Report modules.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (root && named && inventory && registered),
+))]
+pub fn occurrence(root: bool, named: bool, inventory: bool, registered: bool) -> bool {
+    root && named && inventory && registered
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (declarations > 0 && members > 0),
+))]
+pub fn populated(declarations: usize, members: usize) -> bool {
+    declarations > 0 && members > 0
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
@@ -326,4 +342,16 @@ pub fn comparison(case: Case) -> Compare {
         Case::Compare(_, false) => Compare::SaveDistinct,
         Case::Compare(_, true) | Case::Retry => Compare::CheckDistinct,
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (present && single_path && absolute && single_root),
+))]
+pub fn lean_environment(
+    present: bool,
+    single_path: bool,
+    absolute: bool,
+    single_root: bool,
+) -> bool {
+    present && single_path && absolute && single_root
 }

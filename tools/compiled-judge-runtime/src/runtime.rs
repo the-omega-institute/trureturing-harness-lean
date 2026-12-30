@@ -146,8 +146,8 @@ mod native {
         Ok(paths)
     }
 
-    fn judge_command(root: &Path, scratch: &Path) -> Command {
-        let mut driver = command(DRIVER);
+    fn judge_command(root: &Path, stage: &Path) -> Command {
+        let mut driver = command(stage.join("writer").join(DRIVER));
         driver
             .current_dir(root)
             .arg("--typed-capacity-root")
@@ -158,7 +158,7 @@ mod native {
             .env_remove("LEAN_SRC_PATH")
             .env_remove("STRATALINT_LEAN_PRODUCER_DLL")
             .env_remove("STRATALINT_NATIVE_DOTNET_CLI")
-            .env("TRURETURING_JUDGE_SCRATCH", scratch);
+            .env("TRURETURING_JUDGE_SCRATCH", stage.join("capacity"));
         driver
     }
 
@@ -304,7 +304,7 @@ mod native {
                     "python3",
                 )
             }
-            Entry::Judge => (judge_command(&root, &stage.path().join("capacity")), DRIVER),
+            Entry::Judge => (judge_command(&root, stage.path()), DRIVER),
             Entry::Build | Entry::ReadDependencies => {
                 unreachable!("public builds run before shared installation")
             }

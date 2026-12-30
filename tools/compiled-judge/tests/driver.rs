@@ -31,16 +31,22 @@ fn child(program: &str) {
     assert_eq!(env::var("INHERITED").unwrap(), "value with spaces");
     if program == "lake" {
         assert_eq!(env::current_dir().unwrap(), host);
+        assert_eq!(args.len(), 5);
         assert_eq!(
-            args,
-            [
-                "-d",
-                "tools/lean-inspector-reg",
-                "env",
-                "printenv",
-                "LEAN_PATH"
-            ]
+            args[..4],
+            ["-d", "tools/lean-inspector-reg", "env", "printenv"]
         );
+        if args[4] == "LEAN_SYSROOT" {
+            if fail == "sysroot" {
+                println!("relative");
+            } else if fail == "sysroot-multiple" {
+                println!("/first\n/other");
+            } else {
+                println!("/lean toolchain");
+            }
+            return;
+        }
+        assert_eq!(args[4], "LEAN_PATH");
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).unwrap();
         assert_eq!(input, "inherited stdin\n");
@@ -55,6 +61,7 @@ fn child(program: &str) {
         return;
     }
     assert_eq!(env::current_dir().unwrap(), scratch);
+    assert_eq!(env::var("LEAN_SYSROOT").unwrap(), "/lean toolchain");
     assert_eq!(
         env::var("LEAN_PATH").unwrap(),
         format!("{}/lib with spaces:/other", host.display())
@@ -81,6 +88,7 @@ fn child(program: &str) {
         return;
     }
     assert_eq!(program, "reportInspector");
+    assert_eq!(env::var_os("PATH").unwrap(), base.join("writer"));
     assert_eq!(args[0], "--request-file");
     let request: Vec<String> = serde_json::from_slice(&fs::read(&args[1]).unwrap()).unwrap();
     let mut it = request.iter().map(String::as_str).peekable();
@@ -112,10 +120,42 @@ fn child(program: &str) {
         } else {
             "Nat"
         };
-        write!(protocol, "chunks\n{}\n{body}0\n", body.len()).unwrap();
+        if fail != "no-statements" {
+            write!(protocol, "chunks\n{}\n{body}0\n", body.len()).unwrap();
+        }
+        let key = json!({"root":module, "registration_module":module,
+            "theorem":"t", "catalog":"c", "object_arena":"a"});
         let mut row = json!({"module":module,"source_path":src,"source_sha256":sha,"imports":[],
             "declarations":[{"name":"d","name_key":"d","kind":"theorem","include_in_statement":true,"axioms":[],"material_file":file}],
-            "information_templates":{"inventory":[],"registered":[],"records":[{"bridge_kind":"source-equivalence","state":"declared_validated","key":{"registration_module":module},"registration_source_path":src}],"schema_version":1}});
+            "information_templates":{"inventory":[key],"registered":[key],"records":[{"bridge_kind":"source-equivalence","state":"declared_validated","key":key,"registration_source_path":src}],"schema_version":1}});
+        if fail == "no-statements" {
+            row["declarations"] = json!([]);
+        }
+        if fail == "inventory" {
+            row["information_templates"]["inventory"] = json!([]);
+        }
+        if fail == "registered" {
+            row["information_templates"]["registered"][0]["theorem"] = json!("wrong");
+        }
+        if fail == "duplicate" {
+            let evidence = &mut row["information_templates"];
+            for field in ["records", "inventory", "registered"] {
+                let duplicate = evidence[field][0].clone();
+                evidence[field].as_array_mut().unwrap().push(duplicate);
+            }
+        }
+        if fail == "root" || fail == "unnamed" {
+            let mut bad_key = key;
+            if fail == "root" {
+                bad_key["root"] = json!("other");
+            } else {
+                bad_key["catalog"] = json!("");
+            }
+            let evidence = &mut row["information_templates"];
+            evidence["inventory"][0] = bad_key.clone();
+            evidence["registered"][0] = bad_key.clone();
+            evidence["records"][0]["key"] = bad_key;
+        }
         if fail == "owner" {
             row["information_templates"]["records"][0]["key"]["registration_module"] =
                 json!("Other");
@@ -183,7 +223,15 @@ fn child(program: &str) {
     }
     assert_eq!(
         reply.stdout,
-        format!("{}done\n", "ok\n".repeat(rows.len())).as_bytes()
+        format!(
+            "{}done\n",
+            "ok\n".repeat(if fail == "no-statements" {
+                0
+            } else {
+                rows.len()
+            })
+        )
+        .as_bytes()
     );
     let mut prior = vec![];
     if let Some(path) = index {
@@ -246,13 +294,13 @@ impl Fixture {
             .join(format!("judge-{}", process::id()));
         DirBuilder::new().mode(0o700).create(&base).unwrap();
         let fixture = Self(base);
-        for dir in ["caller", "bin"] {
+        for dir in ["caller", "bin", "writer"] {
             fs::create_dir_all(fixture.0.join(dir)).unwrap();
         }
         symlink(env::current_exe().unwrap(), fixture.0.join("bin/lake")).unwrap();
         symlink(
             env!("CARGO_BIN_EXE_trureturing-compiled-judge"),
-            fixture.0.join("bin/python3"),
+            fixture.0.join("writer/python3"),
         )
         .unwrap();
         let host = fixture.0.join("host with spaces");
@@ -350,7 +398,7 @@ fn main() {
         ["-I", "tools/lean-inspector/materials.py", "compact", "out"],
     ] {
         check(
-            &Command::new(f.0.join("bin/python3"))
+            &Command::new(f.0.join("writer/python3"))
                 .args(bad)
                 .current_dir(&f.0)
                 .output()
@@ -423,6 +471,8 @@ fn main() {
     for (fail, code) in [
         ("lake", 41),
         ("signal", 143),
+        ("sysroot", 1),
+        ("sysroot-multiple", 1),
         ("discovery", 43),
         ("empty", 1),
         ("owner", 1),
@@ -431,6 +481,12 @@ fn main() {
         ("retry", 1),
         ("truncated", 1),
         ("records", 1),
+        ("inventory", 1),
+        ("registered", 1),
+        ("duplicate", 1),
+        ("root", 1),
+        ("unnamed", 1),
+        ("no-statements", 1),
         ("state", 1),
         ("bridge", 1),
         ("source", 1),

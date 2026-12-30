@@ -1,4 +1,4 @@
-//! Start the shard writer under the physical cache lock. A prebuilt member
+//! Start the shard writer under the checkout guard. A prebuilt member
 //! list still goes through full admission.
 #[cfg(not(verus_keep_ghost))]
 use super::*;

@@ -161,7 +161,7 @@ mod tests {
             fs::write(lake.join(name).join("old.olean"), "old")?;
         }
         fs::write(root.join("lakefile.toml"), "name = 'trureturing'")?;
-        let admission = acquire(&root, &root.join("config"), &root.join("guards")).unwrap();
+        let admission = acquire(&root, &root.join("config")).unwrap();
         Ok((tmp, admission))
     }
 

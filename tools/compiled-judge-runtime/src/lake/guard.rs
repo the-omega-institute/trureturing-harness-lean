@@ -58,12 +58,3 @@ pub(crate) fn checkout(root: &std::path::Path) -> Result<std::fs::File, Failure>
     dir.try_lock().map_err(|e| failure(true, e.into()))?;
     Ok(dir)
 }
-
-// Older issued readers only coordinate through this per-home path.
-#[cfg(not(verus_keep_ghost))]
-pub(crate) fn path(physical: &std::path::Path, guards: &std::path::Path) -> std::path::PathBuf {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::ffi::OsStrExt;
-    let key = Sha256::digest(physical.as_os_str().as_bytes());
-    guards.join(format!("{key:x}.lock"))
-}

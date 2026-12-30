@@ -1114,13 +1114,6 @@ mod controls {
         "input directory/members.json",
     ];
 
-    fn writer_lock(home: &Path, root: &Path) -> PathBuf {
-        use sha2::{Digest, Sha256};
-        let key = Sha256::digest(root.join(".lake").as_os_str().as_encoded_bytes());
-        home.join(".cache/stratalint-lean-cache-guards")
-            .join(format!("{key:x}.lock"))
-    }
-
     fn wait_for_release(root: &Path) -> ! {
         fs::write(root.join("ready"), "").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
@@ -1270,10 +1263,7 @@ mod controls {
             fs::read_to_string(&args[5]).unwrap(),
             r#"{"reports":["A"],"inputs":["A"],"prebuilt":true}"#
         );
-        for lock in [
-            writer_lock(&root, &root),
-            root.join(CACHE).join("install.lock"),
-        ] {
+        for lock in [root.clone(), root.join(CACHE).join("install.lock")] {
             assert!(matches!(
                 File::open(lock).unwrap().try_lock(),
                 Err(fs::TryLockError::WouldBlock)
@@ -2065,7 +2055,7 @@ mod controls {
         let f = Fixture::worker();
         symlink(env::current_exe().unwrap(), f.bin.join("lake")).unwrap();
         let root = &f.host;
-        let lock = writer_lock(root, root);
+        let cache = root.join(".cache");
         let launch = |tail: &[&str]| {
             let mut call = f.launch(tail);
             call.env("FULL_BUILD", "1")
@@ -2087,7 +2077,7 @@ mod controls {
         let pin = root.join("lake-manifest.json");
         fs::remove_file(&pin).unwrap();
         Fixture::assert_run(invoke(), 2, "pin files are absent");
-        assert!(!lock.exists());
+        assert!(!cache.exists());
 
         let revision = lake_manifests(root, root);
         fs::create_dir(root.join("input directory")).unwrap();
@@ -2106,17 +2096,9 @@ mod controls {
             stamp.to_string(),
         )
         .unwrap();
-        fs::create_dir_all(&lock).unwrap();
-        Fixture::assert_run(
-            invoke(),
-            2,
-            &format!(
-                "LEAN_PRODUCER_FAILED Access to the path '{}' is denied.",
-                lock.display()
-            ),
-        );
-        fs::remove_dir(&lock).unwrap();
-        let guard = File::create(&lock).unwrap();
+        // The checkout guard must work even if HOME cannot hold a cache.
+        fs::write(&cache, "untouched").unwrap();
+        let guard = File::open(root).unwrap();
         guard.try_lock().unwrap();
         Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
         // An unreadable pin must still take precedence over contention.
@@ -2154,6 +2136,10 @@ mod controls {
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("mise.toml"), "pin").unwrap();
         symlink(env::current_exe().unwrap(), build.bin.join("lake")).unwrap();
+        let other_profile = build.host.join("Meta/lean-build-workspace");
+        fs::create_dir(&other_profile).unwrap();
+        fs::write(other_profile.join("mise.toml"), "pin").unwrap();
+        fs::write(build.host.join("Reg/lakefile.toml"), "reg").unwrap();
         for home in [root, &build.host] {
             let mut public = build
                 .runtime()
@@ -2168,6 +2154,16 @@ mod controls {
                 .unwrap();
             wait_for_root(&mut public);
             Fixture::assert_run(invoke(), 2, "canonical cache writer guard is busy");
+            // Same HOME, different checkout. The first writer remains live.
+            let independent = build
+                .runtime()
+                .env("HOME", home)
+                .arg("build")
+                .args(TEST_TARGETS)
+                .output()
+                .unwrap();
+            Fixture::assert_run(independent, 0, "");
+            assert!(public.try_wait().unwrap().is_none());
             cancel(&mut public, libc::SIGINT);
         }
         Fixture::assert_run(invoke(), 2, "COLD_BUILD_REFUSED");
@@ -2408,7 +2404,7 @@ mod controls {
                 fs::read(other.join(".lake/build/lib/lean/A.zip")).unwrap(),
                 b"original"
             );
-            assert!(!writer_lock(root, &other).exists());
+            assert_eq!(fs::read(&cache).unwrap(), b"untouched");
             assert!(!root.join("unexpected-git").exists());
             let matched = launch(lane).output().unwrap();
             Fixture::assert_run(matched.clone(), 2, "COLD_BUILD_REFUSED");
@@ -2421,6 +2417,7 @@ mod controls {
             fs::remove_dir_all(&lake).unwrap();
         }
         guard.try_lock().unwrap();
+        assert!(!build.host.join(".cache").exists());
     }
 
     fn mock_report_child(name: &str, args: &[String]) {
@@ -3402,7 +3399,7 @@ mod controls {
             assert!(start.elapsed() < std::time::Duration::from_secs(8));
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let guard = File::open(writer_lock(f.host.parent().unwrap(), &f.host)).unwrap();
+        let guard = File::open(&f.host).unwrap();
         guard.try_lock().unwrap();
         cancel(&mut preparing, libc::SIGTERM);
         guard.unlock().unwrap();
@@ -3430,6 +3427,7 @@ mod controls {
             .file_name()
             .to_string_lossy()
             .starts_with(".lean-build-")));
+        assert!(!f.host.parent().unwrap().join(".cache").exists());
         symlink(f.host.join("D5"), f.host.join(".lake")).unwrap();
         Fixture::assert_run(named().output().unwrap(), 1, "expected a directory");
     }

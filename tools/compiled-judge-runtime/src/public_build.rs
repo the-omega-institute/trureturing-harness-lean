@@ -143,6 +143,14 @@ fn usable_driver(regular: bool, executable: bool) -> bool {
     regular && executable
 }
 
+// As for execve search in workspace, a non-directory PATH entry is a miss.
+#[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
+    skip == (missing || not_directory),
+))]
+fn absent_driver(missing: bool, not_directory: bool) -> bool {
+    missing || not_directory
+}
+
 // Only the owner charges the child. Signed zero also means exhausted.
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid == (bits <= 0x40d5180000000000u64 || bits == 0x8000000000000000u64),
@@ -588,8 +596,16 @@ mod native {
                     return Ok(binding);
                 }
                 Ok(_) => failure = io::ErrorKind::PermissionDenied,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => failure = e.kind(),
+                Err(e)
+                    if absent_driver(
+                        e.kind() == io::ErrorKind::NotFound,
+                        e.kind() == io::ErrorKind::NotADirectory,
+                    ) =>
+                {
+                    ()
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => failure = e.kind(),
+                Err(e) => return Err(e),
             }
         }
         Err(failure.into())

@@ -345,13 +345,8 @@ pub fn comparison(case: Case) -> Compare {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (present && single_path && absolute && single_root),
+    ok == (valid && single_line),
 ))]
-pub fn lean_environment(
-    present: bool,
-    single_path: bool,
-    absolute: bool,
-    single_root: bool,
-) -> bool {
-    present && single_path && absolute && single_root
+pub fn lean_value(valid: bool, single_line: bool) -> bool {
+    valid && single_line
 }

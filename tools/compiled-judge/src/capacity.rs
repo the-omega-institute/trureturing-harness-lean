@@ -88,21 +88,22 @@ impl Fixture {
             )
         };
         let search = query("LEAN_PATH")?;
-        let search = search.trim_end_matches(['\n', '\r']);
+        let search = search.strip_suffix('\n').unwrap_or(&search);
+        if !policy::lean_value(!search.is_empty(), !search.contains(['\n', '\r'])) {
+            return Err("invalid Reg LEAN_PATH".into());
+        }
+        let paths = env::join_paths(env::split_paths(search).map(|p| host.join(p)))?;
         let sysroot = query("LEAN_SYSROOT")?;
-        let sysroot = sysroot.trim_end_matches(['\n', '\r']);
-        if !policy::lean_environment(
-            !search.is_empty(),
-            !search.contains(['\n', '\r']),
+        let sysroot = sysroot.strip_suffix('\n').unwrap_or(&sysroot);
+        if !policy::lean_value(
             Path::new(sysroot).is_absolute(),
             !sysroot.contains(['\n', '\r']),
         ) {
-            return Err("invalid Reg LEAN_PATH or LEAN_SYSROOT".into());
+            return Err("invalid Reg LEAN_SYSROOT".into());
         }
         // Lean.findSysroot otherwise invokes lean through the private PATH.
         env::set_var("LEAN_SYSROOT", sysroot);
-        let paths = env::split_paths(search).map(|p| host.join(p));
-        env::set_var("LEAN_PATH", env::join_paths(paths)?);
+        env::set_var("LEAN_PATH", paths);
         // The launcher binds the selected executable in a private sibling.
         // Discovery and Inspector have absolute paths and need no other bins.
         let writer = root

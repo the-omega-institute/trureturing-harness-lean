@@ -4318,9 +4318,13 @@ mod controls {
         }
 
         fs::remove_file(f.bin.join(DRIVER)).unwrap();
+        let path = env::join_paths([f.bin.clone(), f.bin.join("git")]).unwrap();
+        let with_file = || f.runtime().env("PATH", &path).output().unwrap();
         Fixture::assert_run(f.invoke(), 127, DRIVER);
+        Fixture::assert_run(with_file(), 127, DRIVER);
         fs::write(f.bin.join(DRIVER), "unexecutable").unwrap();
         Fixture::assert_run(f.invoke(), 126, DRIVER);
+        Fixture::assert_run(with_file(), 126, DRIVER);
     }
 
     fn shared_snapshot(f: &Fixture, launch: impl Fn() -> Command, judge: bool) {

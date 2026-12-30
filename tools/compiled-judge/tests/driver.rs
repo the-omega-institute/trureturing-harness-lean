@@ -37,6 +37,9 @@ fn child(program: &str) {
             ["-d", "tools/lean-inspector-reg", "env", "printenv"]
         );
         if args[4] == "LEAN_SYSROOT" {
+            if fail == "empty-path" || fail == "sysroot-error" {
+                process::exit(41);
+            }
             if fail == "sysroot" {
                 println!("relative");
             } else if fail == "sysroot-multiple" {
@@ -57,7 +60,11 @@ fn child(program: &str) {
         if fail == "lake" {
             process::exit(41);
         }
-        println!("lib with spaces:/other");
+        if fail == "empty-path" {
+            println!();
+        } else {
+            println!("lib with spaces:/other");
+        }
         return;
     }
     assert_eq!(env::current_dir().unwrap(), scratch);
@@ -471,6 +478,8 @@ fn main() {
     for (fail, code) in [
         ("lake", 41),
         ("signal", 143),
+        ("empty-path", 1),
+        ("sysroot-error", 41),
         ("sysroot", 1),
         ("sysroot-multiple", 1),
         ("discovery", 43),

@@ -25,7 +25,6 @@ mod prebuilt;
 #[cfg(verus_keep_ghost)]
 mod profile_package;
 mod public_build;
-mod reader_git;
 mod report_inventory;
 mod report_ready;
 mod report_shard;

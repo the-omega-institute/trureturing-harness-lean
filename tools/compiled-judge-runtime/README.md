@@ -156,11 +156,8 @@ The fallback retains the checkout descriptor. Its own receipt and Lake output st
 
 Verus checks the production decisions for receipt completeness, fallback count, exit precedence, Git routing, admission, repair, failure, cleanup, archive selection, observation and exit. Native tests cover path and file identity, process groups, signal delivery, JSON and filesystem effects. The directory lock coordinates participating writers. It cannot serialize arbitrary external filesystem changes.
 
-For explicit Mathlib module roots, run
-`trureturing-compiled-judge-runtime --host-root HOST fetch-mathlib-roots ROOT ...`.
-At least one `Mathlib` or dotted `Mathlib.*` module name is required. The runtime passes each root unchanged to guarded `lake exe cache get`. Options, file paths and glob expressions are outside this named-root command. The compile-layer `fetch-mathlib` entry accepts no suffix arguments.
-
-This named-root entry also accepts hosts with `Meta/tools-release.json`. If the aggregate archive is installed, the runtime checks its pin and installation stamp under the shared install lock, uses the host's prepared Reg workspace and launches the packaged managed reader and Git adapter. It honors a supplied managed reader override. If the archive is absent, the runtime adds the files its workspace needs through the regular snapshot admission. Occupied paths with different contents cause a refusal. Other entries require the aggregate pin to be absent.
+The compile-layer `fetch-mathlib` entry accepts no suffix arguments.
+For local work, use the host's targeted build. Lake compiles missing dependencies in the current checkout.
 
 ## Build the high-memory roots
 

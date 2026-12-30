@@ -210,15 +210,38 @@ mod native {
     use crate::workspace::native::*;
     use std::env;
     use std::ffi::{OsStr, OsString};
-    use std::fs::{self, OpenOptions};
+    use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
 
+    const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
+    const ARCHIVE_STAMP: &str = "tools/.release-sha256";
     const READERS: &str = "tools/scripts/worktree";
     const RECOVERY: &str = include_str!("../recovery-sources.txt");
+
+    fn installed_archive(root: &Path) -> Result<()> {
+        let stamp = root.join(ARCHIVE_STAMP);
+        require_file(&stamp)?;
+        let pin: serde_json::Value = serde_json::from_reader(File::open(root.join(ISSUER))?)?;
+        let digest = pin["sha256"]
+            .as_str()
+            .filter(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            .ok_or("invalid SHA-256 in Meta/tools-release.json")?;
+        if fs::read_to_string(&stamp)?.trim() != digest {
+            return Err(
+                "the installed tools archive does not match Meta/tools-release.json".into(),
+            );
+        }
+        Ok(())
+    }
 
     fn source_pin(root: &Path) -> Result<bool> {
         if !directories(root, Path::new("Meta"), false)? || kind(&root.join(ISSUER))?.is_none() {

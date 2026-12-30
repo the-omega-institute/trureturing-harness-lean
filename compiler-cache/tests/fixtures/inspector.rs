@@ -520,6 +520,53 @@ pub(super) fn exercise(program: &str) {
     run(&[&z], "100", "ok", 0);
     assert_eq!(verify(&pending("Z"), "Z", &exe), fingerprint);
     let saved = fs::read(root.join(source)).unwrap();
+    // A required glob can still match after losing one producer input.
+    // Check the exact provenance of the pending archive in both cases.
+    {
+        let (first, last) = ("tools/pins/A.rs", "tools/pins/B.rs");
+        fs::create_dir(root.join("tools/pins")).unwrap();
+        d.file(last, "beta");
+        d.file(first, "alpha");
+        let mut registered = manifest.clone();
+        registered["producer_scopes"]["lean-report"] =
+            paths(&[loader, source, "tools/pins/*.rs", first]);
+        let mut full = registered.clone();
+        full["producer_scopes"]["scribe-content"] = paths(&[]);
+        d.file(source, full.to_string());
+        let expected = |second: Option<&str>| {
+            let extra = second
+                .map(|data| format!("{last}\0{}\n", hash(data)))
+                .unwrap_or_default();
+            hash(format!(
+                "Inspector.lean\0{}\n{source}\0{}\n{first}\0{}\n{extra}{loader}\0{}\n",
+                hash("inspector"),
+                hash(format!("{registered}\n")),
+                hash("alpha"),
+                hash("")
+            ))
+        };
+        let check = |second| {
+            run(&[&z], "100", "ok", 0);
+            assert_eq!(verify(&pending("Z"), "Z", &exe), expected(second));
+        };
+        check(Some("beta"));
+        d.file(last, "changed");
+        check(Some("changed"));
+        fs::remove_file(root.join(last)).unwrap();
+        check(None);
+        let prior = fs::read(pending("Z")).unwrap();
+        fs::remove_file(root.join(first)).unwrap();
+        expect(
+            run(&[&z], "100", "ok", 1),
+            "missing required registration tools/pins/*.rs",
+        );
+        assert_eq!(calls(), "");
+        assert_eq!(fs::read(pending("Z")).unwrap(), prior);
+        d.file(first, "alpha");
+        d.file(last, "beta");
+        check(Some("beta"));
+        d.file(source, &saved);
+    }
     let mut config: Value = serde_json::from_slice(&saved).unwrap();
     fs::create_dir_all(root.join("dir/sub")).unwrap();
     symlink("sub", root.join("dir/alias.cfg")).unwrap();

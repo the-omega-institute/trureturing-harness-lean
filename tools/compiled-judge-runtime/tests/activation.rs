@@ -2486,6 +2486,10 @@ mod controls {
         let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
         let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
         if name == REPORT_COMPANION {
+            if env::var_os("CHECK_OPERANDS").is_some() {
+                println!("{args:?}");
+                process::exit(39);
+            }
             assert_eq!(args.len(), 2);
             assert_eq!(args[1], "one argument");
             println!("{}", args[0]);
@@ -2583,6 +2587,8 @@ mod controls {
             "stream",
             "one argument",
         ];
+        let materials = root.join(stream[1]);
+        let absolute = ["-I", materials.to_str().unwrap(), "stream", "one argument"];
         let batch = [native, "batch", "one argument"];
         let call = |args: &[&str]| {
             let mut cmd = Command::new("python3");
@@ -2605,9 +2611,22 @@ mod controls {
             ),
             (&batch[..], "inspector-batch"),
             (&stream[..], "inspector-materials-stream"),
+            (&absolute[..], "inspector-materials-stream"),
         ] {
             let out = call(args).env("PATH", &adapted).output().unwrap();
             assert_eq!(out.stdout, format!("{expected}\n").as_bytes(), "{out:?}");
+            Fixture::assert_run(out, 39, "");
+        }
+        // The companion owns diagnostics for missing and extra native operands.
+        for (args, expected) in [
+            (&[native, "prepare"][..], &["inspector-prepare"][..]),
+            (
+                &[native, "batch", "one argument", "extra"],
+                &["inspector-batch", "one argument", "extra"],
+            ),
+        ] {
+            let out = call(args).env("CHECK_OPERANDS", "1").output().unwrap();
+            assert_eq!(out.stdout, format!("{expected:?}\n").as_bytes());
             Fixture::assert_run(out, 39, "");
         }
         for cmd in [
@@ -2625,7 +2644,9 @@ mod controls {
         for args in [
             &[native, "module", "one argument"][..],
             &[alias.as_str(), "batch", "one argument"],
+            &["tools/lean-inspector/native.py", "prepare", "one argument"],
             &stream[..3],
+            &["-I", stream[1], "stream", "one argument", "extra"],
         ] {
             let out = call(args).output().unwrap();
             assert_eq!(out.stdout, format!("original {args:?}\n").as_bytes());

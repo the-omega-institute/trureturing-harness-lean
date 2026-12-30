@@ -28,10 +28,17 @@ const PATH: &str = "actions/runs/7/attempts/2";
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn layout() -> Value {
+fn layout(split: bool) -> Value {
+    if split {
+        return json!({"schema":"report-progress-v1","source":SOURCE,"groups":{
+            "a":{"asset":"a","members":{"A":"key","B":"key"}},
+            "b":{"asset":"b","members":{"C":"key"}},
+            "c":{"asset":"c","members":{"D":"key"}}
+        }});
+    }
     json!({"schema":"report-progress-v1","layout_kind":"compiler-owners","source":SOURCE,
            "mathlib":"f".repeat(40),"mathlib_version":"v4",
-           "groups":{"D5.Root":{"members":{(MODULE):"1".repeat(64)}}}})
+           "groups":{"D5.Root":{"members":{(MODULE):"1".repeat(64),"D5.Root.Other":"2".repeat(64)}}}})
 }
 fn row() -> Value {
     json!({"id":7,"run_attempt":2,"head_sha":SOURCE,"head_branch":"dev","event":"workflow_run",
@@ -93,14 +100,19 @@ fn pages(page: u64) -> Value {
     let key = |key: &str| format!("lean-report-facet-v1-{key}-{}-40-{SOURCE}", "a".repeat(64));
     let version = digest(b"lean-report-facet-v1/raw-singleton-tar.gz");
     let row = json!({"ref":"refs/heads/dev","created_at":WHEN,"version":version,"key":key(&"1".repeat(64))});
-    let mut bad = row.clone();
+    let mut later_page = row.clone();
+    later_page["key"] = json!(key(&"2".repeat(64)));
+    later_page["created_at"] = json!("2026-11-29T19:00:00Z");
+    let mut bad = later_page.clone();
+    bad["created_at"] = json!("2026-11-29T21:00:00Z");
     bad["ref"] = json!("refs/pull/1/merge");
-    let mut other = row.clone();
+    let mut other = later_page.clone();
+    other["created_at"] = json!("2026-11-29T22:00:00Z");
     other["version"] = json!("old");
     let mut missing = row.clone();
     missing["key"] = json!(key(&"3".repeat(64)));
     let rows = if page >= 7 {
-        vec![row]
+        vec![later_page]
     } else {
         (0..25)
             .flat_map(|_| [row.clone(), bad.clone(), other.clone(), missing.clone()])
@@ -111,6 +123,7 @@ fn pages(page: u64) -> Value {
 
 pub(super) fn gh(args: &[String]) {
     let case = env::var("CASE").unwrap();
+    let split = case == "split";
     assert_eq!(env::var("GH_TOKEN").unwrap(), "mock");
     assert_eq!(args[0], "api");
     if args[1] == "--allow-escape-sequences" {
@@ -128,7 +141,7 @@ pub(super) fn gh(args: &[String]) {
             assert_eq!(&args[2..4], ["-H", "Accept: application/octet-stream"]);
             assert_eq!(args[4], format!("repos/{HOST}/releases/assets/23"));
             write_call("owners");
-            print!("{}", layout());
+            print!("{}", layout(split));
         }
         return;
     }
@@ -150,12 +163,33 @@ pub(super) fn gh(args: &[String]) {
         assert_eq!(args.len(), 2);
     }
     let tag = format!("lean-modules-{SOURCE}-report");
-    let pin = "report-pin-current-7";
+    let pin = if split {
+        "report-pin-backlog-7"
+    } else {
+        "report-pin-current-7"
+    };
+    let job = if split {
+        "writer / backlog / progress (17)"
+    } else {
+        "writer / current / pin"
+    };
+    let stamp = "2026-11-29T20:58:33Z";
+    let asset = |name: &str, state: &str, time: &str| {
+        json!({"name":name,"state":state,"size":12,
+        "digest":format!("sha256:{}","f".repeat(64)),"created_at":time})
+    };
+    let metadata = json!({"state":"uploaded","name":if split {"report-progress-v1.json"} else {"report-compiler-owners-v1.json"},
+        "id":23,"digest":format!("sha256:{}",digest(layout(split).to_string().as_bytes()))});
     let result=match endpoint {
-        ACTIVE=>json!([{"workflow_runs":[row()]}]),
+        ACTIVE=>{
+            let mut foreign=row();
+            foreign["id"]=json!(8);
+            foreign["head_repository"]["full_name"]=json!("other/repository");
+            json!([{"workflow_runs":[foreign]},{"workflow_runs":[row()]}])
+        },
         "branches/dev"=>json!({"name":"dev","protected":true}),
         PATH=>row(),
-        JOBS=>json!([{"jobs":[{"run_id":7,"run_attempt":2,"name":"writer / current / pin","status":"queued"}]}]),
+        JOBS=>json!([{"jobs":[{"run_id":7,"run_attempt":2,"name":job,"status":"queued"}]}]),
         "deployments/41/statuses?per_page=1"=>json!([]),
         STATUS=>json!({}),
         path if path==format!("deployments?environment=report-release&task=lean-report-publish&sha={SOURCE}&per_page=100")=>
@@ -164,9 +198,16 @@ pub(super) fn gh(args: &[String]) {
         path if path==format!("actions/runs/7/artifacts?name={pin}&per_page=100")=>
             json!({"artifacts":[{"id":11,"name":pin,"expired":false,"workflow_run":{"id":7}}]}),
         path if path==format!("git/matching-refs/tags/{tag}")=>
-            json!([{"object":{"type":"commit","sha":SOURCE},"ref":format!("refs/tags/{tag}")}]),
+            if split {
+                json!([{"object":{"type":"commit","sha":SOURCE},"ref":format!("refs/tags/{tag}")},
+                       {"object":{"type":"commit","sha":SOURCE},"ref":format!("refs/tags/{tag}-part-2")},
+                       {"object":{"type":"commit","sha":"b".repeat(40)},"ref":format!("refs/tags/{tag}-part-3")}])
+            } else { json!([{"object":{"type":"commit","sha":SOURCE},"ref":format!("refs/tags/{tag}")}]) },
+        path if split && path==format!("releases/tags/{tag}")=>json!({"draft":false,"tag_name":tag,"assets":[metadata,asset("a","uploaded",WHEN)]}),
+        path if split && path==format!("releases/tags/{tag}-part-2")=>json!({"draft":false,"tag_name":format!("{tag}-part-2"),"assets":[
+            asset("a","uploaded",stamp),asset("b","uploaded",WHEN),asset("unknown","uploaded",stamp),asset("c","starter",stamp)]}),
         path if path==format!("releases/tags/{tag}")=>json!({"draft":false,"tag_name":tag,"assets":[
-            {"state":"uploaded","name":"report-compiler-owners-v1.json","id":23,"digest":format!("sha256:{}",digest(layout().to_string().as_bytes()))},
+            metadata,
             {"state":"uploaded","name":"v4-D5.tar.gz-report","size":part().len(),
             "digest":format!("sha256:{}",digest(&part())),"created_at":WHEN,"browser_download_url":"https://example.invalid/shard"}
         ]}),
@@ -193,7 +234,7 @@ pub(super) fn check(root: &Path, program: &Path) {
     }
     for event in ["push", "workflow_run", "schedule"] {
         for case in if event == "schedule" {
-            &["modules", "resume", "units"][..]
+            &["modules", "resume", "units", "split"][..]
         } else {
             &["interrupted", "direct"][..]
         } {
@@ -208,8 +249,8 @@ pub(super) fn check(root: &Path, program: &Path) {
                 .env("CASE", case)
                 .env("GITHUB_REPOSITORY", HOST)
                 .env("GITHUB_EVENT_NAME", event)
-                .env("REPORT_RUN", "7")
-                .env("REPORT_ATTEMPT", "2")
+                .env("REPORT_RUN", if event == "schedule" { "" } else { "7" })
+                .env("REPORT_ATTEMPT", if event == "schedule" { "" } else { "2" })
                 .env("GITHUB_RUN_ID", "55")
                 .env("GH_TOKEN", "mock")
                 .env("GITHUB_TOKEN", "mock")
@@ -224,6 +265,11 @@ pub(super) fn check(root: &Path, program: &Path) {
                 continue;
             }
             let calls = fs::read_to_string(dir.join("calls")).unwrap();
+            assert_eq!(
+                calls.lines().filter(|s| *s == ACTIVE).count(),
+                usize::from(event == "schedule")
+            );
+            assert!(!calls.contains("actions/runs/8/"));
             assert_eq!(calls.lines().filter(|s| *s == STATUS).count(), 1, "{out:?}");
             assert_eq!(calls.lines().filter(|s| *s == PATH).count(), 2);
             if *case == "interrupted" {
@@ -244,12 +290,24 @@ pub(super) fn check(root: &Path, program: &Path) {
                 assert_eq!(status["description"], "Report Release Publish in progress");
                 continue;
             }
+            if *case == "split" {
+                let tag = format!("lean-modules-{SOURCE}-report");
+                assert_eq!(
+                    status["environment_url"],
+                    format!("https://github.com/{HOST}/releases/tag/{tag}")
+                );
+                assert_eq!(status["description"],"backlog/progress 0123456 | 2/3 early groups | 3/4 modules | last upload 2026-11-29T20:58:33Z");
+                assert!(calls.contains(&format!("releases/tags/{tag}-part-2")));
+                assert!(!calls.contains("-part-3") && !calls.contains("actions/caches?"));
+                assert!(!dir.join("exports").exists());
+                continue;
+            }
             assert_eq!(
                 status["environment_url"],
                 format!("https://github.com/{HOST}/actions/runs/55#summary")
             );
             let summary = fs::read_to_string(dir.join("summary")).unwrap();
-            assert!(summary.contains("Release 已见 1/1") && summary.contains("Release 已覆盖 1/1"));
+            assert!(summary.contains("Release 已见 1/2") && summary.contains("Release 已覆盖 0/1"));
             let pages: Vec<_> = calls
                 .lines()
                 .filter(|s| s.starts_with("actions/caches?"))
@@ -269,12 +327,29 @@ pub(super) fn check(root: &Path, program: &Path) {
             if *case == "units" {
                 assert!(summary.contains("已核验 3 分片") && summary.contains("派工 20:00:00Z"));
             } else {
-                assert!(summary.contains("CI 缓存已见 1/1") && summary.contains("cache 20:00:00Z"));
+                let first = *case == "modules";
+                let count = if first { 1 } else { 2 };
+                assert!(
+                    summary.contains(&format!("CI 缓存已见 {count}/2"))
+                        && summary.contains("cache 20:00:00Z")
+                );
+                assert_eq!(
+                    fs::read_to_string(dir.join("exports")).unwrap(),
+                    "REPORT_OBSERVER_UPDATED=true\n".repeat(if first { 2 } else { 1 })
+                );
                 let prior: Value = serde_json::from_slice(
                     &fs::read(dir.join("cache").join(SOURCE).join("report-cache.json")).unwrap(),
                 )
                 .unwrap();
-                assert_eq!(prior["seen"], json!(["1".repeat(64)]));
+                assert_eq!(
+                    prior["seen"],
+                    if first {
+                        json!(["1".repeat(64)])
+                    } else {
+                        json!(["1".repeat(64), "2".repeat(64)])
+                    }
+                );
+                assert_eq!(prior["newest"], json!([WHEN, MODULE]));
                 assert_eq!(prior["cursor"], if *case == "modules" { 7 } else { 2 });
             }
         }

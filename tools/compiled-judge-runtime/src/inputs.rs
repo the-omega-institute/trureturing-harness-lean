@@ -466,6 +466,15 @@ mod native {
         ) {
             return Err("invalid report fingerprint inputs".into());
         }
+        member_digest(mathlib, members)
+    }
+
+    // The observer reads just the first manifest. Its keys come from the
+    // published layout. Both readers sort by module before encoding the wire.
+    pub(crate) fn member_digest(
+        mathlib: &str,
+        members: &[(String, String)],
+    ) -> Result<String, Box<dyn Error>> {
         let raw = serde_json::to_string(&(["lean-module-shards-v1", "report"], mathlib, members))?;
         Ok(ascii_digest(&raw))
     }

@@ -301,7 +301,7 @@ fn plan_bound(schema: bool, source: bool, version: bool, compiler: bool, dag: bo
 #[cfg_attr(verus_keep_ghost, verus_spec(same => ensures
     same <==> (0 < run == observed && 0 < attempt == current),
 ))]
-fn same_session(run: u64, attempt: u64, observed: u64, current: u64) -> bool {
+pub(crate) fn same_session(run: u64, attempt: u64, observed: u64, current: u64) -> bool {
     run > 0 && run == observed && attempt > 0 && attempt == current
 }
 

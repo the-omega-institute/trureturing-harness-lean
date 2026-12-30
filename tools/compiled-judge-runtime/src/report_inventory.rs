@@ -36,18 +36,18 @@ fn address_matches(dev: bool, version: bool, size: bool) -> bool {
 pub(crate) use native::addresses;
 
 #[cfg(not(verus_keep_ghost))]
-mod native {
+pub(crate) mod native {
     use crate::policy::report_digest;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
 
-    struct Domain {
-        prefix: &'static str,
-        version: String,
+    pub(crate) struct Domain {
+        pub(crate) prefix: &'static str,
+        pub(crate) version: String,
     }
 
     impl Domain {
-        fn new(units: bool) -> Self {
+        pub(crate) fn new(units: bool) -> Self {
             let (prefix, format) = if units {
                 ("lean-report-unit-v1-", "raw-unit-tar.gz")
             } else {
@@ -60,7 +60,7 @@ mod native {
             }
         }
 
-        fn parts<'a>(&self, key: &'a str) -> Option<(&'a str, &'a str)> {
+        pub(crate) fn parts<'a>(&self, key: &'a str) -> Option<(&'a str, &'a str)> {
             let mut parts = key.strip_prefix(self.prefix)?.split('-');
             let (identity, digest, size, source) =
                 (parts.next()?, parts.next()?, parts.next()?, parts.next()?);

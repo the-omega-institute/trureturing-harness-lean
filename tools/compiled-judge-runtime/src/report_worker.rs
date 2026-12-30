@@ -183,6 +183,28 @@ fn after_reg(interface: bool, lean: bool) -> bool {
     interface && lean
 }
 
+// Only exact paths in the Report producer registration are eligible.
+// Neither a shared prefix nor a file extension selects a runtime helper.
+#[cfg_attr(verus_keep_ghost, verus_spec(found => ensures
+    found == (exists|i: int| 0 <= i < names.len()
+        && #[trigger] names@[i].spec_bytes() == path@),
+))]
+fn producer_input(path: &[u8], names: &[&str]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= names.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] names@[j].spec_bytes() != path@,
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        if byte_match::same_bytes(path, names[i].as_bytes()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 enum Output {
     InvalidTools,
     InvalidReader,
@@ -228,6 +250,34 @@ mod native {
     const ARCHIVE_STAMP: &str = "tools/.release-sha256";
     const READERS: &str = "tools/scripts/worktree";
     const RECOVERY: &str = include_str!("../recovery-sources.txt");
+    const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
+
+    // The Report fingerprint also covers these runtime files. The Inspector
+    // projects, cache launcher, Git adapter and cached_roots.py are staged
+    // separately in their existing order.
+    const PRODUCER_INPUTS: &[&str] = &[
+        "tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs",
+        "tools/lean-inspector/build_inputs.py",
+        "tools/lean-inspector/build_work.py",
+        "tools/lean-inspector/compiled_scope.py",
+        "tools/lean-inspector/direct_report.py",
+        "tools/lean-inspector/independent.py",
+        "tools/lean-inspector/materials.py",
+        "tools/lean-inspector/native.py",
+        "tools/lean-inspector/program_inputs.py",
+        "tools/lean-inspector/projection_cache.py",
+        "tools/lean-inspector/publication.py",
+        "tools/lean-inspector/report_trace.py",
+        "tools/lean-inspector/report_workspace.py",
+        "tools/lean-inspector/scoped.py",
+        "tools/scripts/lib/resource-observation-lib.sh",
+        "tools/scripts/report/lean-report-input.sh",
+        "tools/scripts/report/lean-report-selection.py",
+        "tools/scripts/report/report-supervisor.sh",
+        "tools/scripts/worktree/cache_material.py",
+        "tools/scripts/worktree/lean-cache-input.sh",
+        "tools/scripts/worktree/lean_cache.py",
+    ];
 
     fn installed_archive(root: &Path) -> Result<()> {
         let stamp = root.join(ARCHIVE_STAMP);
@@ -335,6 +385,12 @@ mod native {
         ]
         .into_iter()
         .chain(interfaces)
+        .chain(
+            RUNTIME_FILES
+                .lines()
+                .filter(|name| super::producer_input(name.as_bytes(), PRODUCER_INPUTS)),
+        )
+        .chain(FROZEN_INPUTS.lines())
         {
             paths.push(stage_file(package, stage, name)?);
         }

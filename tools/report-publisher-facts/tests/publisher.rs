@@ -162,6 +162,7 @@ mod cases {
         for name in [
             "report-publisher-bindings",
             "report-merge-catalog",
+            "report-discover-units",
             "report-observation-retry",
             "report-deployment",
             "report-unit-row",
@@ -396,7 +397,7 @@ mod cases {
             ),
             (
                 "finalize-lane",
-                "report-unit-row report-publication".to_owned(),
+                "report-unit-row report-publication report-discover-units".to_owned(),
                 "report-repair-missing report-repair-members",
                 [false, false],
                 false,
@@ -441,6 +442,7 @@ mod cases {
                 &[
                     "report-unit-row",
                     "report-publication",
+                    "report-discover-units",
                     partial[0],
                     partial[1],
                 ],
@@ -465,7 +467,7 @@ mod cases {
             r#"["finalize-lane",[],false"#,
             r#"["backfill",[],false]garbage"#,
             r#"["publish",[],false] {}"#,
-            "[\"finalize-lane\",[\"report-unit-row\",\"report-publication\"],false]\n[\"reuse\",[],true]\n",
+            "[\"finalize-lane\",[\"report-unit-row\",\"report-publication\",\"report-discover-units\"],false]\n[\"reuse\",[],true]\n",
         ] {
             let bad = invoke(install, COMMAND, input.as_bytes());
             assert_eq!(bad.status.code(), Some(1), "{input}: {bad:?}");
@@ -475,7 +477,7 @@ mod cases {
             lines(
                 install,
                 COMMAND,
-                b"[\"finalize-lane\",[\"report-unit-row\",\"report-publication\"],false]\n"
+                b"[\"finalize-lane\",[\"report-unit-row\",\"report-publication\",\"report-discover-units\"],false]\n"
             ),
             [reply(without_repair, false, false)]
         );

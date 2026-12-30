@@ -200,4 +200,101 @@ pub(super) fn check(install: &Path) {
     );
     reject(&format!("{start}\n{start}"));
     check(&valid, &whole);
+    discovery(install);
+}
+
+fn discovery(install: &Path) {
+    const DISCOVER: &str = "report-discover-units";
+    let check = |request: &Value, expected: Value| {
+        let replies = lines(install, DISCOVER, request.to_string().as_bytes());
+        assert_eq!(replies, [expected], "{request}");
+    };
+    let reject = |input: &str| {
+        let out = invoke(install, DISCOVER, input.as_bytes());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty());
+    };
+    let [x, y, z] = ["1", "2", "3"].map(|s| s.repeat(64));
+    let [p, q, other] = ["f", "e", "d"].map(|s| s.repeat(64));
+    let [first, second, third, fourth, fifth] = ["4", "5", "6", "7", "8"].map(|s| s.repeat(64));
+    let recorded = json!({"A":x,"B":y,"C":z,"D":x,"E":y,"Orphan":x});
+    let local = json!({"A":x,"C":null,"D":z,"E":y,"Extra":x,"Orphan":x});
+    let groups = json!([
+        [
+            [other, null, ["D", "Unused"]],
+            [p, first, ["A", "D"]],
+            [q, second, ["A"]]
+        ],
+        [[q, fourth, ["A", "C"]], [p, third, ["B", "C", "E"]]],
+        [[p, fifth, ["B", "E"]]]
+    ]);
+    let wanted = ["E", "D", "A", "E", "Extra", "Orphan"];
+    let mut request = json!([true, wanted, recorded, local, groups, null]);
+    let empty = json!({"matches":[],"rows":[]});
+
+    // A stale sibling keeps the row visible for validation. An untouched row
+    // neither needs a recorded sibling key nor triggers a checkout.
+    check(
+        &request,
+        json!({"matches":["A"],"rows":[[0,1,null],[0,2,q]]}),
+    );
+    request[0] = json!(false);
+    check(&request, json!({"missing":["B","C"]}));
+
+    // Supplemental input is final, even if an entire match has no usable row.
+    request[5] = json!({});
+    check(
+        &request,
+        json!({"matches":["A","E"],"rows":[
+            [0,1,null],[0,2,q],[1,0,null],[1,1,null],[2,0,null]
+        ]}),
+    );
+    request[5] = json!({"B":y});
+    check(
+        &request,
+        json!({"matches":["A","E"],"rows":[
+            [0,1,null],[0,2,q],[1,0,null],[1,1,null],[2,0,p]
+        ]}),
+    );
+    // Only accepted rows reserve a compiler key. Later archives use their IDs.
+    request[5] = json!({"B":y,"C":z});
+    check(
+        &request,
+        json!({"matches":["A","E"],"rows":[
+            [0,1,null],[0,2,q],[1,0,fourth],[1,1,p],[2,0,fifth]
+        ]}),
+    );
+    // Checkout can invalidate A and repair D without changing the initial matches.
+    request[5] = json!({"A":z,"B":y,"C":z,"D":x});
+    check(
+        &request,
+        json!({"matches":["A","E"],"rows":[
+            [0,1,null],[0,2,null],[1,0,null],[1,1,p],[2,0,fifth]
+        ]}),
+    );
+
+    request[5] = Value::Null;
+    request[1] = json!(["D", "Extra", "Orphan"]);
+    check(&request, empty.clone());
+    request[1] = json!([]);
+    check(&request, empty.clone());
+    request[1] = json!(["A"]);
+    request[4] = json!([[], [[p, first, ["A"]]]]);
+    request[0] = json!(true);
+    check(&request, empty);
+    request[0] = json!(false);
+    check(&request, json!({"matches":["A"],"rows":[[1,0,p]]}));
+
+    // The second touched row lacks a recorded key, even though D is stale.
+    let unbound = json!([[[q, second, ["A"]], [p, first, ["A", "D", "Unused"]]]]);
+    let mut bad = json!([false, ["A"], recorded, {"A":x,"D":z,"Unused":x}, unbound, null]);
+    reject(&bad.to_string());
+    bad[4] = json!([[[p, first, "A"]]]);
+    reject(&bad.to_string());
+    bad[4] = json!([[[p, first]]]);
+    reject(&bad.to_string());
+    reject(r#"[1,[],{},{},[[]],null]"#);
+    reject(r#"[false,[],{},{},[[]],[]]"#);
+    reject(&format!("{request}\n{request}"));
+    check(&request, json!({"matches":["A"],"rows":[[1,0,p]]}));
 }

@@ -17,6 +17,7 @@ struct Readers {
     lanes: bool,
     owners: bool,
     repair: bool,
+    discovery: bool,
     facts: bool,
     paired: bool,
     coordinator: bool,
@@ -32,6 +33,7 @@ struct Readers {
     r.lanes <==> op == Operation::Coordinate || op == Operation::Publish || op == Operation::Backfill,
     r.owners <==> op == Operation::Coordinate || op == Operation::Backfill,
     r.repair <==> op == Operation::Finalize && missing && members,
+    r.discovery <==> op == Operation::Finalize,
     r.facts <==> op != Operation::Finalize,
     r.paired <==> paired && (op == Operation::Coordinate || op == Operation::Publish || op == Operation::Backfill),
     r.coordinator <==> op == Operation::Coordinate,
@@ -54,6 +56,7 @@ fn readers(op: Operation, published: bool, missing: bool, members: bool, paired:
         lanes,
         owners,
         repair: finalize && missing && members,
+        discovery: finalize,
         facts: !finalize,
         paired: lanes && paired,
         coordinator,
@@ -188,6 +191,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Both catalog writers use the existing UNIT_ROW executable.
     if r.owners {
         required.push("report-merge-catalog");
+    }
+    if r.discovery {
+        required.push("report-discover-units");
     }
     let names: Vec<_> = required.iter().map(|s| s.as_bytes()).collect();
     let reply: Value = match first_missing(&names, &words) {

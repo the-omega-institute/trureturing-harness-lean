@@ -697,7 +697,6 @@ mod native {
         let a = member_paths("A");
         let b = member_paths("B");
         let c = member_paths("C");
-        let d = member_paths("D");
         let e = member_paths("E");
         let f = member_paths("F");
         fs::create_dir_all(live.join(&a.hash).parent().unwrap()).unwrap();
@@ -730,7 +729,11 @@ mod native {
 
         // The last staged file is absent. Earlier links must not survive.
         fs::remove_file(stage.join(&f.facts)).unwrap();
-        assert!(conflicts(request.clone(), true).is_err());
+        let error = conflicts(request.clone(), true).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
         assert!(missing.iter().all(|p| !live.join(p).exists()));
         fs::write(stage.join(&f.facts), "F").unwrap();
         assert_eq!(conflicts(request.clone(), true).unwrap(), accepted);

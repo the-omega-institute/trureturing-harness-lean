@@ -11,6 +11,19 @@ use std::io::{self, Read, Write};
 #[cfg(not(verus_keep_ghost))]
 pub(super) const MEMBER: &str = "build/lean-cache/shards/compiler-checkpoints/unit";
 
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn version() -> &'static str {
+    use sha2::{Digest, Sha256};
+    use std::sync::LazyLock;
+    static VERSION: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "{:x}",
+            Sha256::digest(format!("{MEMBER}|zstd-without-long|1.0"))
+        )
+    });
+    &VERSION
+}
+
 enum Action {
     Skip,
     Reject,

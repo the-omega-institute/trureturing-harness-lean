@@ -6,6 +6,8 @@ mod archives;
 mod bindings;
 mod cache;
 mod catalog;
+#[path = "../../../compiler-cache/src/catalog_rate.rs"]
+mod catalog_rate;
 #[path = "../../compiled-judge-runtime/src/composition.rs"]
 mod composition;
 mod deployment;
@@ -25,6 +27,10 @@ mod inspector_rows;
 #[path = "../../compiled-judge-runtime/src/lane_distribution.rs"]
 mod lane_distribution;
 mod observation;
+// The compiler also uses the subprocess helpers in this shared budget module.
+#[allow(dead_code)]
+#[path = "../../../compiler-cache/src/operation_budget.rs"]
+mod operation_budget;
 #[cfg(verus_keep_ghost)]
 mod package;
 // The shared policy also defines workspace-only routes.
@@ -64,11 +70,15 @@ fn main() -> std::process::ExitCode {
         Cache,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 14] = [
+    let entries: [(&[u8], Entry); 15] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
         (b"report-cache", Entry::Cache),
+        (
+            b"report-compiler-inventory",
+            Entry::Run(report_cache::inventory),
+        ),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
         (b"report-discover-units", Entry::Run(discovery::run)),

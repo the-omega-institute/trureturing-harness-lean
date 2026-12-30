@@ -249,11 +249,98 @@ fn decoded(reply: Response<Body>) -> Result<Value> {
     serde_json::from_slice(&bytes).map_err(|_| Failure::invalid("invalid cache response"))
 }
 
+fn compiler_inventory(
+    page: u64,
+    remaining: impl Fn() -> Duration,
+    mut get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
+    mut wait: impl FnMut(Duration),
+) -> Result<Vec<Value>> {
+    let url = format!(
+            "https://api.github.com/repos/the-omega-institute/trureturing/actions/caches?ref=refs%2Fheads%2Fdev&key=lean-compiler-unit-v1-&sort=created_at&direction=desc&per_page=100&page={page}"
+        );
+    let budget = || Failure::invalid("compiler inventory deadline exhausted");
+    for attempt in 0..8 {
+        let timeout = remaining().min(Duration::from_secs(120));
+        if timeout.is_zero() {
+            return Err(budget());
+        }
+        let reply = get(&url, timeout)?;
+        let code = reply.status().as_u16();
+        if reply.status().is_success() {
+            let mut data = decoded(reply)?;
+            let Some(Value::Array(rows)) = data.get_mut("actions_caches") else {
+                return Err(Failure::invalid("invalid compiler inventory response"));
+            };
+            return Ok(std::mem::take(rows));
+        }
+        let (parts, body) = reply.into_parts();
+        let mut message = Vec::new();
+        body.into_reader().take(8192).read_to_end(&mut message)?;
+        let mut headers = std::collections::BTreeMap::new();
+        for k in [
+            "retry-after",
+            "date",
+            "x-ratelimit-remaining",
+            "x-ratelimit-reset",
+        ] {
+            if let Some(s) = parts.headers.get(k).and_then(|v| v.to_str().ok()) {
+                headers.insert(k.to_owned(), s.to_owned());
+            }
+        }
+        let suggested = crate::catalog_rate::runtime::retry_delay(
+            code,
+            &headers,
+            &String::from_utf8_lossy(&message),
+            attempt,
+        )
+        .map_err(|_| Failure::invalid("invalid GitHub rate limit header"))?;
+        let Some(seconds) = suggested else {
+            return Err(Failure {
+                status: Some(code),
+                ..Failure::invalid("GitHub cache inventory unavailable")
+            });
+        };
+        let delay = Duration::from_secs(seconds);
+        if !super::inventory::retry_quota(attempt, delay.as_nanos(), remaining().as_nanos()) {
+            return Err(Failure {
+                status: Some(code),
+                ..Failure::invalid("compiler inventory retry budget exhausted")
+            });
+        }
+        eprintln!(
+            "Compiler unit inventory page {page} received HTTP {code}. Retrying in {seconds}s."
+        );
+        wait(delay);
+    }
+    unreachable!("the eighth request cannot retry")
+}
+
 pub(super) struct Http {
     agent: Agent,
     requests: [AtomicUsize; 4],
 }
 impl Http {
+    // The compiler index comes from the Release reader. Its retry and timeout
+    // policy differs from the Report action's own inventory.
+    pub(super) fn compiler_page(&self, page: u64, deadline: Instant) -> Result<Vec<Value>> {
+        let auth = auth("GH_TOKEN")?;
+        compiler_inventory(
+            page,
+            || deadline.saturating_duration_since(Instant::now()),
+            |url, timeout| {
+                self.agent
+                    .get(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Accept", "application/vnd.github+json")
+                    .header("Authorization", &auth)
+                    .call()
+                    .map_err(|_| Failure::interrupted())
+            },
+            thread::sleep,
+        )
+    }
     pub(super) fn new() -> Self {
         let agent = Agent::config_builder()
             .https_only(true)
@@ -350,6 +437,59 @@ impl Remote for Http {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compiler_inventory_retries_quota_without_restarting_the_deadline() {
+        let remaining = std::cell::Cell::new(121);
+        let mut count = 0;
+        let rows=compiler_inventory(3,||Duration::from_secs(remaining.get()),|url,timeout|{
+            assert_eq!(url,"https://api.github.com/repos/the-omega-institute/trureturing/actions/caches?ref=refs%2Fheads%2Fdev&key=lean-compiler-unit-v1-&sort=created_at&direction=desc&per_page=100&page=3");
+            count+=1;
+            match count {
+                1=>{
+                    assert_eq!(timeout,Duration::from_secs(120));
+                    Ok(Response::builder().status(403).header("Retry-After","4").body(Body::builder().data("")).unwrap())
+                }
+                2=>{
+                    assert_eq!(timeout,Duration::from_secs(117));
+                    Ok(Response::new(Body::builder().data(r#"{"actions_caches":[1]}"#)))
+                }
+                _=>panic!("unexpected retry"),
+            }
+        },|delay|remaining.set(remaining.get()-delay.as_secs())).unwrap();
+        assert_eq!(rows, vec![json!(1)]);
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn compiler_inventory_never_follows_redirects_and_bounds_throttled_requests() {
+        for (status, body, budget, tries) in [
+            (302, "", 1000, 1),
+            (403, "denied", 1000, 1),
+            (403, "rate limit", 60, 1),
+            (429, "", 1000, 8),
+            (503, "", 1000, 1),
+        ] {
+            let mut calls = 0;
+            let mut waits = 0;
+            let err = compiler_inventory(
+                1,
+                || Duration::from_secs(budget),
+                |_, _| {
+                    calls += 1;
+                    Ok(Response::builder()
+                        .status(status)
+                        .body(Body::builder().data(body))
+                        .unwrap())
+                },
+                |_| waits += 1,
+            )
+            .unwrap_err();
+            assert_eq!((calls, waits), (tries, tries - 1));
+            assert_eq!(err.status, Some(status));
+        }
+        assert!(compiler_inventory(1, || Duration::ZERO, |_, _| panic!(), |_| panic!()).is_err());
+    }
+
     fn redirect(status: u16, location: &str) -> Response<&'static str> {
         Response::builder()
             .status(status)

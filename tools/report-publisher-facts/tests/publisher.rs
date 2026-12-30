@@ -164,6 +164,7 @@ mod cases {
         for name in [
             "report-publisher-bindings",
             "report-cache",
+            "report-compiler-inventory",
             "report-merge-catalog",
             "report-discover-units",
             "report-select-units",
@@ -223,6 +224,10 @@ mod cases {
                 json!([op, request, output]).to_string().as_bytes(),
             )
         };
+        let inventory = invoke(install, "report-compiler-inventory", b"null\n");
+        assert_eq!(inventory.status.code(), Some(1));
+        assert!(inventory.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&inventory.stderr).contains("protected report publisher"));
         let denied = cache("put-unit");
         assert_eq!(denied.status.code(), Some(1));
         assert!(denied.stdout.is_empty() && !output.exists());

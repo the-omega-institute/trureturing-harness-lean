@@ -24,8 +24,8 @@ pub fn capture(
     command: &mut std::process::Command,
     mut stop: impl FnMut(std::time::Instant, bool) -> bool,
 ) -> std::io::Result<(std::process::Output, bool)> {
-    use rustix::fs::{OFlags, fcntl_setfl};
-    use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+    use rustix::fs::OFlags;
+    use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
     use std::io::{ErrorKind, Read};
     use std::os::unix::process::CommandExt;
     use std::process::{Output, Stdio};
@@ -45,8 +45,8 @@ pub fn capture(
     let result: std::io::Result<_> = (|| {
         let mut out = child.stdout.take().expect("piped stdout");
         let mut err = child.stderr.take().expect("piped stderr");
-        fcntl_setfl(&out, OFlags::NONBLOCK)?;
-        fcntl_setfl(&err, OFlags::NONBLOCK)?;
+        rustix::fs::fcntl_setfl(&out, OFlags::NONBLOCK)?;
+        rustix::fs::fcntl_setfl(&err, OFlags::NONBLOCK)?;
         // Read one chunk per pipe per turn. Neither continuous output nor a
         // writer holding an inherited descriptor can block the stop check.
         let mut buffer = [0; 32768];
@@ -67,7 +67,7 @@ pub fn capture(
             // with both EOFs must still clean up helpers that closed stdio.
             let complete = out_done
                 && err_done
-                && match waitid(WaitId::Pid(pid), options) {
+                && match rustix::process::waitid(WaitId::Pid(pid), options) {
                     Ok(status) => status.is_some(),
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(e) => return Err(e.into()),
@@ -84,7 +84,7 @@ pub fn capture(
         }
     })();
     if !matches!(result, Ok(false)) {
-        let _ = kill_process_group(pid, Signal::KILL);
+        let _ = rustix::process::kill_process_group(pid, Signal::KILL);
         let _ = child.kill();
     }
     let status = child.wait()?;

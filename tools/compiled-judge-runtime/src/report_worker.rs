@@ -449,6 +449,7 @@ mod native {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
 
+    const CACHE_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
     const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const ARCHIVE_STAMP: &str = "tools/.release-sha256";
     const READERS: &str = "tools/scripts/worktree";

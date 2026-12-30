@@ -10,8 +10,6 @@ enum Entry {
     Frozen,
     Build,
     ReadDependencies,
-    EnsureCache,
-    FetchMathlib,
     RestorePrReports,
     RestorePublishedReports,
 }
@@ -22,32 +20,30 @@ fn snapshot_allowed(issuer: bool) -> bool {
     !issuer
 }
 
-/// Report production and archive restoration validate the registered producer sources.
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (*selected == Entry::Frozen || *selected == Entry::EnsureCache || *selected == Entry::RestorePrReports || *selected == Entry::RestorePublishedReports)))]
-fn needs_report_inputs(selected: &Entry) -> bool {
-    matches!(
-        selected,
-        Entry::Frozen
-            | Entry::EnsureCache
-            | Entry::RestorePrReports
-            | Entry::RestorePublishedReports
-    )
+/// Frozen refresh uses producer inputs. Only restoration also needs the archive readers.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.0 == (*selected == Entry::Frozen || *selected == Entry::RestorePrReports || *selected == Entry::RestorePublishedReports),
+    result.1 == (*selected == Entry::RestorePrReports || *selected == Entry::RestorePublishedReports),
+))]
+fn package_inputs(selected: &Entry) -> (bool, bool) {
+    match selected {
+        Entry::RestorePrReports | Entry::RestorePublishedReports => (true, true),
+        Entry::Frozen => (true, false),
+        _ => (false, false),
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (count == 0),
     (result == Some(Entry::Build)) <==> (count > 0 && verb@ == "build".spec_bytes()),
     (result == Some(Entry::ReadDependencies)) <==> (count == 2 && verb@ == "read-dependencies".spec_bytes()),
-    (result == Some(Entry::EnsureCache)) <==> (count == 1 && verb@ == "ensure-cache".spec_bytes()),
-    (result == Some(Entry::FetchMathlib)) <==> (count == 1 && verb@ == "fetch-mathlib".spec_bytes()),
     (result == Some(Entry::RestorePrReports)) <==> (count == 2 && verb@ == "restore-pr-reports".spec_bytes()),
     (result == Some(Entry::RestorePublishedReports)) <==> (count == 2 && verb@ == "restore-published-reports".spec_bytes()),
     (result == Some(Entry::Frozen)) <==> (count == 1 && verb@ == "frozen-refresh".spec_bytes()),
     (result is None) <==> (count > 0 && verb@ != "build".spec_bytes()
         && !(count == 2 && (verb@ == "read-dependencies".spec_bytes()
             || verb@ == "restore-pr-reports".spec_bytes() || verb@ == "restore-published-reports".spec_bytes()))
-        && !(count == 1 && (verb@ == "ensure-cache".spec_bytes()
-            || verb@ == "fetch-mathlib".spec_bytes() || verb@ == "frozen-refresh".spec_bytes()))),
+        && !(count == 1 && verb@ == "frozen-refresh".spec_bytes())),
 ))]
 fn entry(count: usize, verb: &[u8]) -> Option<Entry> {
     // Each accepted verb has a distinct byte length.
@@ -57,10 +53,6 @@ fn entry(count: usize, verb: &[u8]) -> Option<Entry> {
         vstd::string::is_ascii_spec_bytes("build");
         reveal_strlit("read-dependencies");
         vstd::string::is_ascii_spec_bytes("read-dependencies");
-        reveal_strlit("ensure-cache");
-        vstd::string::is_ascii_spec_bytes("ensure-cache");
-        reveal_strlit("fetch-mathlib");
-        vstd::string::is_ascii_spec_bytes("fetch-mathlib");
         reveal_strlit("restore-pr-reports");
         vstd::string::is_ascii_spec_bytes("restore-pr-reports");
         reveal_strlit("restore-published-reports");
@@ -72,8 +64,6 @@ fn entry(count: usize, verb: &[u8]) -> Option<Entry> {
         0 => Some(Entry::Judge),
         _ if same_bytes(verb, "build".as_bytes()) => Some(Entry::Build),
         2 if same_bytes(verb, "read-dependencies".as_bytes()) => Some(Entry::ReadDependencies),
-        1 if same_bytes(verb, "ensure-cache".as_bytes()) => Some(Entry::EnsureCache),
-        1 if same_bytes(verb, "fetch-mathlib".as_bytes()) => Some(Entry::FetchMathlib),
         2 if same_bytes(verb, "restore-pr-reports".as_bytes()) => Some(Entry::RestorePrReports),
         2 if same_bytes(verb, "restore-published-reports".as_bytes()) => {
             Some(Entry::RestorePublishedReports)
@@ -88,7 +78,7 @@ pub use native::main;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{entry, needs_report_inputs, snapshot_allowed, Entry};
+    use super::{entry, package_inputs, snapshot_allowed, Entry};
     use crate::workspace::native::*;
     use std::collections::BTreeSet;
     use std::env;
@@ -108,7 +98,7 @@ mod native {
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | read-dependencies REQUEST_DIR | ensure-cache | fetch-mathlib | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | read-dependencies REQUEST_DIR | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
 
     fn check_host(root: &Path) -> Result<()> {
         let meta = directories(root, Path::new("Meta"), false)?;
@@ -124,19 +114,9 @@ mod native {
             return Err("package source manifest differs from the runtime executable".into());
         }
         let mut paths = Vec::new();
-        let frozen_inputs = if needs_report_inputs(entry) {
-            FROZEN_INPUTS
-        } else {
-            ""
-        };
-        let archive_inputs = if matches!(
-            entry,
-            Entry::EnsureCache | Entry::RestorePrReports | Entry::RestorePublishedReports
-        ) {
-            ARCHIVE_INPUTS
-        } else {
-            ""
-        };
+        let (producer, archive) = package_inputs(entry);
+        let frozen_inputs = if producer { FROZEN_INPUTS } else { "" };
+        let archive_inputs = if archive { ARCHIVE_INPUTS } else { "" };
         for name in RUNTIME_FILES
             .lines()
             .chain(frozen_inputs.lines())
@@ -145,8 +125,7 @@ mod native {
         {
             let relative = Path::new(name);
             let parent = relative.parent().unwrap();
-            // Other selected runtimes still share this host installation. Keep
-            // their registered copies while the managed fetch reads its package.
+            // Other selected runtimes still share these installed reader copies.
             let input = if matches!(
                 name,
                 "tools/scripts/worktree/lean_generation_facets.py"
@@ -220,15 +199,6 @@ mod native {
         }
 
         Ok(driver)
-    }
-
-    fn cache_reader(driver: &mut Command, package: &Path) -> Result<()> {
-        if env::var_os("STRATALINT_LEAN_PRODUCER_DLL").is_none_or(|value| value.is_empty()) {
-            let dll = package.join("managed/StrataLint.Lean.dll");
-            require_file(&dll)?;
-            driver.env("STRATALINT_LEAN_PRODUCER_DLL", dll);
-        }
-        Ok(())
     }
 
     fn snapshot_report_selection(path: &OsStr) -> Result<tempfile::NamedTempFile> {
@@ -388,27 +358,6 @@ mod native {
             }
             Entry::Build | Entry::ReadDependencies => {
                 unreachable!("public builds run before shared installation")
-            }
-            Entry::EnsureCache | Entry::FetchMathlib => {
-                let mut cache = if matches!(entry, Entry::EnsureCache) {
-                    let mut ensure = command("/bin/bash");
-                    ensure
-                        .current_dir(&root)
-                        .arg("tools/scripts/worktree/lean-cache-ensure.sh")
-                        .env("TRURETURING_CACHE_RUNTIME_HOST", &root)
-                        .env("TRURETURING_CACHE_RUNTIME_PACKAGE", package)
-                        .env("TRURETURING_CACHE_RUNTIME_FILES", RUNTIME_FILES);
-                    ensure
-                } else {
-                    let mut fetch = command("/bin/bash");
-                    fetch
-                        .current_dir(&root)
-                        .arg(root.join(CACHE_LAUNCHER))
-                        .args(["lake", "exe", "cache", "get"]);
-                    fetch
-                };
-                cache_reader(&mut cache, package)?;
-                (cache, "/bin/bash")
             }
             Entry::Frozen => {
                 let profile = root.join("Meta/frozen-refresh");

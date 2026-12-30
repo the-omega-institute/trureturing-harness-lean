@@ -135,7 +135,7 @@ fn transient_http(text: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn response(request: &serde_json::Value) -> Option<serde_json::Value> {
+pub(crate) fn response(request: &serde_json::Value) -> Option<serde_json::Value> {
     use serde_json::{json, Value};
 
     match request.as_array()?.as_slice() {

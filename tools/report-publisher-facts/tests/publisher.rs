@@ -1,4 +1,6 @@
 //! Installed publisher protocol. The test executable doubles as Git and Lean.
+#[path = "publisher/deployment.rs"]
+mod deployment;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -158,6 +160,7 @@ mod cases {
         for name in [
             "report-publisher-bindings",
             "report-observation-retry",
+            "report-deployment",
             "report-unit-row",
             "report-unit-writes",
             "report-backfill-units",
@@ -1294,6 +1297,8 @@ mod cases {
     pub fn run() {
         let args: Vec<_> = env::args().collect();
         match Path::new(&args[0]).file_name().unwrap().to_str().unwrap() {
+            "curl" => return super::deployment::curl(&args[1..]),
+            "gh" => return super::deployment::gh(&args[1..]),
             "lean" => return mock_lean(&args[1..]),
             "git" => return mock_git(&args[1..]),
             _ => {}
@@ -1303,6 +1308,7 @@ mod cases {
         let install = package(root);
         invalid_sibling(root);
         commands(&install);
+        super::deployment::check(root, &install.join(NAME));
         inherited_facts(&install);
         for name in ["lean", "git"] {
             symlink(env::current_exe().unwrap(), root.join(name)).unwrap();

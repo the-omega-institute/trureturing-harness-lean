@@ -14,7 +14,15 @@ pub fn accepts_report_selection(names_valid: bool, missing_roots: usize) -> bool
         (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
 ))]
 pub fn report_digest(key: &[u8]) -> bool {
-    if key.len() != 64 {
+    report_hex(key, 64)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (key.len() == length && forall|i: int| 0 <= i < key.len() ==>
+        (48 <= #[trigger] key@[i] <= 57 || 97 <= key@[i] <= 102)),
+))]
+pub(crate) fn report_hex(key: &[u8], length: usize) -> bool {
+    if key.len() != length {
         return false;
     }
     let mut i = 0;

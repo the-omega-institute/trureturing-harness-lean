@@ -1412,7 +1412,6 @@ mod native {
                 "report-source" => {
                     json!(crate::report_source::verify(request).unwrap_or(false))
                 }
-                "report-readings" => crate::report_trace::verify(request).unwrap_or(Value::Null),
                 "report-members" => crate::report_shard::members(request).unwrap_or(Value::Null),
                 "report-conflicts" => {
                     crate::report_shard::conflicts(request, false).unwrap_or(Value::Null)

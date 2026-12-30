@@ -11,19 +11,19 @@ fn scan_needed(started: bool, interrupted: bool, due: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(stop => ensures
-    stop <==> page == 1 || gaps >= 2,
+    stop <==> limited || page == 1 || gaps >= 2,
 ))]
-fn pause_scan(page: u64, gaps: usize) -> bool {
-    page == 1 || gaps >= 2
+fn pause_scan(page: u64, gaps: usize, limited: bool) -> bool {
+    limited || page == 1 || gaps >= 2
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(delay => ensures
-    delay.is_some() <==> initial && attempt < 3,
+    delay.is_some() <==> initial && !limited && attempt < 3,
     delay.is_some() ==> delay.unwrap() == (if attempt == 0 { 1int }
         else if attempt == 1 { 2int } else { 4int }),
 ))]
-fn page_retry(initial: bool, attempt: u8) -> Option<u64> {
-    match (initial, attempt) {
+fn page_retry(initial: bool, attempt: u8, limited: bool) -> Option<u64> {
+    match (initial && !limited, attempt) {
         (true, 0) => Some(1),
         (true, 1) => Some(2),
         (true, 2) => Some(4),
@@ -45,6 +45,13 @@ fn advance_watermark(rows: usize, all_current: bool) -> bool {
 ))]
 pub(super) fn retry_quota(attempt: u8, wait_ns: u128, remaining_ns: u128) -> bool {
     attempt < 7 && wait_ns < remaining_ns
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ready => ensures
+    ready <==> elapsed_ns >= required_ns,
+))]
+fn quota_ready(elapsed_ns: u128, required_ns: u128) -> bool {
+    elapsed_ns >= required_ns
 }
 
 enum Refresh {
@@ -105,6 +112,8 @@ mod reader {
     struct Reader {
         data: Snapshot,
         started: bool,
+        assignment_shares_gaps: bool,
+        cooldown: Option<(Instant, Duration)>,
         resume: Option<u64>,
         next_poll: Instant,
         page: u64,
@@ -147,18 +156,40 @@ mod reader {
         }
     }
 
-    fn fetch(source: &impl Pages, page: u64, initial: bool) -> Result<Vec<Value>> {
-        let mut attempt = 0;
-        loop {
-            match source.page(page) {
-                Ok(rows) => return Ok(rows),
-                Err(error) => {
-                    let Some(seconds) = page_retry(initial, attempt) else {
-                        eprintln!("Compiler unit inventory page {page} unavailable after {} attempt(s) ({error})",attempt+1);
-                        return Err(error);
-                    };
-                    source.wait(seconds);
-                    attempt += 1;
+    impl Reader {
+        fn fetch(&mut self, source: &impl Pages, page: u64, initial: bool) -> Result<Vec<Value>> {
+            // A page retry or a new poll must respect the same service delay.
+            if let Some((since, wait)) = self.cooldown {
+                if !super::quota_ready(
+                    source.now().saturating_duration_since(since).as_nanos(),
+                    wait.as_nanos(),
+                ) {
+                    let mut error = Failure::invalid("compiler inventory waiting for rate limit");
+                    error.inventory_wait = Some(wait);
+                    return Err(error);
+                }
+                self.cooldown = None;
+            }
+            let mut attempt = 0;
+            loop {
+                match source.page(page) {
+                    Ok(rows) => return Ok(rows),
+                    Err(error) => {
+                        if let Some(wait) = error.inventory_wait {
+                            self.cooldown = Some((source.now(), wait));
+                        }
+                        let Some(seconds) =
+                            page_retry(initial, attempt, error.inventory_wait.is_some())
+                        else {
+                            eprintln!(
+                        "Compiler unit inventory page {page} unavailable after {} attempt(s) ({error})",
+                        attempt + 1
+                    );
+                            return Err(error);
+                        };
+                        source.wait(seconds);
+                        attempt += 1;
+                    }
                 }
             }
         }
@@ -175,6 +206,8 @@ mod reader {
         fn new(snapshot: Option<Snapshot>, now: Instant) -> Self {
             Self {
                 started: snapshot.is_some(),
+                assignment_shares_gaps: false,
+                cooldown: None,
                 data: snapshot.unwrap_or_default(),
                 resume: None,
                 next_poll: now + INTERVAL,
@@ -184,6 +217,9 @@ mod reader {
         }
 
         fn snapshot(&mut self, source: &impl Pages, writer: &mut impl Write) -> Result<()> {
+            // Only a completed descending scan gives the assignment a live
+            // reference to the gap list. Repeated and paused snapshots copy it.
+            self.assignment_shares_gaps = false;
             if !scan_needed(
                 self.started,
                 self.resume.is_some(),
@@ -196,8 +232,14 @@ mod reader {
             let started = source.timestamp();
             let mut page = self.resume.take().unwrap_or(1);
             loop {
-                match fetch(source, page, true) {
-                    Err(_) if pause_scan(page, self.data.gaps.len()) => {
+                match self.fetch(source, page, true) {
+                    Err(error)
+                        if pause_scan(
+                            page,
+                            self.data.gaps.len(),
+                            error.inventory_wait.is_some(),
+                        ) =>
+                    {
                         self.resume = Some(page);
                         self.next_poll = source.now() + INTERVAL;
                         // Only this assignment inherits the interrupted page as a gap.
@@ -224,6 +266,7 @@ mod reader {
                         }
                         merge(&mut self.data.entries, &rows, None)?;
                         if rows.len() < 100 {
+                            self.assignment_shares_gaps = true;
                             self.data.after = if self.data.gaps.is_empty() {
                                 self.data.head.clone()
                             } else {
@@ -245,6 +288,23 @@ mod reader {
             }
         }
 
+        fn poll_assignment(&mut self, source: &impl Pages, out: &mut impl Write) -> Result<()> {
+            self.poll(source);
+            #[derive(Serialize)]
+            struct Changes<'a> {
+                entries: &'a Entries,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                gaps: Option<&'a [u64]>,
+            }
+            emit(
+                out,
+                &Changes {
+                    entries: &self.data.entries,
+                    gaps: self.assignment_shares_gaps.then_some(&self.data.gaps),
+                },
+            )
+        }
+
         fn update(&mut self, source: &impl Pages) -> Result<()> {
             let now = source.now();
             let interrupted = self.resume.is_some();
@@ -260,7 +320,7 @@ mod reader {
             ) {
                 Refresh::Idle => Ok(()),
                 Refresh::Repair => {
-                    let Ok(rows) = fetch(source, self.data.gaps[0], false) else {
+                    let Ok(rows) = self.fetch(source, self.data.gaps[0], false) else {
                         return Ok(());
                     };
                     merge(&mut self.data.entries, &rows, None)?;
@@ -274,7 +334,7 @@ mod reader {
                     // Keep an unfinished scan across polls and only advance the watermark
                     // once every row at the previous timestamp has been observed.
                     for _ in 0..3 {
-                        let Ok(rows) = fetch(source, self.page, false) else {
+                        let Ok(rows) = self.fetch(source, self.page, false) else {
                             return Ok(());
                         };
                         if self.page == 1 {
@@ -343,10 +403,7 @@ mod reader {
                 .map_err(|_| Failure::invalid("unknown compiler inventory operation"))?
             {
                 Request::Snapshot => reader.snapshot(service, &mut out)?,
-                Request::Poll => {
-                    reader.poll(service);
-                    emit(&mut out, &reader.data.entries)?;
-                }
+                Request::Poll => reader.poll_assignment(service, &mut out)?,
             }
         }
         Ok(())
@@ -385,6 +442,8 @@ mod reader {
             pages: RefCell<VecDeque<Option<Vec<Value>>>>,
             requested: RefCell<Vec<u64>>,
             waits: RefCell<Vec<u64>>,
+            quota_page: Cell<Option<u64>>,
+            quota_http: Cell<u64>,
         }
         impl Source {
             fn feed(&self, values: impl IntoIterator<Item = Option<Vec<Value>>>) {
@@ -406,6 +465,32 @@ mod reader {
             }
             fn page(&self, page: u64) -> Result<Vec<Value>> {
                 self.requested.borrow_mut().push(page);
+                if self.quota_page.get() == Some(page) {
+                    use ureq::{http::Response, Body};
+                    let started = self.now();
+                    return crate::report_cache::transport::compiler_inventory(
+                        page,
+                        || {
+                            Duration::from_secs(60)
+                                .saturating_sub(self.now().duration_since(started))
+                        },
+                        |_, timeout| {
+                            self.quota_http.set(self.quota_http.get() + 1);
+                            let (remaining, wait) = if self.quota_http.get() == 1 {
+                                (60, "4")
+                            } else {
+                                (56, "360")
+                            };
+                            assert_eq!(timeout, Duration::from_secs(remaining));
+                            Ok(Response::builder()
+                                .status(429)
+                                .header("Retry-After", wait)
+                                .body(Body::builder().data(""))
+                                .unwrap())
+                        },
+                        |delay| self.wait(delay.as_secs()),
+                    );
+                }
                 self.pages
                     .borrow_mut()
                     .pop_front()
@@ -425,6 +510,73 @@ mod reader {
             let mut bytes = vec![];
             r.snapshot(s, &mut bytes).unwrap();
             serde_json::from_slice(&bytes).unwrap()
+        }
+
+        #[test]
+        fn quota_outlives_page_retries_and_later_scans() {
+            let s = Source::default();
+            let mut r = s.reader();
+            s.feed([Some(vec![row("a", "1", "b"); 100])]);
+            s.quota_page.set(Some(2));
+            let paused = snapshot(&mut r, &s);
+            assert_eq!(paused["gaps"], json!([2]));
+            assert_eq!(r.resume, Some(2));
+            assert_eq!(*s.waits.borrow(), [4]);
+            assert_eq!(s.quota_http.get(), 2);
+            s.at(184);
+            assert_eq!(snapshot(&mut r, &s), paused);
+            assert_eq!(*s.requested.borrow(), [1, 2]);
+            s.at(364);
+            s.quota_page.set(None);
+            s.feed([Some(vec![])]);
+            assert_eq!(snapshot(&mut r, &s)["gaps"], json!([]));
+            assert_eq!(*s.requested.borrow(), [1, 2, 2]);
+        }
+
+        #[test]
+        fn a_repaired_gap_only_updates_the_original_scan_assignment() {
+            for again in [false, true] {
+                let s = Source::default();
+                let mut r = s.reader();
+                s.feed([
+                    Some(vec![row("a", "1", "b"); 100]),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(vec![]),
+                ]);
+                let mut assigned = snapshot(&mut r, &s);
+                if again {
+                    assigned = snapshot(&mut r, &s);
+                }
+                assert_eq!(assigned["gaps"], json!([2]));
+                s.at(180);
+                s.feed([Some(vec![row("a", "2", "a")])]);
+                let mut bytes = vec![];
+                r.poll_assignment(&s, &mut bytes).unwrap();
+                let changes: Value = serde_json::from_slice(&bytes).unwrap();
+                assigned
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(changes.as_object().unwrap().clone());
+                assert_eq!(
+                    assigned["entries"]["a".repeat(64)]["sha256"],
+                    "2".repeat(64)
+                );
+                assert_eq!(assigned["gaps"], if again { json!([2]) } else { json!([]) });
+                assert!(assigned["after"].is_null());
+                assert_eq!(assigned["head"], "b");
+                assert_eq!(r.data.after.as_deref(), Some("b"));
+                let mut child =
+                    Reader::new(Some(serde_json::from_value(assigned).unwrap()), s.now());
+                s.at(360);
+                if again {
+                    s.feed([Some(vec![])]);
+                }
+                child.poll(&s);
+                assert_eq!(s.requested.borrow().len(), if again { 8 } else { 7 });
+            }
         }
 
         #[test]
@@ -562,7 +714,7 @@ mod reader {
                 answers,
                 vec![
                     json!(true),
-                    json!({}),
+                    json!({"entries":{}}),
                     json!({"entries":{},"gaps":[],"head":s.timestamp(),"after":s.timestamp()}),
                     answers[2].clone()
                 ]

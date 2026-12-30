@@ -21,6 +21,7 @@ pub(super) struct Failure {
     pub corrupt: bool,
     delay: Option<u64>,
     exhausted: bool,
+    pub(super) inventory_wait: Option<Duration>,
     category: &'static str,
 }
 impl Failure {
@@ -38,6 +39,7 @@ impl Failure {
             corrupt: false,
             delay: None,
             exhausted: false,
+            inventory_wait: None,
             category,
         }
     }
@@ -249,7 +251,7 @@ fn decoded(reply: Response<Body>) -> Result<Value> {
     serde_json::from_slice(&bytes).map_err(|_| Failure::invalid("invalid cache response"))
 }
 
-fn compiler_inventory(
+pub(super) fn compiler_inventory(
     page: u64,
     remaining: impl Fn() -> Duration,
     mut get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
@@ -258,7 +260,10 @@ fn compiler_inventory(
     let url = format!(
             "https://api.github.com/repos/the-omega-institute/trureturing/actions/caches?ref=refs%2Fheads%2Fdev&key=lean-compiler-unit-v1-&sort=created_at&direction=desc&per_page=100&page={page}"
         );
-    let budget = || Failure::invalid("compiler inventory deadline exhausted");
+    let budget = || Failure {
+        inventory_wait: Some(Duration::MAX),
+        ..Failure::invalid("compiler inventory deadline exhausted")
+    };
     for attempt in 0..8 {
         let timeout = remaining().min(Duration::from_secs(120));
         if timeout.is_zero() {
@@ -304,6 +309,7 @@ fn compiler_inventory(
         if !super::inventory::retry_quota(attempt, delay.as_nanos(), remaining().as_nanos()) {
             return Err(Failure {
                 status: Some(code),
+                inventory_wait: Some(delay),
                 ..Failure::invalid("compiler inventory retry budget exhausted")
             });
         }

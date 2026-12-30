@@ -21,11 +21,8 @@ pub(super) struct Receipt<'a> {
     pub(super) mathlib_missing_olean_files: Option<usize>,
     pub(super) mathlib_missing_olean_samples: &'a [String],
     pub(super) archive_status: &'a str,
-    pub(super) archive_mode: Option<&'a str>,
     pub(super) archive_skip_reason: Option<&'a str>,
     pub(super) archive_reason: Option<&'a str>,
-    pub(super) archive_producer_commit_sha: Option<&'a str>,
-    pub(super) archive_workflow_run_id: Option<&'a str>,
     pub(super) state: Option<&'a State>,
     pub(super) cold_build_consent: bool,
 }
@@ -52,11 +49,8 @@ impl<'a> Receipt<'a> {
             mathlib_missing_olean_files: None,
             mathlib_missing_olean_samples: &[],
             archive_status: "not_attempted",
-            archive_mode: None,
             archive_skip_reason: None,
             archive_reason: None,
-            archive_producer_commit_sha: None,
-            archive_workflow_run_id: None,
             state: None,
             cold_build_consent: false,
         }
@@ -88,14 +82,11 @@ impl<'a> Receipt<'a> {
             self.mathlib_missing_olean_samples,
         )?;
         map.serialize_entry("archive_status", self.archive_status)?;
-        map.serialize_entry("archive_mode", &self.archive_mode)?;
+        map.serialize_entry("archive_mode", &())?;
         map.serialize_entry("archive_skip_reason", &self.archive_skip_reason)?;
         map.serialize_entry("archive_reason", &self.archive_reason)?;
-        map.serialize_entry(
-            "archive_producer_commit_sha",
-            &self.archive_producer_commit_sha,
-        )?;
-        map.serialize_entry("archive_workflow_run_id", &self.archive_workflow_run_id)?;
+        map.serialize_entry("archive_producer_commit_sha", &())?;
+        map.serialize_entry("archive_workflow_run_id", &())?;
         if let Some(state) = self.state {
             let (mathlib, mathlib_error) = warmth(&state.mathlib);
             let (project, project_error) = warmth(&state.project);
@@ -191,17 +182,12 @@ mod tests {
     }
 
     #[test]
-    fn archive_identity_is_text_and_probe_errors_follow_their_state() -> Result<()> {
+    fn seed_identity_stays_empty_and_probe_errors_follow_their_state() -> Result<()> {
         let state = State {
             mathlib: Warmth::Failed("mathlib\tdenied".into()),
             project: Warmth::Failed("project <denied>".into()),
         };
         let mut receipt = Receipt::new("present", Path::new("/main"), Some("pin"));
-        receipt.archive_status = "rejected";
-        receipt.archive_mode = Some("verification");
-        receipt.archive_reason = Some("source mismatch");
-        receipt.archive_producer_commit_sha = Some("commit");
-        receipt.archive_workflow_run_id = Some("00123");
         receipt.state = Some(&state);
         line(
             &receipt,
@@ -209,7 +195,7 @@ mod tests {
                 r#"{"status":"present","worktree":"/main","donor":null,"method":"none","reason":null,"stamp_miss":null,"pin_sha256":"pin","#,
                 r#""clonefile_errno":null,"clonefile_errnos":[],"clonefile_attempts":0,"clonefile_cleanup_error":null,"#,
                 r#""mathlib_missing_olean_files":null,"mathlib_missing_olean_samples":[],"#,
-                r#""archive_status":"rejected","archive_mode":"verification","archive_skip_reason":null,"archive_reason":"source mismatch","archive_producer_commit_sha":"commit","archive_workflow_run_id":"00123","#,
+                r#""archive_status":"not_attempted","archive_mode":null,"archive_skip_reason":null,"archive_reason":null,"archive_producer_commit_sha":null,"archive_workflow_run_id":null,"#,
                 r#""mathlib_olean_state":"probe_failed","mathlib_olean_probe_error":"mathlib\tdenied","project_olean_state":"probe_failed","project_olean_probe_error":"project \u003Cdenied\u003E"}"#
             ),
         )

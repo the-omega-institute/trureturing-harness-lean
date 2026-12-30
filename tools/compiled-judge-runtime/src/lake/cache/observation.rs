@@ -118,10 +118,7 @@ mod native {
             else {
                 return;
             };
-            let failed = matches!(
-                row["archive_status"].as_str(),
-                Some("miss" | "rejected" | "failed")
-            );
+            let failed = row["archive_status"] == "failed";
             let warm = row["project_olean_state"] == "warm" && row["mathlib_olean_state"] == "warm";
             let cold = row["project_olean_state"] == "cold" || row["mathlib_olean_state"] == "cold";
             let method = row["method"].as_str().unwrap_or("none");

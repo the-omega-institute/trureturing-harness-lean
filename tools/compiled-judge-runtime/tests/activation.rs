@@ -2311,7 +2311,58 @@ mod controls {
             assert!(public.try_wait().unwrap().is_none());
             cancel(&mut public, libc::SIGINT);
         }
-        Fixture::assert_run(invoke(), 2, "COLD_BUILD_REFUSED");
+        // This file is a registered producer input. Even an empty checkout
+        // or a stale project must never run it to obtain a local seed.
+        let seed = root.join("tools/scripts/worktree/lean-cache-publish.sh");
+        fs::create_dir_all(seed.parent().unwrap()).unwrap();
+        fs::write(&seed, ": > unexpected-seed\nexit 91\n").unwrap();
+        let budget = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
+        let skipped = "CI does not consume Release seeds";
+        let observe = |lane: &[&str], time: &str, code: i32| {
+            let result = facet(lane)
+                .env("GITHUB_ACTIONS", "true")
+                .env(budget, time)
+                .output()
+                .unwrap();
+            assert!(!root.join("unexpected-seed").exists());
+            let line = result.stdout.split(|b| *b == b'\n').next().unwrap();
+            let row: serde_json::Value =
+                serde_json::from_slice(line.strip_prefix(b"LEAN_CACHE ").unwrap()).unwrap();
+            Fixture::assert_run(
+                result,
+                code,
+                if code == 2 {
+                    "COLD_BUILD_REFUSED"
+                } else {
+                    "lake diagnostic"
+                },
+            );
+            for key in [
+                "archive_mode",
+                "archive_producer_commit_sha",
+                "archive_workflow_run_id",
+            ] {
+                assert_eq!(row.get(key), Some(&serde_json::Value::Null));
+            }
+            row
+        };
+        for lane in [WORK, FINAL] {
+            let cold = observe(lane, "21600", 2);
+            assert_eq!(cold["archive_status"], "not_attempted");
+            assert_eq!(cold["archive_skip_reason"], skipped);
+            let invalid = observe(lane, "0", 2);
+            assert_eq!(invalid["archive_status"], "failed");
+            assert_eq!(
+                invalid["archive_reason"],
+                format!("archive fetch did not run: {budget} must be 1..21600")
+            );
+        }
+        fs::create_dir(lake.join("build")).unwrap();
+        assert_eq!(
+            observe(WORK, "0", 2)["archive_skip_reason"],
+            "content root already exists"
+        );
+        fs::remove_dir(lake.join("build")).unwrap();
         let cold = launch(WORK)
             .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
             .output()
@@ -2323,6 +2374,22 @@ mod controls {
         let products = lake.join("build/lib/lean");
         fs::create_dir_all(&products).unwrap();
         fs::write(products.join("A.olean"), "warm").unwrap();
+        let marker = lake.join("build/.release-refreshed-at");
+        fs::write(&marker, "1970-01-01T00:00:00Z").unwrap();
+        let mathlib = lake.join("packages/mathlib/.lake/build/lib/lean/Present.olean");
+        for lane in [WORK, FINAL] {
+            assert_eq!(observe(lane, "1", 0)["archive_skip_reason"], skipped);
+            assert_eq!(observe(lane, "21601", 0)["archive_status"], "failed");
+            fs::create_dir_all(mathlib.parent().unwrap()).unwrap();
+            fs::write(&mathlib, "warm").unwrap();
+            assert_eq!(
+                observe(lane, "0", 0)["archive_skip_reason"],
+                "project olean state is warm"
+            );
+            fs::remove_file(&mathlib).unwrap();
+        }
+        fs::remove_file(&marker).unwrap();
+        fs::remove_file(&seed).unwrap();
         let git = f.bin.join("alternate").join("git");
         fs::create_dir(git.parent().unwrap()).unwrap();
         fs::copy(env::current_exe().unwrap(), &git).unwrap();
@@ -2561,10 +2628,7 @@ mod controls {
                     "linked worktree: release archive disabled"
                 );
             } else {
-                assert!(receipt["archive_reason"]
-                    .as_str()
-                    .unwrap()
-                    .contains("archive fetcher is absent"));
+                assert_eq!(receipt["archive_skip_reason"], skipped);
             }
             assert_eq!(fs::read(lake.join("fetched")).unwrap(), b"own checkout");
             assert_eq!(fs::read(lake.join("partial")).unwrap(), b"untouched");
@@ -2580,7 +2644,7 @@ mod controls {
             let expected = if linked {
                 "linked worktree: release archive disabled"
             } else {
-                "archive fetcher is absent"
+                skipped
             };
             assert!(String::from_utf8_lossy(&matched.stdout).contains(expected));
             fs::remove_dir_all(&lake).unwrap();

@@ -88,29 +88,6 @@ pub fn report_omega(workspace: bool, selected: bool, root_pin: bool) -> OmegaSel
     }
 }
 
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-pub enum ArchiveOutcome {
-    Skipped,
-    Unpacked,
-    Miss,
-    Rejected,
-    Failed,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(consistent => ensures
-    consistent == (outcome == ArchiveOutcome::Failed ||
-        (success && (outcome == ArchiveOutcome::Skipped || outcome == ArchiveOutcome::Unpacked)) ||
-        (!success && (outcome == ArchiveOutcome::Miss || outcome == ArchiveOutcome::Rejected)))
-))]
-pub fn archive_consistent(outcome: ArchiveOutcome, success: bool) -> bool {
-    match outcome {
-        ArchiveOutcome::Skipped | ArchiveOutcome::Unpacked => success,
-        ArchiveOutcome::Miss | ArchiveOutcome::Rejected => !success,
-        ArchiveOutcome::Failed => true,
-    }
-}
-
 pub enum FetchFailure {
     Command,
     Directory,

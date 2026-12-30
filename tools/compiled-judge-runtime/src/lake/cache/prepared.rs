@@ -5,7 +5,6 @@ use vstd::prelude::*;
 use super::Warmth;
 #[cfg(not(verus_keep_ghost))]
 use super::*;
-use crate::lake::policy::ArchiveOutcome;
 #[cfg(not(verus_keep_ghost))]
 use admission::Admission;
 #[cfg(not(verus_keep_ghost))]
@@ -14,13 +13,17 @@ use archive::Attempt;
 use receipt::Receipt;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(check => ensures
-    check == (*mathlib != Some(Warmth::Warm) && *project == Warmth::Warm &&
-        outcome == ArchiveOutcome::Skipped),
+    check == (!linked && *project == Warmth::Cold),
 ))]
-fn check_archive_age(mathlib: &Option<Warmth>, project: &Warmth, outcome: ArchiveOutcome) -> bool {
-    !matches!(mathlib, Some(Warmth::Warm))
-        && matches!(project, Warmth::Warm)
-        && matches!(outcome, ArchiveOutcome::Skipped)
+fn check_content_root(project: &Warmth, linked: bool) -> bool {
+    !linked && matches!(project, Warmth::Cold)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(check => ensures
+    check == (!linked && *mathlib != Some(Warmth::Warm) && *project == Warmth::Warm),
+))]
+fn check_archive_age(mathlib: &Option<Warmth>, project: &Warmth, linked: bool) -> bool {
+    !linked && !matches!(mathlib, Some(Warmth::Warm)) && matches!(project, Warmth::Warm)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -46,7 +49,7 @@ impl Prepared {
         let stamp_miss = existing.then_some("missing");
         let mut reason = existing.then(|| "cache producer stamp is absent".to_owned());
         let lake = admission.root().join(".lake");
-        let mut archive = Attempt::not_attempted();
+        let mut archive = Attempt::NotAttempted;
         let append = |reason: &mut Option<String>, message: &str| {
             if let Some(prior) = reason.as_mut().filter(|s| !s.trim().is_empty()) {
                 prior.push_str("; ");
@@ -64,7 +67,7 @@ impl Prepared {
                     append(&mut reason, "used lake exe cache get");
                 }
                 project = Warmth::probe(&admission.owned_lake()?.join("build/lib/lean"));
-                archive = Self::restore(admission, &mut project, linked)?;
+                archive = Self::seed_diagnostic(admission, &project, linked)?;
                 ("fetched", "cache-get", inventory)
             }
             Err(_) if lake.is_symlink() => {
@@ -112,32 +115,25 @@ impl Prepared {
         })
     }
 
-    // Retry the same archive decision after a fresh fetch, an in-place
-    // retry or a matching stamp. Never replace a partial project build.
-    fn restore(admission: &Admission, project: &mut Warmth, linked: bool) -> Result<Attempt> {
+    // Preserve receipt precedence without opening the registered publisher script.
+    fn seed_diagnostic(admission: &Admission, project: &Warmth, linked: bool) -> Result<Attempt> {
         let lake = admission.owned_lake()?;
-        let archive = match project {
-            Warmth::Cold if linked => Attempt::not_attempted(),
-            Warmth::Cold => match inspect(&lake.join("build")) {
-                Ok(None) => archive::fetch(admission, false)?,
+        if check_content_root(project, linked) {
+            return Ok(match inspect(&lake.join("build")) {
+                Ok(None) => archive::disabled(),
                 Ok(Some(_)) => Attempt::skipped("content root already exists"),
                 Err(error) => Attempt::skipped(format!("content root inspection failed: {error}")),
-            },
+            });
+        }
+        Ok(match project {
+            Warmth::Cold => Attempt::NotAttempted,
             Warmth::Warm => Attempt::skipped("project olean state is warm"),
             Warmth::Failed(_) => Attempt::skipped("project olean state is probe_failed"),
-        };
-        if matches!(archive.outcome, ArchiveOutcome::Unpacked) {
-            *project = Warmth::probe(&lake.join("build/lib/lean"));
-        }
-        Ok(archive)
+        })
     }
 
-    pub(super) fn matching(
-        admission: &Admission,
-        mut project: Warmth,
-        linked: bool,
-    ) -> Result<Self> {
-        let archive = Self::restore(admission, &mut project, linked)?;
+    pub(super) fn matching(admission: &Admission, project: Warmth, linked: bool) -> Result<Self> {
+        let archive = Self::seed_diagnostic(admission, &project, linked)?;
         Ok(Self::present(
             admission.owned_lake()?,
             project,
@@ -197,25 +193,20 @@ impl Prepared {
         self.status = "failed";
         self.method = "none";
         self.inventory = (None, vec![]);
-        self.archive = Attempt::not_attempted();
+        self.archive = Attempt::NotAttempted;
         self.reason = Some(reason);
     }
 
     fn observe(&mut self, admission: &Admission) -> Result<State> {
         let lake = admission.owned_lake()?;
         let probe_mathlib = || Warmth::probe(&lake.join("packages/mathlib/.lake/build/lib/lean"));
-        let mut mathlib = (self.status == "present").then(probe_mathlib);
+        let mathlib = (self.status == "present").then(probe_mathlib);
         if self.linked {
             self.archive = Attempt::skipped("linked worktree: release archive disabled");
-        } else if check_archive_age(&mathlib, &self.project, self.archive.outcome) {
+        }
+        if check_archive_age(&mathlib, &self.project, self.linked) {
             match archive::expired(admission.root(), std::time::SystemTime::now()) {
-                Ok(true) => {
-                    self.archive = archive::fetch(admission, true)?;
-                    if matches!(self.archive.outcome, ArchiveOutcome::Unpacked) {
-                        self.project = Warmth::probe(&lake.join("build/lib/lean"));
-                        mathlib = None;
-                    }
-                }
+                Ok(true) => self.archive = archive::disabled(),
                 Ok(false) => (),
                 Err(e) => self.archive = Attempt::skipped(format!("cache age unavailable: {e}")),
             }

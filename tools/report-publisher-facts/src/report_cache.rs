@@ -29,6 +29,11 @@ mod sdk;
 #[cfg(any(test, verus_keep_ghost))]
 mod service_tests;
 mod transport;
+mod unit_install;
+mod unit_owners;
+mod unit_restore;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use unit_restore::run as restore_units;
 mod write;
 
 #[cfg_attr(not(verus_keep_ghost), derive(Copy, Clone, Debug, PartialEq, Eq))]

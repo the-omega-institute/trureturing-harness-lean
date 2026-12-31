@@ -2049,6 +2049,10 @@ mod restore {
         if paired {
             let calls = fs::read_to_string(lake.join("calls")).unwrap_or_default();
             if case.starts_with("pair-") || case == "paired" {
+                assert!(
+                    !d.0.join("writes").exists(),
+                    "{case} unexpectedly published"
+                );
                 let mut reads = format!(
                     "releases/tags/{tag}\nreleases/assets/12\nreleases/tags/{tag}\nreleases/assets/14\nreleases/tags/{tag}-report\nreleases/assets/15\n"
                 );

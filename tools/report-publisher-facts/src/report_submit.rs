@@ -251,8 +251,8 @@ pub(crate) use runtime::{dispatch, drain, observe, read_report, since};
 mod runtime {
     use super::{protected_worker, reconcile_delay, reserved, title_fields};
     use crate::{
-        archives::workers, compiler_transport::runtime::Api, observation::response,
-        operation_budget::output_until,
+        archives::workers, child::group_status, compiler_transport::runtime::Api,
+        observation::response, report_shard::InstallMask,
     };
     use serde_json::{json, Value};
     use std::{
@@ -503,11 +503,31 @@ mod runtime {
     fn quota() -> Result<Value> {
         let mut command = Command::new("gh");
         command.args(["api", "rate_limit", "--jq", ".resources.core"]);
-        let output = output_until(&mut command, Instant::now() + Duration::from_secs(30))?;
-        if !output.status.success() {
+        use std::io::{self, BufReader, Seek};
+        use std::process::Stdio;
+
+        // The quota probe can exit before its helpers. Keep the leader reserved
+        // until the whole group is stopped, even when the reply is complete.
+        let mask = InstallMask::block()?;
+        let mut reply = tempfile::tempfile()?;
+        command
+            .stdin(Stdio::null())
+            .stdout(reply.try_clone()?)
+            .stderr(Stdio::null());
+        mask.restore_in_child(&mut command);
+        let until = Instant::now() + Duration::from_secs(30);
+        let status = group_status(&mut command, || {
+            mask.check()?;
+            if Instant::now() >= until {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        })?;
+        if !status.success() {
             return Err("GitHub core quota request failed".into());
         }
-        Ok(serde_json::from_slice(&output.stdout)?)
+        reply.rewind()?;
+        Ok(serde_json::from_reader(BufReader::new(reply))?)
     }
 
     fn sleep(seconds: u64) {

@@ -13721,7 +13721,11 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:compiler-cache/src/operation_budget.rs"
+          "to": "file:tools/compiled-judge-runtime/src/report_shard.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/child.rs"
         },
         {
           "kind": "runtime-input",

@@ -1,10 +1,10 @@
 name: Compiled Lean judge runtime
 on:
   pull_request:
-    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', 'tools/shared/maintenance.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'compiler-cache/Cargo.toml', 'compiler-cache/Cargo.lock', 'compiler-cache/ModuleArtifactHashes.lean', 'compiler-cache/src/**', 'compiler-cache/tests/publication.rs', 'tools/shared/scoped_install.rs', 'tools/shared/maintenance.rs', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'tools/shared/scoped_install.rs', 'tools/shared/maintenance.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'compiler-cache/Cargo.toml', 'compiler-cache/Cargo.lock', 'compiler-cache/ModuleArtifactHashes.lean', 'compiler-cache/src/**', 'compiler-cache/tests/publication.rs', 'tools/shared/scoped_install.rs', 'tools/shared/maintenance.rs', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:
@@ -109,7 +109,7 @@ jobs:
           tar -xzf "$dependencies" -C "$DEPENDENCIES_TEST_PAYLOAD"
           cmp "$worker" "$DEPENDENCIES_TEST_PAYLOAD/trureturing-report-worker"
           test -x "$DEPENDENCIES_TEST_PAYLOAD/trureturing-report-worker"
-          # Keep the worker in the existing archive. Capture Cargo's release inputs before tests.
+          # Keep the dependency receipt and capture both Report targets before tests.
           receipt="$RUNNER_TEMP/report-worker-inputs"
           mkdir "$receipt"
           printf '%s\n' "$PACKAGE_SOURCE" > "$receipt/SOURCE_COMMIT"
@@ -119,6 +119,36 @@ jobs:
             shasum -a 256 "$project/Cargo.lock"
             (cd "$RUNNER_TEMP" && shasum -a 256 "dependencies-$PLATFORM.tar.gz" dependencies/trureturing-report-worker)
           } > "$receipt/SHA256SUMS"
+          # Qualify the actual Report pair independently of the dependency-only profile.
+          curl --fail --silent --show-error --location --retry 2 \
+            "$base/compiled-judge-runtime-v0.1.0-beta.3.pr.858.report-worker.1/$runtime-$PLATFORM.tar.gz" \
+            --output "$originals/858.tar.gz"
+          companion="$CARGO_TARGET_DIR/release/trureturing-report-companion"
+          cargo +1.95.0 build --manifest-path compiler-cache/Cargo.toml --release --locked --bin trureturing-report-companion
+          test "$(git rev-parse HEAD)" = "$PACKAGE_SOURCE"
+          git diff --exit-code "$PACKAGE_SOURCE" -- compiler-cache tools/compiled-judge-runtime tools/shared
+          export PACKAGE_TREE="$(git rev-parse 'HEAD^{tree}')"
+          for program in "$worker" "$companion"; do
+            shasum -a 256 "$program" | cut -d ' ' -f1 > "$program.sha256"
+          done
+          report="$RUNNER_TEMP/report-$PLATFORM.tar.gz"
+          for output in "$report" "$RUNNER_TEMP/report-repeat.tar.gz"; do
+            TRURETURING_RUNTIME_ISSUER="report/$PLATFORM" "$CARGO_TARGET_DIR/release/package-runtime" "$originals" "$CARGO_TARGET_DIR/release" "$output"
+          done
+          cmp "$report" "$RUNNER_TEMP/report-repeat.tar.gz"
+          export REPORT_TEST_PAYLOAD="$RUNNER_TEMP/report"
+          mkdir "$REPORT_TEST_PAYLOAD"
+          tar -xpzf "$report" -C "$REPORT_TEST_PAYLOAD"
+          export REPORT_COMPANION="$REPORT_TEST_PAYLOAD/trureturing-compiler-publication"
+          cmp "$worker" "$REPORT_TEST_PAYLOAD/trureturing-compiled-judge-runtime"
+          cmp "$companion" "$REPORT_COMPANION"
+          cp "$companion.d" "$receipt/"
+          printf '%s\n' "$PACKAGE_TREE" > "$receipt/SOURCE_TREE"
+          shasum -a 256 "$project/Cargo.lock" compiler-cache/Cargo.lock > "$receipt/LOCKS.sha256"
+          (cd "$RUNNER_TEMP" && shasum -a 256 "report-$PLATFORM.tar.gz" report/trureturing-compiled-judge-runtime report/trureturing-compiler-publication) > "$receipt/REPORT.sha256"
+          cargo +1.95.0 test --manifest-path compiler-cache/Cargo.toml --locked --release --test publication \
+            -- --ignored --exact installed_report_companion | tee "$RUNNER_TEMP/installed-report.log"
+          grep -Fqx 'test installed_report_companion ... ok' "$RUNNER_TEMP/installed-report.log"
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-compiled-judge-runtime
           cargo +1.95.0 test --manifest-path "$manifest" --release --locked --bin trureturing-report-worker --test activation
       - name: Build and verify the pinned restore distribution
@@ -201,6 +231,13 @@ jobs:
         with:
           name: dependencies-${{ matrix.platform }}
           path: ${{ runner.temp }}/dependencies-${{ matrix.platform }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: report-${{ matrix.platform }}
+          path: ${{ runner.temp }}/report-${{ matrix.platform }}.tar.gz
           compression-level: 0
           if-no-files-found: error
           retention-days: 3

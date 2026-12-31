@@ -3538,15 +3538,27 @@ mod controls {
 
     fn report_prepare() {
         use sha2::{Digest, Sha256};
-        let f = Fixture::report();
+        let measured = env::var_os("REPORT_TEST_PAYLOAD");
+        let f = if let Some(ref package) = measured {
+            let mut f = Fixture::with_package(|_| {});
+            f.package = Path::new(package).canonicalize().unwrap();
+            assert!(!f
+                .package
+                .join("tools/scripts/worktree/lean-cache-ensure.sh")
+                .exists());
+            f
+        } else {
+            let f = Fixture::report();
+            fs::remove_file(
+                f.package
+                    .join("tools/scripts/worktree/lean-cache-ensure.sh"),
+            )
+            .unwrap();
+            f
+        };
         let readers = f.package.join("tools/scripts/worktree");
         let receipt = f.host.join("output");
         fs::write(&receipt, "x=1\n").unwrap();
-        fs::remove_file(
-            f.package
-                .join("tools/scripts/worktree/lean-cache-ensure.sh"),
-        )
-        .unwrap();
         let cold = f.prepare().env("GITHUB_OUTPUT", &receipt).output().unwrap();
         assert!(cold.status.success(), "{cold:?}");
         let line = format!("{}\n", readers.display());
@@ -3605,6 +3617,21 @@ mod controls {
                 fs::read(f.host.join(space).join(".lake/package-overrides.json")).unwrap(),
                 b"live Reg lock"
             );
+        }
+        if measured.is_some() {
+            for name in ["dotnet", "python3", "targets"] {
+                symlink(env::current_exe().unwrap(), f.bin.join(name)).unwrap();
+            }
+            fs::write(
+                f.host.parent().unwrap().join("report_progress.py"),
+                "control",
+            )
+            .unwrap();
+            for lane in [WORK, FINAL] {
+                let output = f.launch(lane).output().unwrap();
+                Fixture::assert_run(output.clone(), 0, "");
+                assert_eq!(output.stdout, format!("{}\n", lane[0]).as_bytes());
+            }
         }
         let guard = File::open(f.host.join(CACHE).join("install.lock")).unwrap();
         guard.lock_shared().unwrap();

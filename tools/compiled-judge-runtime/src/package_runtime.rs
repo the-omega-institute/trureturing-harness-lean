@@ -9,11 +9,16 @@ enum Issuer {
     Profiles,
     Lake,
     Dependencies,
+    Report,
     Reject,
 }
 
 #[path = "byte_match.rs"]
 mod byte_match;
+#[path = "report_inputs.rs"]
+mod report_inputs;
+#[path = "report_package.rs"]
+mod report_package;
 use self::byte_match::same_bytes;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -39,13 +44,15 @@ fn launcher_matches(regular: bool, seen: bool, mode: u32, actual: &[u8], expecte
         let restore = prefix matches Some(s) && s.spec_bytes() == "restore633".spec_bytes();
         let lake = prefix matches Some(s) && s.spec_bytes() == "lake".spec_bytes();
         let dependencies = prefix matches Some(s) && s.spec_bytes() == "dependencies".spec_bytes();
+        let report = prefix matches Some(s) && s.spec_bytes() == "report".spec_bytes();
         let profiles = prefix matches Some(s) && s.spec_bytes() == "profiles".spec_bytes();
         (selected is Runtime) == (supported && (prefix is None))
         && (selected is Restore) == (supported && restore)
         && (selected is Profiles) == (supported && profiles)
         && (selected is Lake) == (supported && lake)
         && (selected is Dependencies) == (supported && dependencies)
-        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles && !lake && !dependencies))
+        && (selected is Report) == (supported && report)
+        && (selected is Reject) == (!supported || ((prefix is Some) && !restore && !profiles && !lake && !dependencies && !report))
     }),
 ))]
 fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
@@ -54,6 +61,9 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
         reveal_strlit("restore633");
         reveal_strlit("profiles");
         reveal_strlit("lake");
+        reveal_strlit("report");
+        assert("report".is_ascii());
+        vstd::string::is_ascii_spec_bytes("report");
         reveal_strlit("dependencies");
         assert("dependencies".is_ascii());
         vstd::string::is_ascii_spec_bytes("dependencies");
@@ -68,6 +78,10 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
         assert("dependencies".spec_bytes().len() != "restore633".spec_bytes().len());
         assert("lake".spec_bytes().len() != "profiles".spec_bytes().len());
         assert("lake".spec_bytes().len() != "restore633".spec_bytes().len());
+        assert("report".spec_bytes().len() != "lake".spec_bytes().len());
+        assert("report".spec_bytes().len() != "restore633".spec_bytes().len());
+        assert("report".spec_bytes().len() != "dependencies".spec_bytes().len());
+        assert("report".spec_bytes().len() != "profiles".spec_bytes().len());
         assert("restore633".spec_bytes().len() != "profiles".spec_bytes().len());
     }
     if !same_bytes(platform.as_bytes(), "linux-x86_64".as_bytes())
@@ -84,6 +98,7 @@ fn issuer(prefix: Option<&str>, platform: &str) -> Issuer {
         Some(kind) if same_bytes(kind.as_bytes(), "dependencies".as_bytes()) => {
             Issuer::Dependencies
         }
+        Some(kind) if same_bytes(kind.as_bytes(), "report".as_bytes()) => Issuer::Report,
         _ => Issuer::Reject,
     }
 }
@@ -165,7 +180,7 @@ mod native {
     pub(super) const FETCH: &str = "tools/StrataLint.Lean/Lean/LeanArchiveFetch.cs";
     pub(super) const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     pub(super) const RUNTIME: &str = "trureturing-compiled-judge-runtime";
-    const WORKER: &str = "trureturing-report-worker";
+    pub(super) const WORKER: &str = "trureturing-report-worker";
     const PROJECT: &str = "tools/StrataLint.Lean/StrataLint.Lean.csproj";
     const YAML_DOTNET_OLD: &str = "16.3.0";
     const YAML_DOTNET_NEW: &str = "18.1.2";
@@ -616,6 +631,14 @@ mod native {
                     platform,
                 );
             }
+            Issuer::Report => {
+                return super::report_package::assemble(
+                    issued_dir,
+                    runtime,
+                    &std::path::absolute(output)?,
+                    platform,
+                );
+            }
             Issuer::Restore => true,
             Issuer::Runtime | Issuer::Lake | Issuer::Dependencies => false,
         };
@@ -826,6 +849,7 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                     ("profiles/", Issuer::Profiles),
                     ("lake/", Issuer::Lake),
                     ("dependencies/", Issuer::Dependencies),
+                    ("report/", Issuer::Report),
                 ] {
                     let value = format!("{prefix}{platform}");
                     assert_eq!(select(Some(value.as_ref())), (mode, platform));
@@ -847,6 +871,8 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 Some(OsStr::new("/linux-aarch64")),
                 Some(OsStr::new("linux-x86_64/")),
                 Some(OsStr::new("linux-x86_64\n")),
+                Some(OsStr::new("report/")),
+                Some(OsStr::new("report/linux-x86_64/extra")),
                 Some(OsStr::new("restore633/")),
                 Some(OsStr::new("restore633/windows")),
                 Some(OsStr::new("lake/../linux-x86_64")),

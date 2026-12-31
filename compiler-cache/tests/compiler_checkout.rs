@@ -643,6 +643,12 @@ fn plan_report_checkout(program: &str, op: &str) {
             };
             let ambiguous = "ambiguous compiler shard membership";
             let mismatch = "compiler publication differs from report target Trureturing";
+            let mut input = index.clone();
+            for value in [Value::Null, json!("")] {
+                input["targets"]["Trureturing"]["compiler_input"] = value;
+                check(&input, mismatch);
+            }
+
             let mut duplicate = index.clone();
             duplicate["shards"]["A"]["members"] = json!(["Trureturing", "Trureturing"]);
             check(&duplicate, ambiguous);
@@ -657,6 +663,10 @@ fn plan_report_checkout(program: &str, op: &str) {
             overlap["shards"]["B"]["members"] = json!([]);
             check(&overlap, mismatch);
             overlap["targets"]["Trureturing"]["compiler_input"] = Value::Null;
+            overlap["shards"]["B"]["members"] = json!(["Trureturing"]);
+            check(&overlap, ambiguous);
+            let mut overlap = index.clone();
+            overlap["shards"]["B"] = json!({"key":"k2","members":[]});
             overlap["targets"]["Trureturing"]["shard"] = json!("B");
             check(&overlap, mismatch);
             overlap["shards"]["A"]["members"] = json!([]);
@@ -667,6 +677,9 @@ fn plan_report_checkout(program: &str, op: &str) {
             // Repeated compiler-only names must leave the exact plan unchanged.
             let mut extra = index.clone();
             extra["shards"]["A"]["members"] = json!(["Other", "Trureturing", "Other"]);
+            extra["targets"]["Other"] = json!({"key":"other","compiler_input":null,"shard":"A"});
+            extra["targets"]["Trureturing"]["compiler_input"] =
+                index["targets"]["Trureturing"]["key"].clone();
             publish_compiler(&extra);
         }
         // The remote upload survives a local rename failure. A fresh process must reuse it.
@@ -735,6 +748,8 @@ fn plan_report_checkout(program: &str, op: &str) {
             );
         }
         if pending {
+            // A historical index omits compiler_input. It must reuse the same layout.
+            publish_compiler(&index);
             // Only a shard matching this checkout's fingerprint can discharge its lane.
             let mut shard = asset(3, "k-report", "report bytes");
             shard["label"] = layout["fingerprint"].clone();
@@ -1861,6 +1876,11 @@ mod restore {
         } else if overlap {
             index["shards"]["two"] = json!({"key":"two","members":["D5.Root"]});
         }
+        if case == "pair-null" {
+            // Outside the checkout closure, so only the full Report pairing sees this input.
+            index["targets"]["Other"] = json!({"shard":"two","key":"legacy","compiler_input":null});
+            index["shards"]["two"] = json!({"key":"two","members":["Other"]});
+        }
         if !mixed {
             index["kind"] = json!("compiler");
             index["shards"]["one"]["artifact_kind"] = json!("compiler");
@@ -1901,6 +1921,14 @@ mod restore {
                 "source":SOURCE,"mathlib":mathlib,"targets":{(name):report},"shards":{(group):{
                 "key":asset_name,"asset":asset_name,"version":companion,"members":[name],
                 "fingerprint":fingerprint,"artifact_kind":"report","bytes":6,"sha256":digest(b"report")}}});
+            if case == "pair-null" {
+                index["targets"]["Other"] =
+                    json!({"shard":"two","key":"report","compiler_input":"legacy"});
+                let inputs = json!([[schema, "report"], mathlib, [["Other", "report"]]]);
+                index["shards"]["two"] = json!({"key":"two-report","asset":"two-report",
+                    "artifact_kind":"report","members":["Other"],
+                    "fingerprint":digest(inputs.to_string().as_bytes())});
+            }
             if case == "pair-version" {
                 index["compiler_version"] = json!(format!("lean-modules-{}", "e".repeat(40)));
             }
@@ -2124,6 +2152,7 @@ mod restore {
     fn pair_error(case: &str) -> Option<&'static str> {
         match case {
             "pair-input" => Some("compiler publication differs from report target D5.S0.Foo.Other"),
+            "pair-null" => Some("compiler publication differs from report target Other"),
             "pair-same" | "pair-overlap" | "pair-both" => {
                 Some("ambiguous compiler shard membership")
             }
@@ -2137,6 +2166,7 @@ mod restore {
     pub(super) fn report_pair(program: &str) {
         for case in [
             "pair-input",
+            "pair-null",
             "pair-same",
             "pair-overlap",
             "pair-both",
@@ -3491,7 +3521,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, 27 published restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, module plan action, shard batches, unit receipts and compiler workers passed",
+                "Module inventory, source keys, published compiler and Report restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, module plan action, shard batches, unit receipts and compiler workers passed",
                 cases.len()
             );
         }

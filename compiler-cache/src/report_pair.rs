@@ -20,20 +20,22 @@ fn same_compiler(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (input@.len() > 0 && group@ == owner@ && match published {
-        Some(value) => input@ == value@,
+        Some(Some(value)) => input@ == value@,
+        Some(None) => false,
         None => input@ == key@,
     })
 ))]
 fn report_member(
     input: &[u8],
-    published: Option<&[u8]>,
+    published: Option<Option<&[u8]>>,
     key: &[u8],
     group: &[u8],
     owner: &[u8],
 ) -> bool {
     // Only an absent compiler input permits the historical key fallback.
     let expected = match published {
-        Some(value) => value,
+        Some(Some(value)) => value,
+        Some(None) => return false,
         None => key,
     };
     !input.is_empty() && equal_bytes(input, expected) && equal_bytes(group, owner)
@@ -123,7 +125,16 @@ pub(crate) mod runtime {
     struct CompilerTarget {
         shard: String,
         key: String,
-        compiler_input: Option<String>,
+        #[serde(default, deserialize_with = "declared_input")]
+        compiler_input: Option<Option<String>>,
+    }
+
+    // Serde's default Option decoder merges null with a missing field.
+    // Defer rejection until after ownership checks, for selected targets only.
+    fn declared_input<'de, D: serde::Deserializer<'de>>(
+        decoder: D,
+    ) -> Result<Option<Option<String>>, D::Error> {
+        Option::<String>::deserialize(decoder).map(Some)
     }
 
     #[derive(Deserialize)]
@@ -186,7 +197,10 @@ pub(crate) mod runtime {
                         .as_deref()
                         .ok_or("missing compiler input")?
                         .as_bytes(),
-                    published.compiler_input.as_deref().map(str::as_bytes),
+                    published
+                        .compiler_input
+                        .as_ref()
+                        .map(|v| v.as_deref().map(str::as_bytes)),
                     published.key.as_bytes(),
                     published.shard.as_bytes(),
                     owner.as_bytes(),

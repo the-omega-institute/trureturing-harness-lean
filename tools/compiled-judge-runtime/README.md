@@ -147,7 +147,9 @@ output path. Run it at the checkout root. CI supplies the checked Git tree
 in `PACKAGE_TREE` and the SHA-256 of each fresh executable in its adjacent
 `.sha256` file. The packager checks the target paths and actual Cargo
 dependency lists against `report-sources.txt`. The source receipt associates
-the tree and archive digest with the run's exact commit.
+the tree and archive digest with the run's exact commit. Check
+`LOCKS.sha256` at the source root and `REPORT.sha256` alongside the
+archive after extracting it into `report/`.
 
 The issuer authenticates the platform archive before selecting the worker
 inputs and private files in `report-readers.txt`. It generates a new manifest
@@ -157,7 +159,7 @@ the final publisher and the dependency-only installation remain independent.
 
 ## Report shard inputs
 
-Run `trureturing-report-worker --host-root HOST report-worker prepare`
+Run `trureturing-compiled-judge-runtime --host-root HOST report-worker prepare`
 with the full Report package before checking for reusable reports. The
 worker stages the Inspector projects first and runs the selected Reg tool.
 Then it adds the interface sources, reader helpers and remaining producer

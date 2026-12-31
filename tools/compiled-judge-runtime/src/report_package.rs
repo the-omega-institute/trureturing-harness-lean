@@ -60,20 +60,60 @@ mod distribution {
         format!("{:x}", Sha256::digest(bytes))
     }
 
+    fn regular(path: &Path) -> Result<(Vec<u8>, fs::Metadata)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(format!("expected a regular file at {}", path.display()).into());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((bytes, meta))
+    }
+
+    // Cargo escapes spaces in Make paths. Handle that escape only, without
+    // interpreting the contents as a shell command or dropping backslashes.
+    fn paths(row: &str) -> Vec<String> {
+        let mut result = Vec::new();
+        let mut word = String::new();
+        let mut chars = row.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && chars.peek() == Some(&' ') {
+                word.push(' ');
+                chars.next();
+            } else if ch.is_ascii_whitespace() {
+                if !word.is_empty() {
+                    result.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push(ch);
+            }
+        }
+        if !word.is_empty() {
+            result.push(word);
+        }
+        result
+    }
+
     // Cargo emits a single target line for each release executable. Resolve
     // ../ shared modules against the checkout, then drop runner-specific roots.
     fn inputs(root: &Path, executable: &Path) -> Result<String> {
-        let info = fs::read_to_string(executable.with_extension("d"))?;
-        let (output, paths) = info
+        let info = String::from_utf8(regular(&executable.with_extension("d"))?.0)?;
+        let (output, dependencies) = info
             .trim_end()
             .split_once(": ")
             .ok_or("missing Cargo target")?;
-        if Path::new(output).canonicalize()? != executable || paths.contains('\n') {
+        let output = output.replace("\\ ", " ");
+        if Path::new(&output).canonicalize()? != executable || dependencies.contains('\n') {
             return Err("wrong Cargo target".into());
         }
         let mut names = Vec::new();
-        for path in paths.split_ascii_whitespace() {
-            let path = Path::new(path).canonicalize()?;
+        for path in paths(dependencies) {
+            let path = Path::new(&path).canonicalize()?;
             let relative = path
                 .strip_prefix(root)?
                 .to_str()
@@ -91,13 +131,9 @@ mod distribution {
         project: &str,
     ) -> Result<(Vec<u8>, Value)> {
         let path = release.join(program);
-        let meta = path.symlink_metadata()?;
-        if !meta.is_file() {
-            return Err(format!("expected a regular file at {}", path.display()).into());
-        }
-        let bytes = fs::read(&path)?;
+        let (bytes, meta) = regular(&path)?;
         let hash = digest(&bytes);
-        let pinned = fs::read_to_string(path.with_extension("sha256"))?;
+        let pinned = String::from_utf8(regular(&path.with_extension("sha256"))?.0)?;
         let observed = inputs(root, &path)?;
         let declared = SOURCES
             .lines()
@@ -118,8 +154,8 @@ mod distribution {
         ) {
             return Err(format!("unexpected {program} bytes, mode or build inputs").into());
         }
-        let lock = digest(&fs::read(root.join(project).join("Cargo.lock"))?);
-        let manifest = digest(&fs::read(root.join(project).join("Cargo.toml"))?);
+        let lock = digest(&regular(&root.join(project).join("Cargo.lock"))?.0);
+        let manifest = digest(&regular(&root.join(project).join("Cargo.toml"))?.0);
         Ok((
             bytes,
             json!({"target": program, "sha256":hash, "lock_sha256":lock,
@@ -264,12 +300,38 @@ mod distribution {
         }
 
         #[test]
+        fn reject_build_pipes_without_waiting_for_a_writer() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let release = temp.path().canonicalize()?;
+            let program = release.join(WORKER);
+            fs::write(&program, b"worker")?;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+            for ext in ["sha256", "d"] {
+                let sidecar = program.with_extension(ext);
+                let fifo = std::ffi::CString::new(sidecar.as_os_str().as_encoded_bytes())?;
+                // SAFETY: NUL-terminated name under this private fixture.
+                assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+                let error = build(&release, &release, WORKER, "project")
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("expected a regular file")
+                        && error.contains(sidecar.to_str().unwrap()),
+                    "{error}"
+                );
+                fs::remove_file(&sidecar)?;
+                fs::write(sidecar, digest(b"worker"))?;
+            }
+            Ok(())
+        }
+
+        #[test]
         fn cargo_inputs_are_bound_to_one_output_and_checkout() -> Result<()> {
             let temp = tempfile::tempdir()?;
             let dir = temp.path().canonicalize()?;
-            let root = dir.join("checkout");
+            let root = dir.join("checkout with spaces");
             fs::create_dir_all(root.join("src"))?;
-            let binary = dir.join("target");
+            let binary = dir.join("release binary");
             fs::write(&binary, "binary")?;
             fs::write(root.join("one"), "one")?;
             fs::write(root.join("two"), "two")?;
@@ -280,6 +342,9 @@ mod distribution {
                 root.display(),
                 root.display()
             );
+            let row = row
+                .replace("checkout with spaces", r"checkout\ with\ spaces")
+                .replace("release binary", r"release\ binary");
             fs::write(&info, &row)?;
             assert_eq!(inputs(&root, &binary)?, "one\ntwo");
             fs::write(&info, row.repeat(2))?;

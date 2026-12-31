@@ -109,7 +109,7 @@ jobs:
           tar -xzf "$dependencies" -C "$DEPENDENCIES_TEST_PAYLOAD"
           cmp "$worker" "$DEPENDENCIES_TEST_PAYLOAD/trureturing-report-worker"
           test -x "$DEPENDENCIES_TEST_PAYLOAD/trureturing-report-worker"
-          # Keep the worker in the existing archive. Capture Cargo's release inputs before tests.
+          # Keep the dependency receipt and capture both Report targets before tests.
           receipt="$RUNNER_TEMP/report-worker-inputs"
           mkdir "$receipt"
           printf '%s\n' "$PACKAGE_SOURCE" > "$receipt/SOURCE_COMMIT"
@@ -144,10 +144,8 @@ jobs:
           cmp "$companion" "$REPORT_COMPANION"
           cp "$companion.d" "$receipt/"
           printf '%s\n' "$PACKAGE_TREE" > "$receipt/SOURCE_TREE"
-          {
-            shasum -a 256 compiler-cache/Cargo.lock
-            (cd "$RUNNER_TEMP" && shasum -a 256 "report-$PLATFORM.tar.gz" report/trureturing-compiled-judge-runtime report/trureturing-compiler-publication)
-          } >> "$receipt/SHA256SUMS"
+          shasum -a 256 "$project/Cargo.lock" compiler-cache/Cargo.lock > "$receipt/LOCKS.sha256"
+          (cd "$RUNNER_TEMP" && shasum -a 256 "report-$PLATFORM.tar.gz" report/trureturing-compiled-judge-runtime report/trureturing-compiler-publication) > "$receipt/REPORT.sha256"
           cargo +1.95.0 test --manifest-path compiler-cache/Cargo.toml --locked --release --test publication \
             -- --ignored --exact installed_report_companion | tee "$RUNNER_TEMP/installed-report.log"
           grep -Fqx 'test installed_report_companion ... ok' "$RUNNER_TEMP/installed-report.log"

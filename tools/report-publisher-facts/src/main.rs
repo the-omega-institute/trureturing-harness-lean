@@ -84,6 +84,8 @@ mod selection;
 #[path = "../../../compiler-cache/src/unique_json.rs"]
 mod unique_json;
 mod units;
+mod wave;
+mod wave_inputs;
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
@@ -117,6 +119,7 @@ fn main() -> std::process::ExitCode {
             b"report-compiler-inventory",
             Entry::Run(report_cache::inventory),
         ),
+        (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
         (b"report-discover-units", Entry::Run(discovery::run)),

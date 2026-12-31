@@ -732,7 +732,12 @@ mod native {
                     std::thread::sleep(std::time::Duration::from_secs(8));
                     return Ok(());
                 }
-                Ok("worker") => {
+                Ok(mode @ ("int" | "term")) => {
+                    let signal = if mode == "int" {
+                        libc::SIGINT
+                    } else {
+                        libc::SIGTERM
+                    };
                     let mut pending = None;
                     let result = prepare_with(&plan(), 0, &environment, |names| {
                         facets(
@@ -746,40 +751,51 @@ mod native {
                                 assert_eq!(args[0], "get");
                                 assert_eq!(seconds, 120);
                                 fs::write("directory", &args[2])?;
-                                batch::guarded_read(3, &mut pending, |mask| {
+                                let started = std::time::Instant::now();
+                                let mut pid = 0;
+                                let result = batch::guarded_read(3, &mut pending, |mask| {
                                     let mut cmd = child("downloader")?;
                                     mask.restore_in_child(&mut cmd);
                                     let downloader = Managed(cmd.spawn()?);
-                                    fs::write("pid", downloader.0.id().to_string())?;
+                                    pid = downloader.0.id() as libc::pid_t;
                                     // SAFETY: only the masked worker thread in the isolated process.
-                                    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                                    assert_eq!(unsafe { libc::raise(signal) }, 0);
                                     Ok(downloader)
-                                })
+                                });
+                                assert!(
+                                    started.elapsed() < std::time::Duration::from_secs(3),
+                                    "cancel waited until timeout"
+                                );
+                                assert!(pid > 0 && Path::new(&args[2]).is_dir());
+                                // SAFETY: query our own child while the download directory is live.
+                                assert_eq!(
+                                    unsafe {
+                                        libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG)
+                                    },
+                                    -1
+                                );
+                                assert_eq!(
+                                    std::io::Error::last_os_error().raw_os_error(),
+                                    Some(libc::ECHILD)
+                                );
+                                result
                             },
                         )
                         .map(|_| ())
                     });
                     assert!(result.unwrap_err().is::<Cancelled>());
                     assert!(!Path::new(&fs::read_to_string("directory")?).exists());
-                    let pid = fs::read_to_string("pid")?.parse::<libc::pid_t>()?;
-                    // SAFETY: query the mock child we spawned. It must already be reaped.
-                    assert_eq!(
-                        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-                        -1
-                    );
-                    assert_eq!(
-                        std::io::Error::last_os_error().raw_os_error(),
-                        Some(libc::ECHILD)
-                    );
                     fs::write("reaped", [])?;
                     drop(pending);
                     panic!("lost cancellation");
                 }
                 _ => {
-                    let dir = tempfile::tempdir()?;
-                    let status = child("worker")?.current_dir(dir.path()).status()?;
-                    assert_eq!(status.signal(), Some(libc::SIGTERM));
-                    assert!(dir.path().join("reaped").exists());
+                    for (mode, signal) in [("term", libc::SIGTERM), ("int", libc::SIGINT)] {
+                        let dir = tempfile::tempdir()?;
+                        let status = child(mode)?.current_dir(dir.path()).status()?;
+                        assert_eq!(status.signal(), Some(signal));
+                        assert!(dir.path().join("reaped").exists());
+                    }
                 }
             }
             Ok(())

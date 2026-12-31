@@ -155,12 +155,20 @@ pub(super) fn restore_lane(
     let mut installer = Installer::final_lane(root, &request.modules);
     // Drop the downloads before the installer restores a pending signal.
     let mut downloads = Downloads::new()?;
-    let hits = downloads.restore(
-        &request,
-        attempt,
-        environment,
-        |file, unit, receipt, names| installer.install(file, unit, receipt, names),
-    )?;
+    let hits = downloads
+        .restore(
+            &request,
+            attempt,
+            environment,
+            |file, unit, receipt, names| installer.install(file, unit, receipt, names),
+        )
+        .inspect_err(|error| {
+            // Cancellation of a later download can find the previous round's
+            // Lake process idle or stuck, outside the installation guard.
+            if error.is::<super::unit_install::Cancelled>() {
+                installer.stop_reader();
+            }
+        })?;
     Ok((hits, request.modules))
 }
 

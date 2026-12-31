@@ -123,6 +123,12 @@ impl<'a> Installer<'a> {
         }
     }
 
+    pub(super) fn stop_reader(&mut self) {
+        if let Some(mut reader) = self.reader.take() {
+            reader.stop();
+        }
+    }
+
     pub(super) fn install(
         &mut self,
         path: &Path,
@@ -160,9 +166,7 @@ impl<'a> Installer<'a> {
             |reader, request| read(reader, request, mask.as_ref()),
         );
         if mask.as_ref().is_some_and(|m| m.check().is_err()) {
-            if let Some(mut reader) = self.reader.take() {
-                reader.stop();
-            }
+            self.stop_reader();
             self.cancelled = mask;
             return Err(Cancelled.into());
         }

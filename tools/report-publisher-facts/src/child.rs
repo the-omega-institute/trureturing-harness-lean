@@ -7,9 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "../../compiled-judge-runtime/src/child_group.rs"]
-mod child_group;
-
 // Group ownership failures must stop the worker. An ordinary Lake
 // failure, including a signal sent only to Lake, is still recoverable.
 #[derive(Debug)]
@@ -44,7 +41,7 @@ pub(crate) fn group_status(
     command: &mut Command,
     check: impl Fn() -> io::Result<()>,
 ) -> Result<ExitStatus, Box<dyn std::error::Error>> {
-    use child_group::{finish_group, group_exited, spawn_group};
+    use crate::child_group::{finish_group, group_exited, spawn_group};
     check()?;
     let mut child = spawn_group(command)?;
     let observed = loop {

@@ -63,13 +63,9 @@ fn child_status(code: Option<u8>, signal: u8) -> u8 {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[path = "child_group.rs"]
-mod child_group;
-
-#[cfg(not(verus_keep_ghost))]
 pub(crate) mod native {
-    pub(crate) use super::child_group::{finish_group, group_exited, spawn_group};
     use super::{same_executable_mode, select, Action, Observed};
+    pub(crate) use crate::child_group::{finish_group, group_exited, spawn_group};
     use std::env;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, FileType, OpenOptions};

@@ -1,6 +1,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 mod byte_match;
+mod child_group;
 mod interrupt;
 mod lake;
 #[path = "lake/inputs.rs"]

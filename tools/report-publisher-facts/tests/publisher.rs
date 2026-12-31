@@ -5,6 +5,8 @@ mod catalog;
 mod deployment;
 #[path = "publisher/dispatch.rs"]
 mod dispatch;
+#[path = "publisher/handoff.rs"]
+mod handoff;
 #[path = "publisher/units.rs"]
 mod units;
 #[cfg(verus_keep_ghost)]
@@ -216,6 +218,7 @@ mod cases {
             "report-dispatch",
             "report-workers",
             "report-assignment-name",
+            "report-dispatch-batch",
             "report-plan-job",
             "report-plan-source",
             "report-session",
@@ -575,7 +578,7 @@ mod cases {
             (
                 "coordinate",
                 format!("report-unit-row report-lanes report-owner-lanes {facts} report-dispatch \
-                         report-workers report-assignment-name report-phase report-plan-job report-plan-source report-session \
+                         report-workers report-assignment-name report-dispatch-batch report-phase report-plan-job report-plan-source report-session \
                          report-writer report-plan-artifact report-prepare-wave report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, true], [true, true]),
@@ -2130,7 +2133,12 @@ mod cases {
 
     pub fn run() {
         let args: Vec<_> = env::args().collect();
-        match Path::new(&args[0]).file_name().unwrap().to_str().unwrap() {
+        let tool = Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
+        match tool {
+            "node" | "mise" | "chrono-ci" => return super::handoff::mock(tool, &args[1..]),
+            "gh" if env::var_os(super::handoff::MOCK).is_some() => {
+                return super::handoff::mock(tool, &args[1..]);
+            }
             "curl" => return super::deployment::curl(&args[1..]),
             "gh" if env::var_os(super::dispatch::MOCK).is_some() => {
                 return super::dispatch::gh(&args[1..]);
@@ -2149,6 +2157,7 @@ mod cases {
         super::units::check(&install);
         super::deployment::check(root, &install.join(NAME));
         super::dispatch::check(root, &install);
+        super::handoff::check(root, &install);
         inherited_facts(&install);
         prepare_wave(&install);
         for name in ["lean", "git"] {

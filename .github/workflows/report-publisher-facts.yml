@@ -26,6 +26,10 @@ on:
       - 'tools/shared/scoped_install.rs'
       - 'compiler-cache/ModuleArtifactHashes.lean'
       - 'compiler-cache/src/catalog_rate.rs'
+      - 'compiler-cache/src/catalog_transport.rs'
+      - 'compiler-cache/src/compiler_transport.rs'
+      - 'compiler-cache/src/observer_file.rs'
+      - 'compiler-cache/src/observer_io.rs'
       - 'compiler-cache/src/operation_budget.rs'
       - 'tests/fixtures/LICENSE'
   push:
@@ -55,6 +59,10 @@ on:
       - 'tools/shared/scoped_install.rs'
       - 'compiler-cache/ModuleArtifactHashes.lean'
       - 'compiler-cache/src/catalog_rate.rs'
+      - 'compiler-cache/src/catalog_transport.rs'
+      - 'compiler-cache/src/compiler_transport.rs'
+      - 'compiler-cache/src/observer_file.rs'
+      - 'compiler-cache/src/observer_io.rs'
       - 'compiler-cache/src/operation_budget.rs'
       - 'tests/fixtures/LICENSE'
 permissions:

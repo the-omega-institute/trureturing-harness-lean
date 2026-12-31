@@ -26,7 +26,7 @@ impl Progress {
     }
 }
 
-pub(super) fn publisher(env: &impl Fn(&str) -> String, event: &str) -> bool {
+pub(crate) fn publisher(env: &impl Fn(&str) -> String, event: &str) -> bool {
     can_publish(super::Publisher {
         repository: env("GITHUB_REPOSITORY") == "the-omega-institute/trureturing",
         dev: env("GITHUB_REF") == "refs/heads/dev",

@@ -1,6 +1,8 @@
 #![cfg(not(verus_keep_ghost))]
 //! HTTP boundary for the Report cache. Blob requests carry no GitHub headers.
+mod release;
 use super::{redirect_get, retry_ms, Phase};
+pub(super) use release::Asset;
 use serde_json::{json, Value};
 use std::{
     env, fmt,
@@ -62,6 +64,16 @@ impl Failure {
         };
         println!("Report cache protected inventory page {page}{quota}{backoff} failed: {self}");
     }
+    pub(super) fn retry_catalog(&self, attempt: u8) -> Option<Duration> {
+        super::catalog_delay(
+            self.status.unwrap_or_default(),
+            self.interrupted,
+            self.inventory_wait.is_some(),
+            attempt,
+        )
+        .map(|n| Duration::from_secs(u64::from(n)))
+    }
+
     fn interrupted() -> Self {
         Self {
             interrupted: true,
@@ -92,6 +104,24 @@ impl From<io::Error> for Failure {
 }
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 
+// All writes are to an anonymous download file. The prefix belongs to
+// earlier verified shards and must survive a failed attempt or cache miss.
+pub(super) fn append_verified(
+    mut file: &std::fs::File,
+    write: impl FnOnce(&mut &std::fs::File) -> Result<()>,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let start = file.seek(SeekFrom::End(0))?;
+    match write(&mut file) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            file.set_len(start)
+                .map_err(|_| Failure::invalid("failed to discard incomplete download"))?;
+            Err(error)
+        }
+    }
+}
+
 fn retry_after(value: &str, now: SystemTime) -> Option<u64> {
     if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
         return Some(
@@ -113,8 +143,44 @@ pub(super) trait Remote: Sync {
     fn rpc(&self, method: &'static str, args: Value) -> Result<Value>;
     fn get(&self, url: &str) -> Result<Box<dyn Read>>;
     fn put(&self, url: &str, size: u64, data: &mut dyn Read) -> Result<()>;
+    fn remaining(&self) -> Duration {
+        Duration::MAX
+    }
     fn wait(&self, delay: u64) {
         thread::sleep(Duration::from_millis(delay))
+    }
+}
+
+// A module lookup and its signed GET share the SDK retry window. Restart
+// at lookup after a transient GET failure. No retry diagnostics on stdout:
+// the owner is reading one JSON result per line.
+pub(super) fn module_request<T>(
+    remote: &impl Remote,
+    mut request: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let start = Instant::now();
+    let mut backoff = 1000;
+    loop {
+        let err = match request() {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let remaining = Duration::from_secs(75)
+            .saturating_sub(start.elapsed())
+            .min(remote.remaining());
+        let Some(delay) = super::module_wait(
+            err.status.unwrap_or_default(),
+            err.interrupted,
+            err.delay,
+            backoff,
+            fastrand::u64(0..2000),
+            remaining.as_millis() as u64,
+        ) else {
+            return Err(err);
+        };
+        eprintln!("Retrying Actions Cache module read in {delay}ms");
+        remote.wait(delay);
+        backoff = (backoff * 2).min(16_000);
     }
 }
 
@@ -274,9 +340,20 @@ fn release_get(
     label: &str,
     url: &str,
     remaining: impl Fn() -> Duration,
+    get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
+    wait: impl FnMut(Duration),
+) -> Result<Value> {
+    decoded(release_response(label, url, true, remaining, get, wait)?)
+}
+
+fn release_response(
+    label: &str,
+    url: &str,
+    authenticated: bool,
+    remaining: impl Fn() -> Duration,
     mut get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
     mut wait: impl FnMut(Duration),
-) -> Result<Value> {
+) -> Result<Response<Body>> {
     let budget = || Failure {
         inventory_wait: Some(Duration::MAX),
         ..Failure::invalid("Release read deadline exhausted")
@@ -288,8 +365,8 @@ fn release_get(
         }
         let reply = get(url, timeout)?;
         let code = reply.status().as_u16();
-        if reply.status().is_success() {
-            return decoded(reply);
+        if reply.status().is_success() || code == 302 {
+            return Ok(reply);
         }
         let (parts, body) = reply.into_parts();
         let mut headers = std::collections::BTreeMap::new();
@@ -309,13 +386,12 @@ fn release_get(
                 .map_err(|_| Failure::invalid("invalid GitHub rate limit header"))
         };
         let mut suggested = delay_for("")?;
-        if code == 403 && suggested.is_none() {
+        if authenticated && code == 403 && suggested.is_none() {
             let mut message = Vec::new();
-            let read = body.into_reader().take(8192).read_to_end(&mut message);
+            // The body only supplies an optional quota hint. A disconnect
+            // here cannot turn an observed 403 into a retryable transport error.
+            let _ = body.into_reader().take(8192).read_to_end(&mut message);
             suggested = delay_for(&String::from_utf8_lossy(&message))?;
-            if suggested.is_none() {
-                read?;
-            }
         }
         let Some(seconds) = suggested else {
             return Err(Failure {
@@ -339,6 +415,7 @@ fn release_get(
 
 pub(super) struct Http {
     agent: Agent,
+    deadline: Option<Instant>,
     requests: [AtomicUsize; 4],
 }
 impl Http {
@@ -391,16 +468,59 @@ impl Http {
             .new_agent();
         Self {
             agent,
+            deadline: None,
             requests: Default::default(),
         }
     }
+    pub(super) fn bounded(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::new()
+        }
+    }
+
+    fn timeout(&self, limit: Duration) -> Result<Duration> {
+        let time = self.deadline.map_or(limit, |d| {
+            d.saturating_duration_since(Instant::now()).min(limit)
+        });
+        if time.is_zero() {
+            return Err(Failure::invalid("Release operation deadline exhausted"));
+        }
+        Ok(time)
+    }
+
+    pub(super) fn catalog(&self, url: &str, credential: &str) -> Result<Value> {
+        release_get(
+            "Module Release",
+            url,
+            || self.remaining(),
+            |url, timeout| {
+                self.agent
+                    .get(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Accept", "application/vnd.github+json")
+                    .header("Authorization", credential)
+                    .call()
+                    .map_err(|error| match error {
+                        ureq::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                            Failure::interrupted()
+                        }
+                        _ => Failure::invalid("GitHub catalog request failed"),
+                    })
+            },
+            thread::sleep,
+        )
+    }
+
     fn read(&self, url: &str, inventory: bool) -> Result<Response<Body>> {
         follow_get(https(url)?, inventory, |uri, authorized, remaining| {
             let mut request = self
                 .agent
                 .get(uri)
                 .config()
-                .timeout_global(Some(remaining))
+                .timeout_global(Some(self.timeout(remaining)?))
                 .build();
             if inventory {
                 request = request.header("Accept", "application/vnd.github+json");
@@ -428,6 +548,11 @@ fn auth(name: &str) -> Result<String> {
     Ok(format!("Bearer {value}"))
 }
 impl Remote for Http {
+    fn remaining(&self) -> Duration {
+        self.deadline.map_or(Duration::MAX, |d| {
+            d.saturating_duration_since(Instant::now())
+        })
+    }
     fn page(&self, prefix: &str, page: u64) -> Result<Value> {
         // Prefixes have already passed the family and digest parser.
         self.requests[0].fetch_add(1, Relaxed);
@@ -446,6 +571,9 @@ impl Remote for Http {
         decoded(
             self.agent
                 .post(&dest)
+                .config()
+                .timeout_global(Some(self.timeout(REQUEST_TIMEOUT)?))
+                .build()
                 .header("Authorization", auth("ACTIONS_RUNTIME_TOKEN")?)
                 .content_type("application/json")
                 .send(args.to_string().as_bytes())
@@ -528,6 +656,84 @@ mod tests {
             assert_eq!(err.status, Some(status));
         }
         assert!(compiler_inventory(1, || Duration::ZERO, |_, _| panic!(), |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn truncated_denial_keeps_the_status_and_never_retries_a_catalog() {
+        struct Cut;
+        impl Read for Cut {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        let error = release_get(
+            "catalog",
+            "",
+            || Duration::from_secs(600),
+            |_, _| {
+                Ok(Response::builder()
+                    .status(403)
+                    .body(Body::builder().reader(Cut))
+                    .unwrap())
+            },
+            |_| panic!("denial must not wait"),
+        )
+        .unwrap_err();
+        assert_eq!(error.status, Some(403));
+        assert!(error.retry_catalog(0).is_none());
+    }
+
+    #[test]
+    fn only_api_denials_use_the_body_and_quota_can_outlast_one_attempt() {
+        for authenticated in [false, true] {
+            let mut waits = vec![];
+            let mut calls = 0;
+            let err = release_response(
+                "release",
+                "",
+                authenticated,
+                || Duration::from_secs(600),
+                |_, timeout| {
+                    assert_eq!(timeout, Duration::from_secs(120));
+                    calls += 1;
+                    let response = Response::builder().status(403);
+                    Ok(match calls {
+                        1 => response
+                            .header("Retry-After", "150")
+                            .body(Body::builder().data(""))
+                            .unwrap(),
+                        2 => response.body(Body::builder().data("rate limit")).unwrap(),
+                        _ => response.body(Body::builder().data("denied")).unwrap(),
+                    })
+                },
+                |d| waits.push(d.as_secs()),
+            )
+            .unwrap_err();
+            assert_eq!(err.status, Some(403));
+            assert_eq!(
+                waits,
+                if authenticated {
+                    vec![150, 120]
+                } else {
+                    vec![150]
+                }
+            );
+        }
+        for status in [500, 502, 503, 504] {
+            let error = Failure::http(status);
+            assert_eq!(
+                (0..5)
+                    .filter_map(|i| error.retry_catalog(i))
+                    .map(|d| d.as_secs())
+                    .collect::<Vec<_>>(),
+                [1, 2, 4]
+            );
+        }
+        assert_eq!(
+            Failure::interrupted().retry_catalog(0),
+            Some(Duration::from_secs(1))
+        );
+        assert!(Failure::http(404).retry_catalog(0).is_none());
     }
 
     fn redirect(status: u16, location: &str) -> Response<&'static str> {

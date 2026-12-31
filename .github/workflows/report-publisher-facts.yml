@@ -25,8 +25,15 @@ on:
       - 'tools/compiled-judge-runtime/src/report_trace.rs'
       - 'tools/shared/scoped_install.rs'
       - 'compiler-cache/ModuleArtifactHashes.lean'
+      - 'compiler-cache/src/asset_policy.rs'
       - 'compiler-cache/src/catalog_rate.rs'
       - 'compiler-cache/src/operation_budget.rs'
+      - 'compiler-cache/src/input_bytes.rs'
+      - 'compiler-cache/src/lowercase_hex.rs'
+      - 'compiler-cache/src/publication_bytes.rs'
+      - 'compiler-cache/src/publication_policy.rs'
+      - 'compiler-cache/src/report_pair.rs'
+      - 'compiler-cache/src/unique_json.rs'
       - 'tests/fixtures/LICENSE'
   push:
     branches: [dev]
@@ -54,8 +61,15 @@ on:
       - 'tools/compiled-judge-runtime/src/report_trace.rs'
       - 'tools/shared/scoped_install.rs'
       - 'compiler-cache/ModuleArtifactHashes.lean'
+      - 'compiler-cache/src/asset_policy.rs'
       - 'compiler-cache/src/catalog_rate.rs'
       - 'compiler-cache/src/operation_budget.rs'
+      - 'compiler-cache/src/input_bytes.rs'
+      - 'compiler-cache/src/lowercase_hex.rs'
+      - 'compiler-cache/src/publication_bytes.rs'
+      - 'compiler-cache/src/publication_policy.rs'
+      - 'compiler-cache/src/report_pair.rs'
+      - 'compiler-cache/src/unique_json.rs'
       - 'tests/fixtures/LICENSE'
 permissions:
   contents: read

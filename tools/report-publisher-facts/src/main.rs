@@ -3,6 +3,8 @@
 // Build the publisher's handlers directly. No generic launcher or worker workspace.
 #[path = "../../compiled-judge-runtime/src/archives.rs"]
 mod archives;
+#[path = "../../../compiler-cache/src/asset_policy.rs"]
+mod asset_policy;
 mod bindings;
 mod cache;
 mod catalog;
@@ -41,12 +43,20 @@ mod package;
 mod policy;
 #[path = "../../compiled-judge-runtime/src/prebuilt.rs"]
 mod prebuilt;
+#[allow(dead_code, unused_imports)]
+#[path = "../../../compiler-cache/src/publication_bytes.rs"]
+mod publication_bytes;
+#[allow(dead_code, unused_imports)]
+#[path = "../../../compiler-cache/src/publication_policy.rs"]
+mod publication_policy;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/publisher.rs"]
 mod publisher_tests;
 mod report_cache;
 #[path = "../../compiled-judge-runtime/src/report_inventory.rs"]
 mod report_inventory;
+#[path = "../../../compiler-cache/src/report_pair.rs"]
+mod report_pair;
 #[path = "../../compiled-judge-runtime/src/report_ready.rs"]
 mod report_ready;
 #[path = "../../compiled-judge-runtime/src/report_shard.rs"]
@@ -58,6 +68,8 @@ mod report_trace;
 #[path = "../../shared/scoped_install.rs"]
 mod scoped_install;
 mod selection;
+#[path = "../../../compiler-cache/src/unique_json.rs"]
+mod unique_json;
 mod units;
 
 #[cfg(not(verus_keep_ghost))]

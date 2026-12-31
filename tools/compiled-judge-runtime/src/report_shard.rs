@@ -279,17 +279,30 @@ mod native {
     type Request = (PathBuf, u64, String, String, Names, Names, PathBuf);
 
     // Decode exactly the bytes that were hashed, even if the download is replaced.
-    fn snapshot(path: &PathBuf, length: u64, digest: &str, fingerprint: &str) -> Result<File> {
-        let mut source = OpenOptions::new()
+    pub(crate) fn snapshot(
+        path: &Path,
+        length: u64,
+        digest: &str,
+        fingerprint: &str,
+    ) -> Result<File> {
+        let source = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let stat = source.metadata()?;
-        if !stat.is_file()
-            || length < 75
-            || stat.len() != length
-            || !policy::report_digest(digest.as_bytes())
-        {
+        if !stat.is_file() || stat.len() != length {
+            return Err("invalid report address".into());
+        }
+        snapshot_reader(source, length, digest, fingerprint)
+    }
+
+    pub(crate) fn snapshot_reader(
+        mut source: impl Read,
+        length: u64,
+        digest: &str,
+        fingerprint: &str,
+    ) -> Result<File> {
+        if length < 75 || !policy::report_digest(digest.as_bytes()) {
             return Err("invalid report address".into());
         }
         let mut data = tempfile::tempfile()?;
@@ -594,21 +607,26 @@ mod native {
         } else {
             (request, Names::new())
         };
-        let (members, proofs, _) = extract(request, candidates, false)?;
+        let (path, length, digest, key, indexed, wanted, stage): Request =
+            serde_json::from_value(request)?;
+        let (members, proofs, _) = extract(indexed, wanted, &stage, candidates, false, || {
+            snapshot(&path, length, &digest, &key)
+        })?;
         Ok(json!({"members":members,"proofs":proofs}))
     }
 
     pub(crate) fn extract(
-        request: Value,
+        indexed: Names,
+        wanted: Names,
+        stage: &Path,
         candidates: Names,
         wire_order: bool,
+        open: impl FnOnce() -> Result<File>,
     ) -> Result<(Inventory, BTreeMap<String, Value>, Vec<String>)> {
-        let (path, length, digest, key, indexed, wanted, stage): Request =
-            serde_json::from_value(request)?;
         if wanted.is_empty() || !wanted.is_subset(&indexed) || !candidates.is_subset(&wanted) {
             return Err("invalid requested reports".into());
         }
-        let data = snapshot(&path, length, &digest, &key)?;
+        let data = open()?;
         let mut archive = tar::Archive::new(GzDecoder::new(data));
         let mut entries = archive.entries()?;
         let Manifest { rows, mut order } = manifest(&mut entries)?;
@@ -643,7 +661,7 @@ mod native {
         }
         // This fresh directory belongs to the caller's private staging area.
         // Member paths are matched against generated paths before any write.
-        fs::create_dir(&stage)?;
+        fs::create_dir(stage)?;
         for entry in entries {
             let mut entry = entry?;
             let relative = String::from_utf8(entry.path_bytes().into_owned())?;

@@ -1388,6 +1388,16 @@ mod native {
         Ok(Value::String(source))
     }
 
+    // The final lane consumes exact, independent Report hits only. Keep
+    // physical order by first selected member, not by shard name.
+    pub(crate) fn final_groups(rows: Vec<(String, super::IndexRow)>) -> Vec<(String, Vec<String>)> {
+        super::report_plan(rows, true, false)
+            .ordered_groups()
+            .into_iter()
+            .map(|(name, members)| (name.clone(), members.clone()))
+            .collect()
+    }
+
     fn published_reports(request: Value) -> Result<Value, Box<dyn Error>> {
         let (separate, capture, rows): (bool, bool, BTreeMap<String, super::IndexRow>) =
             serde_json::from_value(request)?;

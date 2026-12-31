@@ -1,4 +1,4 @@
-//! Read the SDK tar.zstd envelope without interpreting the inner gzip bytes.
+//! Read SDK archives without interpreting the contents of a checkpoint or module.
 use crate::inspector_rows::equal_bytes;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -13,15 +13,98 @@ pub(super) const MEMBER: &str = "build/lean-cache/shards/compiler-checkpoints/un
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn version() -> &'static str {
-    use sha2::{Digest, Sha256};
     use std::sync::LazyLock;
-    static VERSION: LazyLock<String> = LazyLock::new(|| {
-        format!(
-            "{:x}",
-            Sha256::digest(format!("{MEMBER}|zstd-without-long|1.0"))
-        )
-    });
+    static VERSION: LazyLock<String> = LazyLock::new(|| Compression::Zstd.version(MEMBER));
     &VERSION
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Copy)]
+pub(super) enum Compression {
+    Zstd,
+    Gzip,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Compression {
+    fn version(self, member: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let method = match self {
+            Self::Zstd => "zstd-without-long",
+            Self::Gzip => "gzip",
+        };
+        format!("{:x}", Sha256::digest(format!("{member}|{method}|1.0")))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (enabled && 0 < units <= 512 && bytes > 0 && digest.len() == 64 &&
+        (forall|i: int| 0 <= i < digest.len() ==>
+            (48 <= #[trigger] digest@[i] <= 57 || 97 <= digest@[i] <= 102)) &&
+        (forall|i: int| 0 <= i < key.len() ==>
+            (#[trigger] key@[i] != 44 && key@[i] != 10 && key@[i] != 13))),
+))]
+fn available(enabled: bool, units: usize, bytes: u64, key: &[u8], digest: &[u8]) -> bool {
+    if !enabled
+        || units == 0
+        || !crate::inputs::report_key_length(units)
+        || bytes == 0
+        || !crate::policy::report_digest(digest)
+    {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= key.len(), forall|j: int| 0 <= j < i ==>
+            (#[trigger] key@[j] != 44 && key@[j] != 10 && key@[j] != 13),
+        decreases key.len() - i,
+    ))]
+    while i < key.len() {
+        if matches!(key[i], 44 | 10 | 13) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// The SDK computes the address from the literal relative path, not the
+// destination on disk. The same key can have several live content versions.
+// Retry at the request boundary so a failed download does not reuse its URL.
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn module(
+    remote: &impl super::transport::Remote,
+    enabled: bool,
+    codec: Compression,
+    key: &str,
+    sha: &str,
+    bytes: u64,
+    dest: &std::fs::File,
+) -> Result<bool> {
+    if !available(
+        enabled,
+        key.encode_utf16().count(),
+        bytes,
+        key.as_bytes(),
+        sha.as_bytes(),
+    ) {
+        return Ok(false);
+    }
+    let member = format!("build/lean-cache/modules/{sha}/payload");
+    let version = codec.version(&member);
+    super::transport::module_request(remote, || {
+        let Some(hit) = super::blob::lookup(remote, key, &version, None)? else {
+            return Ok(false);
+        };
+        if !equal_bytes(key.as_bytes(), hit.key.as_bytes()) {
+            return Err(Failure::invalid("Unexpected module cache key"));
+        }
+        let input = remote.get(&hit.url)?;
+        super::transport::append_verified(dest, |out| {
+            unpack(codec, input, &member, sha, bytes, out)
+        })?;
+        Ok(true)
+    })
 }
 
 enum Action {
@@ -99,10 +182,29 @@ pub(super) fn install(
     bytes: u64,
     dest: &std::path::Path,
 ) -> Result<()> {
-    use sha2::{Digest, Sha256};
     let parent = dest.parent().unwrap_or_else(|| std::path::Path::new("."));
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    let decoder = zstd::Decoder::new(Download(input))?;
+    unpack(Compression::Zstd, input, MEMBER, sha, bytes, &mut staged)?;
+    staged.flush()?;
+    staged.persist(dest).map_err(|e| Failure::from(e.error))?;
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn unpack(
+    codec: Compression,
+    input: impl Read,
+    member: &str,
+    sha: &str,
+    bytes: u64,
+    staged: &mut impl Write,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let stream = Download(input);
+    let decoder: Box<dyn Read + '_> = match codec {
+        Compression::Zstd => Box::new(zstd::Decoder::new(stream)?),
+        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(stream)),
+    };
     let mut archive = tar::Archive::new(io::BufReader::new(decoder));
     // Scan past zero blocks through decoder EOF, including subsequent frames.
     archive.set_ignore_zeros(true);
@@ -122,7 +224,7 @@ pub(super) fn install(
         }
         match select(
             &entry.path_bytes(),
-            MEMBER.as_bytes(),
+            member.as_bytes(),
             measured.is_some(),
             kind.as_byte(),
             entry.size(),
@@ -151,8 +253,6 @@ pub(super) fn install(
             "Compiler SDK payload differs in digest or size",
         ));
     }
-    staged.flush()?;
-    staged.persist(dest).map_err(|e| Failure::from(e.error))?;
     Ok(())
 }
 
@@ -289,5 +389,136 @@ mod tests {
         assert!(!failure.corrupt);
         assert!(dest.is_dir());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unavailable_staging_directory_does_not_start_the_download() {
+        struct Unread;
+        impl Read for Unread {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("failed staging must precede archive decoding");
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("absent/checkpoint");
+        assert!(install(Unread, &digest(), PAYLOAD.len() as u64, &dest).is_err());
+        assert!(!dest.exists());
+    }
+
+    // Unlike a compiler unit, a module is looked up by the original key and
+    // a content-specific version. A retry suffix must never select a hit.
+    #[test]
+    fn module_lookup_preserves_versions_and_only_installs_exact_payloads() {
+        use super::{module, Compression};
+        use crate::report_cache::transport::{Remote, Result};
+        use serde_json::{json, Value};
+        use std::sync::Mutex;
+
+        struct Modules {
+            address: Value,
+            reply: Value,
+            bytes: Vec<u8>,
+            retry: std::sync::atomic::AtomicBool,
+            calls: Mutex<Vec<&'static str>>,
+        }
+        impl Remote for Modules {
+            fn page(&self, _: &str, _: u64) -> Result<Value> {
+                panic!("no inventory")
+            }
+            fn put(&self, _: &str, _: u64, _: &mut dyn Read) -> Result<()> {
+                panic!("read only")
+            }
+            fn rpc(&self, method: &'static str, args: Value) -> Result<Value> {
+                assert_eq!(method, "GetCacheEntryDownloadURL");
+                assert_eq!(args, self.address);
+                self.calls.lock().unwrap().push("lookup");
+                Ok(self.reply.clone())
+            }
+            fn get(&self, url: &str) -> Result<Box<dyn Read>> {
+                assert_eq!(url, "https://blob.invalid/module");
+                self.calls.lock().unwrap().push("get");
+                if self.retry.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    return Err(super::Failure::http(503));
+                }
+                Ok(Box::new(io::Cursor::new(self.bytes.clone())))
+            }
+            fn wait(&self, delay: u64) {
+                assert!((1000..3000).contains(&delay));
+                self.calls.lock().unwrap().push("wait");
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("claimed");
+        let key = "v4.35.0-D5.tar.gz-report";
+        for (codec, method, data) in [
+            (Compression::Zstd, "zstd-without-long", PAYLOAD),
+            (Compression::Gzip, "gzip", b"report" as &[u8]),
+        ] {
+            let sha = format!("{:x}", Sha256::digest(data));
+            let member = format!("build/lean-cache/modules/{sha}/payload");
+            let version = format!("{:x}", Sha256::digest(format!("{member}|{method}|1.0")));
+            let encode = |data: &[u8]| {
+                let raw = archive(&member, EntryType::Regular, data);
+                match codec {
+                    Compression::Zstd => frame(&raw),
+                    Compression::Gzip => {
+                        let mut gzip =
+                            flate2::read::GzEncoder::new(&raw[..], flate2::Compression::fast());
+                        let mut b = vec![];
+                        gzip.read_to_end(&mut b).unwrap();
+                        b
+                    }
+                }
+            };
+            let mut service = Modules {
+                address: json!({"key":key,"version":version}),
+                reply: json!({"ok":false}),
+                bytes: encode(data),
+                retry: false.into(),
+                calls: Mutex::default(),
+            };
+            let len = data.len() as u64;
+            fs::write(&path, b"prior").unwrap();
+            let spool = fs::File::options().write(true).open(&path).unwrap();
+            let read = |s: &Modules| module(s, true, codec, key, &sha, len, &spool);
+            assert!(!module(&service, false, codec, key, &sha, len, &spool).unwrap());
+            for bad in ["", "a,b", "key\r", "key\n", &"\u{10000}".repeat(257)] {
+                assert!(!module(&service, true, codec, bad, &sha, len, &spool).unwrap());
+            }
+            assert!(!module(&service, true, codec, key, &sha.to_uppercase(), len, &spool).unwrap());
+            assert!(!module(&service, true, codec, key, &sha, 0, &spool).unwrap());
+            assert!(service.calls.get_mut().unwrap().is_empty());
+            assert!(!read(&service).unwrap());
+            service.reply = json!({"ok":true,"matched_key":format!("{key}-retry-0123456789abcdef"),
+                "signed_download_url":"https://blob.invalid/module"});
+            assert!(read(&service).is_err());
+            assert_eq!(*service.calls.get_mut().unwrap(), ["lookup", "lookup"]);
+            service.reply["matched_key"] = json!(key);
+            let byte = service.bytes.pop().unwrap();
+            assert!(read(&service).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"prior");
+            service.bytes.push(byte);
+            let mut altered = data.to_vec();
+            altered[0] ^= 1;
+            let original = std::mem::replace(&mut service.bytes, encode(&altered));
+            let err = read(&service).unwrap_err();
+            assert!(err.corrupt);
+            assert_eq!(fs::read(&path).unwrap(), b"prior");
+            service.bytes = original;
+            *service.retry.get_mut() = true;
+            assert!(read(&service).unwrap());
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                [b"prior".as_slice(), data].concat()
+            );
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+            assert_eq!(
+                *service.calls.get_mut().unwrap(),
+                [
+                    "lookup", "lookup", "lookup", "get", "lookup", "get", "lookup", "get", "wait",
+                    "lookup", "get"
+                ]
+            );
+        }
     }
 }

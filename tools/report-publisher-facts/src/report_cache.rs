@@ -3,6 +3,7 @@
 use vstd::prelude::*;
 
 mod addresses;
+pub(crate) mod base;
 mod batch;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use batch::run as batch;
@@ -113,6 +114,81 @@ fn redirect_get(status: u16, followed: u8, authorized: bool, same_origin: bool) 
     } else {
         None
     }
+}
+
+// ReportRemote owns a single retry schedule for both compiler and
+// Report tag metadata. It never retries reference or permission failures.
+#[cfg_attr(verus_keep_ghost, verus_spec(delay => ensures
+    delay.is_some() == (attempt < 3 && !quota && (disconnected ||
+        status == 500 || status == 502 || status == 503 || status == 504)),
+    delay.is_some() ==> delay.unwrap() == if attempt == 0 {1u8} else if attempt == 1 {2u8} else {4u8},
+))]
+fn catalog_delay(status: u16, disconnected: bool, quota: bool, attempt: u8) -> Option<u8> {
+    if quota || (!disconnected && !matches!(status, 500 | 502 | 503 | 504)) {
+        return None;
+    }
+    match attempt {
+        0 => Some(1),
+        1 => Some(2),
+        2 => Some(4),
+        _ => None,
+    }
+}
+
+// Only module reads follow the checkpoint SDK retry policy. A cache
+// miss, denial, invalid archive or exhausted retry budget goes to Release.
+#[cfg_attr(verus_keep_ghost, verus_spec(delay =>
+    ensures
+        delay.is_some() ==> (interrupted || status == 429 ||
+            status == 502 || status == 503 || status == 504),
+        delay.is_some() ==> (backoff <= delay.unwrap() < remaining &&
+            delay.unwrap() < 75_000 && delay.unwrap() >= jitter &&
+            (reset.is_some() ==> delay.unwrap() >= reset.unwrap())),
+        delay.is_some() ==> delay.unwrap() >= 1000,
+))]
+fn module_wait(
+    status: u16,
+    interrupted: bool,
+    reset: Option<u64>,
+    backoff: u64,
+    jitter: u64,
+    remaining: u64,
+) -> Option<u64> {
+    if !interrupted && !matches!(status, 429 | 502 | 503 | 504) {
+        return None;
+    }
+    let minimum = match reset {
+        Some(ms) => ms,
+        None if status == 429 => 2000,
+        None => 1000,
+    };
+    let base = if minimum > backoff { minimum } else { backoff };
+    if base < 1000 || base >= 75_000 || jitter >= 2000 {
+        return None;
+    }
+    let delay = base + jitter;
+    if delay < remaining && delay < 75_000 {
+        Some(delay)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn module_retries_respect_the_remaining_window_and_explicit_reset() {
+    let delay = |status, reset, left| module_wait(status, false, reset, 1000, 127, left);
+    for code in [0, 400, 401, 403, 404, 408, 500] {
+        assert_eq!(delay(code, None, 75000), None);
+    }
+    for code in [502, 503, 504] {
+        assert_eq!(delay(code, None, 75000), Some(1127));
+    }
+    assert_eq!(delay(429, None, 75000), Some(2127));
+    assert_eq!(delay(429, Some(5000), 5128), Some(5127));
+    assert_eq!(delay(429, Some(5000), 5127), None);
+    assert_eq!(delay(429, Some(u64::MAX), 75000), None);
+    assert_eq!(module_wait(0, true, None, 16000, 0, 16001), Some(16000));
 }
 
 // A reservation is not idempotent. Retry a throttled reservation, but reconcile

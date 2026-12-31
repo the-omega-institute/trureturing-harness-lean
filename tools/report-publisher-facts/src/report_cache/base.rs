@@ -2,7 +2,20 @@
 //! once per lane. Only the index has a 128 MiB limit. A shard can point to a
 //! much older physical Release, which is consulted only on a cache miss.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+// @actions/cache 5.3.0 permits reads in "write" and unrecognized modes.
+// Disabling a module lookup must leave its pinned Release available.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (flag@ == "1".spec_bytes() &&
+        mode@ != "none".spec_bytes() && mode@ != "write-only".spec_bytes()),
+))]
+fn module_reads(flag: &[u8], mode: &[u8]) -> bool {
+    use crate::publication_policy::equal_bytes;
+    equal_bytes(flag, "1".as_bytes())
+        && !equal_bytes(mode, "none".as_bytes())
+        && !equal_bytes(mode, "write-only".as_bytes())
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (uploaded && valid && size > 0 && (!index || size <= 134217728)),
@@ -355,6 +368,15 @@ mod native {
         }
     }
 
+    fn cache_enabled(flag: &str, mode: &str) -> bool {
+        // Match JS trim(): BOM is whitespace, NEXT LINE is not. Both
+        // recognized exclusions are ASCII. The module flag is literal.
+        let normalized = mode
+            .trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
+            .to_ascii_lowercase();
+        super::module_reads(flag.as_bytes(), normalized.as_bytes())
+    }
+
     impl Reader {
         pub(crate) fn new() -> Result<Self> {
             let raw = env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS");
@@ -392,7 +414,10 @@ mod native {
             if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err("invalid GitHub credential".into());
             }
-            let codec = if env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Ok("1") {
+            let codec = if cache_enabled(
+                &env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap_or_default(),
+                &env::var("ACTIONS_CACHE_MODE").unwrap_or_default(),
+            ) {
                 // Same method choice as @actions/cache getCompressionMethod.
                 let has_zstd = operation_budget::output_until(
                     Command::new("zstd").args(["--quiet", "--version"]),
@@ -607,6 +632,19 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn module_reads_follow_the_runner_mode_and_the_literal_opt_in() {
+            for mode in ["none", "write-only", " NONE\t", "\u{feff}Write-Only\u{a0}"] {
+                assert!(!cache_enabled("1", mode), "{mode:?}");
+            }
+            for mode in ["", "read", "write", "unknown", "\u{85}none", "write-only-X"] {
+                assert!(cache_enabled("1", mode), "{mode:?}");
+                for flag in ["", "0", "true", " 1", "1\n"] {
+                    assert!(!cache_enabled(flag, mode), "{flag:?} {mode:?}");
+                }
+            }
+        }
+
         #[test]
         fn fresh_volume_retries_only_transient_metadata_within_the_same_deadline() {
             let mut calls = 0;

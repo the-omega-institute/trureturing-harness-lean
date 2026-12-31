@@ -3763,14 +3763,63 @@ mod compiler_loop {
         serde_json::from_reader(io::stdin().lock()).unwrap()
     }
 
-    fn validate(payload: &Value, matrix: bool) {
+    // Incompressible metadata forces the real workflow envelope limit.
+    fn large_receipt() -> (String, Value) {
+        let key = "a".repeat(64);
+        let asset = format!("mathlib-{key}.tar.gz");
+        let body: String = (0u32..2048).map(|i| digest(&i.to_be_bytes())).collect();
+        let row = json!({"key":asset,"asset":asset,"fingerprint":key,"members":["A"],
+            "artifact_kind":"compiler","version":"actions-cache","sha256":"b".repeat(64),
+            "bytes":120,"metadata":body});
+        (key, row)
+    }
+
+    fn upload(args: &[&str], case: &str) {
+        let [
+            ".github/actions/lean-cache-shards/run.mjs",
+            "compiler-receipts-put",
+            sha,
+            path,
+        ] = args
+        else {
+            panic!("unexpected cache operation {args:?}")
+        };
+        let data = fs::read(path).unwrap();
+        assert_eq!(digest(&data), *sha);
+        let (key, receipt) = large_receipt();
+        let bundle = json!({"batches":{
+            "1":{"phase":"shards","assignment":[0],"receipts":[key]},
+            "2":{"phase":"shards","assignment":[1],"receipts":[]}},
+            "receipts":{(&key):receipt}});
+        assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), bundle);
+        assert!(!Path::new("dispatch.json").exists());
+        fs::write("uploaded", data).unwrap();
+        append("loop-calls", "upload");
+        if case == "upload-failed" {
+            process::exit(17);
+        }
+    }
+
+    fn validate(payload: &Value, case: &str, root: &Path, retry: bool) {
+        let matrix = case != "single";
         let inputs = &payload["inputs"];
         assert_eq!(payload["ref"], "dev");
         assert_eq!(payload["return_run_details"], true);
         assert_eq!(inputs["source"], SOURCE);
         assert_eq!(inputs["parent_run"], "900");
         assert_eq!(inputs["parent_attempt"], "2");
-        assert_eq!(inputs["batch"], "1");
+        assert_eq!(inputs["batch"], if retry { "3" } else { "1" });
+        if case == "upload" {
+            let hash = digest(&fs::read(root.join("uploaded")).unwrap());
+            assert_eq!(inputs["bundle"], format!("sha256:{hash}"));
+            assert_eq!(inputs["phase"], "matrix");
+            let jobs: Value = serde_json::from_str(inputs["assignment"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                jobs,
+                json!([{"batch":1,"phase":"shards"},{"batch":2,"phase":"shards"}])
+            );
+            return;
+        }
         let data = STANDARD
             .decode(
                 inputs[if matrix { "bundle" } else { "receipts" }]
@@ -3781,6 +3830,17 @@ mod compiler_loop {
         let manifest: Value = serde_json::from_reader(GzDecoder::new(&data[..])).unwrap();
         let assignment: Value =
             serde_json::from_str(inputs["assignment"].as_str().unwrap()).unwrap();
+        if retry {
+            assert_eq!(inputs["phase"], "matrix");
+            assert_eq!(assignment, json!([{"batch":3,"phase":"shards"}]));
+            assert_eq!(
+                manifest,
+                json!({"receipts":{},"batches":{
+                    "3":{"phase":"shards","assignment":[1],"receipts":[]}
+                }})
+            );
+            return;
+        }
         if matrix {
             assert_eq!(inputs["phase"], "matrix");
             assert_eq!(
@@ -3808,6 +3868,24 @@ mod compiler_loop {
             .canonicalize()
             .unwrap();
         let matrix = case != "single";
+        let retry = case == "partial" && root.join("retry.json").exists();
+        if name == "node" && matches!(case, "upload" | "upload-failed") {
+            return upload(args, case);
+        }
+        if case == "partial" {
+            if name == "git" {
+                append("loop-calls", "checkout");
+                return git(args);
+            }
+            if name == "node" {
+                append("loop-calls", "inventory");
+                return node(args);
+            }
+            if name == "gh" && args.get(2).is_some_and(|arg| arg.starts_with("repos/")) {
+                append("loop-calls", "refresh");
+                return gh(args);
+            }
+        }
         if name == "mise" {
             assert_eq!(
                 args,
@@ -3834,11 +3912,11 @@ mod compiler_loop {
             assert_eq!(args, ["classify-workflow-dispatch"]);
             let data = input();
             assert_eq!(data["attempt"], 1);
-            assert_eq!(data["success"], case != "reject");
+            assert_eq!(data["success"], !matches!(case, "reject" | "interrupted"));
             let action = match case {
-                "lost" => json!({"action":"unknown"}),
+                "lost" | "interrupted" => json!({"action":"unknown"}),
                 "reject" => json!({"action":"reject","diagnostic":"HTTP 422"}),
-                _ => json!({"action":"run","id":42}),
+                _ => json!({"action":"run","id":if retry {43}else{42}}),
             };
             println!("{action}");
             return;
@@ -3861,9 +3939,17 @@ mod compiler_loop {
                 ]
             );
             let payload = input();
-            fs::write("dispatch.json", payload.to_string()).unwrap();
-            validate(&payload, matrix);
+            let retry = case == "partial" && root.join("dispatch.json").exists();
+            validate(&payload, case, &root, retry);
+            let file = if retry { "retry.json" } else { "dispatch.json" };
+            assert!(!root.join(file).exists());
+            fs::write(file, payload.to_string()).unwrap();
             match case {
+                "partial" if retry => print!("HTTP/2.0 200 OK\r\n\r\n{{\"workflow_run_id\":43}}"),
+                "interrupted" => {
+                    eprintln!("connection interrupted");
+                    process::exit(1);
+                }
                 "lost" => print!("HTTP/2.0 204 No Content\r\n\r\n"),
                 "reject" => {
                     print!("HTTP/2.0 422 Unprocessable Entity\r\n\r\n");
@@ -3884,23 +3970,37 @@ mod compiler_loop {
             "{WORKFLOW}/runs?event=workflow_dispatch&branch=dev&per_page=100&created=%3E%3D"
         )) {
             let phase = if matrix { "matrix" } else { "shards" };
+            let first = if retry { 3 } else { 1 };
             let row = json!({"repository":{"full_name":REPO},"head_repository":{"full_name":REPO},
-                "workflow_id":11,"id":42,"event":"workflow_dispatch","display_title":format!("Compiler release 900/2/1 {phase}"),
+                "workflow_id":11,"id":if retry {43}else{42},"event":"workflow_dispatch","display_title":format!("Compiler release 900/2/{first} {phase}"),
                 "actor":{"login":"github-actions[bot]"},"head_branch":"dev","run_attempt":if case=="rerun" {2} else {1},
                 "status":"completed","conclusion":"success"});
             json!({"workflow_runs":[row]})
+        } else if retry && endpoint == "actions/runs/43/attempts/1/jobs?per_page=100" {
+            json!({"jobs":[{"id":1003,"run_id":43,"name":"compiler batch 3","run_attempt":1,"status":"completed","conclusion":"success"}]})
+        } else if retry && endpoint == "actions/runs/43/artifacts?name=compiler-result-2-3" {
+            json!({"artifacts":[{"name":"compiler-result-2-3","id":135,"expired":false,"workflow_run":{"id":43},
+                "digest":format!("sha256:{}",digest(&archive(1)))}]})
+        } else if retry && endpoint == "actions/artifacts/135/zip" {
+            io::stdout().write_all(&archive(1)).unwrap();
+            return;
         } else if endpoint == "actions/runs/42/attempts/1/jobs?per_page=100" {
             let jobs: Vec<_> = (1..=2)
                 .map(|i| {
                     json!({"id":1000+i,"run_id":42,
                 "name":format!("compiler batch {}", if case=="duplicate" {1} else {i}),
-                "run_attempt":1,"status":"completed","conclusion":"success"})
+                "run_attempt":1,"status":"completed","conclusion":if case=="partial" && i==2 {"failure"}else{"success"}})
                 })
                 .collect();
             json!({"jobs":jobs})
         } else if let Some(batch) =
             endpoint.strip_prefix("actions/runs/42/artifacts?name=compiler-result-2-")
         {
+            if case == "delayed" && batch == "1" && !root.join("listed").exists() {
+                fs::write(root.join("listed"), "").unwrap();
+                println!("{{\"artifacts\":[]}}");
+                return;
+            }
             let id = batch.parse::<u64>().unwrap();
             assert!((1..=2).contains(&id));
             let digest = format!(
@@ -3942,6 +4042,11 @@ mod compiler_loop {
             ("wrong-lane", "compiler result differs"),
             ("digest", "archive digest differs"),
             ("lost", ""),
+            ("upload", ""),
+            ("upload-failed", "compiler receipt upload failed"),
+            ("partial", ""),
+            ("delayed", ""),
+            ("interrupted", ""),
         ] {
             let d = fixture("compiler-loop");
             symlink(env::current_exe().unwrap(), d.0.join("chrono-ci")).unwrap();
@@ -3952,15 +4057,46 @@ mod compiler_loop {
             fs::create_dir_all(d.0.join("release-workflow/Meta/publisher-dispatch")).unwrap();
             d.file("release-workflow/Meta/publisher-dispatch/mise.toml", "");
             fs::create_dir(d.0.join("compiler-resume")).unwrap();
-            let plan = json!({"source":SOURCE,"kind":"compiler","version":format!("lean-modules-{SOURCE}"),
+            let mut plan = json!({"source":SOURCE,"kind":"compiler","version":format!("lean-modules-{SOURCE}"),
                 "compiler_dag":{"units":{}},"lanes":[["A"],["B"]],"shards":{"A":{"members":[]},"B":{"members":[]}}});
-            d.file("compiler-resume/module-plan.json", plan.to_string());
+            if case == "partial" {
+                plan["schema"] = json!("lean-module-shards-v1");
+                plan["mathlib"] = json!("mathlib");
+                plan["inherited"] = json!({});
+                plan["compiler_dag"] =
+                    json!({"units":{},"coherent":true,"seeds":{"owners":{},"rows":{}}});
+                for name in ["A", "B"] {
+                    plan["compiler_dag"]["seeds"]["owners"][name] = json!(name);
+                    plan["compiler_dag"]["seeds"]["rows"][name] = json!({"sha256":"c".repeat(64)});
+                    let key = format!("mathlib-{name}.tar.gz");
+                    plan["targets"][name] = json!({"shard":name,"key":name});
+                    plan["shards"][name] = json!({"key":key,"asset":key,"members":[name],"fingerprint":"b".repeat(64)});
+                }
+                d.file("Trureturing.lean", "");
+                d.file(
+                    "release",
+                    json!({"tag_name":plan["version"],"draft":false,"assets":[]}).to_string(),
+                );
+            }
             let (lanes, deps) = match case {
                 "idle" => (json!([]), json!({})),
                 "single" => (json!([0]), json!({"0":[]})),
                 _ => (json!([0, 1]), json!({"0":[],"1":[]})),
             };
-            let pending = json!({"units":[],"receipts":{},"lanes":lanes,"lane_units":deps});
+            let mut pending = json!({"units":[],"receipts":{},"lanes":lanes,"lane_units":deps});
+            if matches!(case, "upload" | "upload-failed") {
+                let (key, row) = large_receipt();
+                let mut unit = row.clone();
+                unit.as_object_mut().unwrap().remove("metadata");
+                unit["deps"] = json!([]);
+                unit["rank"] = json!(0);
+                plan["compiler_dag"]["units"][&key] = unit;
+                plan["shards"]["A"]["members"] = json!(["A"]);
+                pending["receipts"][&key] = row;
+                pending["units"] = json!([key]);
+                pending["lane_units"]["0"] = json!([key]);
+            }
+            d.file("compiler-resume/module-plan.json", plan.to_string());
             d.file("compiler-resume/pending.json", pending.to_string());
             let mut cmd = publication_with(&d, "coordinate-compiler", "compiler", program);
             cmd.env("TRACE_COMPILER_LOOP", case)
@@ -4002,11 +4138,44 @@ mod compiler_loop {
                 assert!(trace.is_empty());
                 continue;
             }
-            assert_eq!(trace.matches("/dispatches").count(), 1, "{case}: {trace}");
+            if case == "upload-failed" {
+                assert_eq!(trace, format!("{WORKFLOW}\nupload\n"));
+                assert!(d.0.join("uploaded").is_file());
+                assert!(!d.0.join("dispatch.json").exists());
+                continue;
+            }
+            assert_eq!(
+                trace.matches("/dispatches").count(),
+                if case == "partial" { 2 } else { 1 },
+                "{case}: {trace}"
+            );
             validate(
                 &serde_json::from_slice(&fs::read(d.0.join("dispatch.json")).unwrap()).unwrap(),
-                case != "single",
+                case,
+                &d.0,
+                false,
             );
+            if case == "partial" {
+                let before = trace.rsplit_once("/dispatches").unwrap().0;
+                assert!(
+                    before.contains("checkout") && before.contains("refresh"),
+                    "{trace}"
+                );
+                assert!(stderr.contains("Compiler run 42 ended failure, 1 of 1 inputs remain"));
+                validate(
+                    &serde_json::from_slice(&fs::read(d.0.join("retry.json")).unwrap()).unwrap(),
+                    case,
+                    &d.0,
+                    true,
+                );
+            }
+            if case == "delayed" {
+                assert_eq!(
+                    trace.matches("artifacts?name=compiler-result-2-1").count(),
+                    2
+                );
+                assert_eq!(trace.matches("artifacts/133/zip").count(), 1);
+            }
             if case == "reject" {
                 assert!(!trace.contains("/runs?"));
             }
@@ -4017,7 +4186,11 @@ mod compiler_loop {
                 );
                 assert_eq!(
                     trace.matches("/runs?").count(),
-                    if case == "lost" { 2 } else { 1 }
+                    if matches!(case, "lost" | "interrupted" | "partial") {
+                        2
+                    } else {
+                        1
+                    }
                 );
                 assert!(summary.contains("2/2"), "{summary}");
             }

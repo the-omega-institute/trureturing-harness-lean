@@ -133,6 +133,10 @@ pub(super) fn mock(tool: &str, args: &[String]) {
             // An expired reset on exhausted quota selects the one-second backoff.
             r#"{"remaining":0,"reset":1}"#.into()
         }
+        ("gh", "auth") => {
+            assert_eq!(args, ["auth", "token", "--hostname", "github.com"]);
+            String::new()
+        }
         ("git", "rev-parse") => {
             assert_eq!(env::current_dir().unwrap(), checkout);
             assert_eq!(env::var("GIT_NO_LAZY_FETCH").unwrap(), "1");
@@ -299,10 +303,10 @@ pub(super) fn installed(install: &Path) {
         fs::write(&calls, []).unwrap();
         fs::write(dir.join("reply"), reply).unwrap();
     };
-    let command = || {
+    let command_for = |entry: &str| {
         let mut command = Command::new(install.join(NAME));
         command
-            .arg(COMMAND)
+            .arg(entry)
             .env_clear()
             .current_dir(&dir)
             .env("PATH", &bin)
@@ -335,6 +339,7 @@ pub(super) fn installed(install: &Path) {
             .stderr(Stdio::piped());
         command
     };
+    let command = || command_for(COMMAND);
     let run = |reply: &str, vars: &[(&str, &str)], trace: &str| {
         prepare(reply);
         let mut child = command().envs(vars.iter().copied()).spawn().unwrap();
@@ -391,6 +396,72 @@ pub(super) fn installed(install: &Path) {
         reject(run(&replace(&plan, &invalid), &[], FOLLOW), RESPONSE_ERROR);
     }
     let plan_value: Value = serde_json::from_str(&plan).unwrap();
+    // Owner metadata must be rejected before any Release lookup on a wrong
+    // publisher, stale compiler attempt, mismatched header or target change.
+    let reject_owners =
+        |plan: &Value, targets: Value, attempt: u64, vars: &[(&str, &str)], expected, trace| {
+            prepare("");
+            let mut child = command_for("report-ensure-owners")
+                .envs(vars.iter().copied())
+                .spawn()
+                .unwrap();
+            let sent = child.stdin.take().unwrap().write_all(
+                json!([plan, targets, 12, 71, attempt])
+                    .to_string()
+                    .as_bytes(),
+            );
+            let output = child.wait_with_output().unwrap();
+            if let Err(error) = sent {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+            reject(output, expected);
+            assert_eq!(fs::read_to_string(&calls).unwrap(), trace);
+        };
+    let targets = || inventory()["targets"].take();
+    for vars in [
+        ("GITHUB_REF_PROTECTED", "false"),
+        ("STRATALINT_CACHE_WRITES", "false"),
+        ("STRATALINT_CACHE_REPO", "the-omega-institute/other"),
+    ] {
+        reject_owners(
+            &plan_value,
+            targets(),
+            1,
+            &[vars],
+            "protected publisher",
+            "",
+        );
+    }
+    reject_owners(
+        &plan_value,
+        targets(),
+        0,
+        &[],
+        "invalid recorded compiler run or attempt",
+        "",
+    );
+    let wrong = json!({"source": MATHLIB});
+    reject_owners(&wrong, targets(), 1, &[], HEADER_ERROR, "");
+    reject_owners(
+        &plan_value,
+        json!({}),
+        1,
+        &[],
+        TARGET_ERROR,
+        "rev-parse\nstatus\n",
+    );
+    let mut owner_plan = plan_value.clone();
+    owner_plan["targets"][MODULE]["shard"] = json!("D5.Owner");
+    owner_plan["targets"]["D5.Support"]["shard"] = json!("D5.Owner");
+    owner_plan["shards"] = json!({"D5.Owner": {"members": [MODULE, "D5.Support"]}});
+    reject_owners(
+        &owner_plan,
+        targets(),
+        1,
+        &[],
+        "invalid GitHub credential",
+        "rev-parse\nstatus\ngh auth token --hostname github.com\n",
+    );
     for (field, value, trace) in [
         ("kind", json!("report"), FOLLOW),
         ("mathlib", json!(SOURCE), CHECKOUT),

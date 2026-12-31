@@ -1,6 +1,6 @@
 //! Bind Report work to its checkout before accepting compiler inputs.
 #![cfg(not(verus_keep_ghost))]
-use crate::{archives, checkout, owner_layout::select_rows, policy::report_hex};
+use crate::{archives, archives::select_rows, checkout, policy::report_hex};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::io::{self, Read, Write};

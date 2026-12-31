@@ -28,6 +28,9 @@ pub(crate) mod final_outputs;
 pub(crate) mod final_repair;
 mod inventory;
 pub(crate) mod lane_restore;
+pub(crate) mod owner_release;
+#[cfg(all(test, not(verus_keep_ghost)))]
+pub(crate) mod owner_release_tests;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use inventory::run as inventory;
 mod read;

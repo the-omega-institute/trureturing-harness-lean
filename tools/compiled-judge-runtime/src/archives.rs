@@ -816,7 +816,7 @@ pub(crate) use native::*;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use crate::policy;
-    use serde_json::{json, Value};
+    use serde_json::{json, value::RawValue, Value};
     use std::collections::{BTreeMap, BTreeSet};
     use std::error::Error;
     use std::fs::File;
@@ -1599,11 +1599,55 @@ mod native {
             && policy::report_header(&header, key.as_bytes())
     }
 
+    // Extensions have no bearing on the saved keys. Borrow their raw JSON
+    // so that deep metadata never enters the recursive Value decoder.
+    pub(crate) fn select_rows(raw: &RawValue, names: &[&str]) -> Result<Value, Box<dyn Error>> {
+        if !raw.get().starts_with('{') {
+            return Ok(Value::Null);
+        }
+        let rows: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+        let mut result = serde_json::Map::new();
+        for (id, row) in rows {
+            let mut selected = Value::Null;
+            if row.get().starts_with('{') {
+                let fields: BTreeMap<String, &RawValue> = serde_json::from_str(row.get())?;
+                selected = json!({});
+                for &name in names {
+                    if let Some(value) = fields.get(name) {
+                        selected[name] = serde_json::from_str(value.get())?;
+                    }
+                }
+            }
+            result.insert(id, selected);
+        }
+        Ok(Value::Object(result))
+    }
+
+    fn archive_frame(line: &str) -> serde_json::Result<(String, Value)> {
+        // Keep the ordinary archive protocol intact. Historical owner groups
+        // may carry metadata outside the recursive Value decoder's range.
+        let error = match serde_json::from_str(line) {
+            Ok(frame) => return Ok(frame),
+            Err(error) => error,
+        };
+        let (op, raw): (String, &RawValue) = serde_json::from_str(line)?;
+        if op != "report-owners" {
+            return Err(error);
+        }
+        let Ok((mathlib, version, groups, current)) =
+            serde_json::from_str::<(String, String, &RawValue, Value)>(raw.get())
+        else {
+            return Ok((op, Value::Null));
+        };
+        let selected = select_rows(groups, &["members"]).unwrap_or(Value::Null);
+        Ok((op, json!([mathlib, version, selected, current])))
+    }
+
     pub fn run() -> Result<(), Box<dyn Error>> {
         let mut output = io::stdout().lock();
         let mut reader = None;
         for line in io::stdin().lock().lines() {
-            let (op, request): (String, Value) = serde_json::from_str(&line?)?;
+            let (op, request) = archive_frame(&line?)?;
             let result = match op.as_str() {
                 "candidates" | "report-mirrors" => {
                     let rows: Vec<Candidate> = serde_json::from_value(request)?;

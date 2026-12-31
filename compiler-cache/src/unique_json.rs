@@ -1,8 +1,9 @@
 //! Decode a manifest or a Report shard with unique object names.
 #![cfg(not(verus_keep_ghost))]
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use std::fmt;
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // Require unique decoded names at every depth, including unconsumed extensions.
@@ -67,6 +68,10 @@ impl<'de> Visitor<'de> for Reader {
 // Both decoders retain serde_json's default recursion guard. Including the
 // root, the 128th nested object or array is rejected even in unused fields.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Value> {
+    Ok(serde_json::from_slice::<Unique>(&json_bytes(bytes)?)?.0)
+}
+
+fn json_bytes(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {
     let (width, little, data) = match bytes {
         [0, 0, 0xfe, 0xff, rest @ ..] => (4, false, rest),
         [0xff, 0xfe, 0, 0, rest @ ..] => (4, true, rest),
@@ -78,7 +83,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Value> {
         [_, 0, ..] => (2, true, bytes),
         _ => {
             let utf8 = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-            return Ok(serde_json::from_slice::<Unique>(utf8)?.0);
+            return Ok(Cow::Borrowed(utf8));
         }
     };
     if !data.len().is_multiple_of(width) {
@@ -108,5 +113,108 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Value> {
             text.push(char::try_from(scalar)?);
         }
     }
-    Ok(serde_json::from_str::<Unique>(&text)?.0)
+    Ok(Cow::Owned(text.into_bytes()))
+}
+
+// The owner layout is also an input to historical workers. Keep exact
+// numbers for transport even when they do not fit a JSON Value integer.
+// The regular manifest decoder and its depth limit stay unchanged.
+pub(crate) fn owner_document(bytes: &[u8]) -> Result<(Value, Option<Box<RawValue>>)> {
+    fn exact(value: &Value) -> bool {
+        match value {
+            Value::Object(rows) => rows.values().all(exact),
+            Value::Array(rows) => rows.iter().all(exact),
+            _ => !value.is_f64(),
+        }
+    }
+    let data = json_bytes(bytes)?;
+    match serde_json::from_slice::<Unique>(&data) {
+        Ok(Unique(value)) if exact(&value) => return Ok((value, None)),
+        Ok(_) => (),
+        Err(e) if e.is_syntax() && e.to_string().starts_with("recursion limit exceeded") => (),
+        Err(e) if e.to_string().starts_with("number out of range") => (),
+        Err(e) => return Err(e.into()),
+    }
+    let raw: &RawValue = serde_json::from_slice(&data)?;
+    let (layout, wire) = extended_owner(raw)?;
+    Ok((layout, Some(wire)))
+}
+
+// RawValue checks the complete JSON grammar. Decode one scalar at a time
+// and fold complete containers into the parent without recursive descent.
+// Keep the canonical field order for the assignment even in extensions.
+fn extended_owner(raw: &RawValue) -> Result<(Value, Box<RawValue>)> {
+    const INVALID: &str = "invalid Report owner layout JSON";
+    enum Frame {
+        Array(Vec<Value>, Vec<Box<RawValue>>),
+        Object(Map<String, Value>, BTreeMap<String, Box<RawValue>>),
+    }
+    let mut stack: Vec<(Frame, Option<String>)> = Vec::new();
+    let mut rest = raw.get();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n', ',', ':']);
+        let (value, wire) = match rest.as_bytes().first().ok_or(INVALID)? {
+            b'{' | b'[' => {
+                if stack.len() >= 1024 {
+                    return Err("Report owner layout nesting exceeds limit".into());
+                }
+                let frame = if rest.starts_with('{') {
+                    Frame::Object(Map::new(), BTreeMap::new())
+                } else {
+                    Frame::Array(Vec::new(), Vec::new())
+                };
+                stack.push((frame, None));
+                rest = &rest[1..];
+                continue;
+            }
+            b'}' | b']' => {
+                rest = &rest[1..];
+                match stack.pop().ok_or(INVALID)?.0 {
+                    Frame::Object(m, w) => (Value::Object(m), serde_json::value::to_raw_value(&w)?),
+                    Frame::Array(v, w) => (Value::Array(v), serde_json::value::to_raw_value(&w)?),
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<&RawValue>();
+                let literal = stream.next().ok_or(INVALID)??;
+                rest = &rest[stream.byte_offset()..];
+                let value = match serde_json::from_str(literal.get()) {
+                    Ok(v) => v,
+                    // A large integer is only meaningful in an unconsumed
+                    // extension. It must never qualify as a run or attempt.
+                    Err(_) if !literal.get().contains(['.', 'e', 'E']) => Value::Null,
+                    Err(error) => return Err(error.into()),
+                };
+                (value, literal.to_owned())
+            }
+            _ => {
+                let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+                let scalar = stream.next().ok_or(INVALID)??;
+                rest = &rest[stream.byte_offset()..];
+                let wire = serde_json::value::to_raw_value(&scalar)?;
+                (scalar, wire)
+            }
+        };
+        match stack.last_mut() {
+            Some((Frame::Array(items, encoded), _)) => {
+                items.push(value);
+                encoded.push(wire);
+            }
+            Some((Frame::Object(fields, encoded), key)) => {
+                if let Some(name) = key.take() {
+                    if fields.insert(name.clone(), value).is_some() {
+                        return Err("duplicate JSON field in Report owner layout".into());
+                    }
+                    encoded.insert(name, wire);
+                } else if let Value::String(name) = value {
+                    *key = Some(name);
+                } else {
+                    return Err(INVALID.into());
+                }
+            }
+            None if rest.is_empty() => return Ok((value, wire)),
+            _ => return Err(INVALID.into()),
+        }
+    }
+    Err(INVALID.into())
 }

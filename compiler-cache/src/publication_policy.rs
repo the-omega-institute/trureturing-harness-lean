@@ -10,6 +10,16 @@ use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 pub(crate) use crate::publication_bytes::{equal_bytes, joined, lowercase_hex, report_digest};
 
+#[cfg(not(verus_keep_ghost))]
+pub(crate) const REPORT_OWNERS_ASSET: &str = "report-compiler-owners-v1.json";
+
+#[cfg_attr(verus_keep_ghost, verus_spec(owners => ensures
+    owners == (name@ == "report-compiler-owners-v1.json".spec_bytes()),
+))]
+pub(crate) fn is_report_owners_asset(name: &[u8]) -> bool {
+    equal_bytes(name, "report-compiler-owners-v1.json".as_bytes())
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
     skip == (starter || (!exists && count >= 900))
 ))]

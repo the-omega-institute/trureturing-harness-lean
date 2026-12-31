@@ -260,19 +260,24 @@ pub(crate) mod runtime {
     use crate::compiler_pin::runtime::{PinResult, Reads, dev_tip};
     use crate::module_promotion::runtime::field;
     use crate::pin_selection::runtime::{
-        exact_release, marker_source, promoted_index, publication_refs, read_asset, uploaded,
+        exact_release, marker_source, promoted_index, publication_refs, read_asset_with_owner_wire,
+        uploaded,
     };
+    use crate::publication_policy::REPORT_OWNERS_ASSET;
     use crate::publication_policy::addressed_tag;
     use crate::report_parents::runtime::matching;
     use crate::report_pin::runtime::{ReportReads, Selection};
     use crate::report_publication::runtime::{exact_object, valid_index};
-    use serde_json::{Value, json};
+    use serde::Deserialize;
+    use serde_json::{
+        Value, json,
+        value::{RawValue, to_raw_value},
+    };
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
     const CANDIDATE: &str = "candidate-index.json";
     const LAYOUT: &str = "publication-layout.json";
-    const OWNERS: &str = "report-compiler-owners-v1.json";
     const PROGRESS: &str = "report-progress-v1.json";
     type Assets = BTreeMap<String, Value>;
 
@@ -371,14 +376,14 @@ pub(crate) mod runtime {
         Ok(None)
     }
 
-    fn read_plan(
+    fn read_plan_parent(
         reads: &impl Reads,
         tag: &str,
         source: &str,
         role: Plan,
         row: &Value,
-    ) -> PinResult<Value> {
-        let doc = read_asset(reads, row)?;
+    ) -> PinResult<Option<(u64, u64)>> {
+        let (doc, wire) = read_asset_with_owner_wire(reads, row)?;
         if !valid_plan(
             role,
             valid_index(&doc, true, source, tag),
@@ -393,7 +398,34 @@ pub(crate) mod runtime {
                 format!("Report plan {tag}/{} differs from its source", row["name"]).into(),
             );
         }
-        Ok(doc)
+        if !matches!(role, Plan::Progress | Plan::Owners) {
+            return Ok(None);
+        }
+        // Validate a selected progress document before either compiler state
+        // can authorize its use. A number outside Value's range is not null.
+        if let Some(wire) = wire {
+            let fields: BTreeMap<String, &RawValue> = serde_json::from_str(wire.get())?;
+            return exact_parent(fields.get("compiler_parent").copied());
+        }
+        let raw = doc.get("compiler_parent").map(to_raw_value).transpose()?;
+        exact_parent(raw.as_deref())
+    }
+
+    fn exact_parent(raw: Option<&RawValue>) -> PinResult<Option<(u64, u64)>> {
+        const INVALID: &str = "invalid compiler parent in Report progress";
+        let Some(parent) = raw.filter(|p| p.get() != "null") else {
+            return Ok(None);
+        };
+        if !parent.get().starts_with('{') {
+            return Err(INVALID.into());
+        }
+        #[derive(Deserialize)]
+        struct Parent {
+            run: u64,
+            attempt: u64,
+        }
+        let Parent { run, attempt } = serde_json::from_str(parent.get()).map_err(|_| INVALID)?;
+        Ok(Some(saved_parent(Some(run), Some(attempt)).ok_or(INVALID)?))
     }
 
     fn phase(reads: &impl ReportReads, step: &str, observations: Value) -> PinResult<Value> {
@@ -431,37 +463,31 @@ pub(crate) mod runtime {
             slot(CANDIDATE),
             slot(INDEX_ASSET),
             slot(LAYOUT),
-            slot(OWNERS),
+            slot(REPORT_OWNERS_ASSET),
             slot(PROGRESS),
         ) else {
             return Ok(Choice::Next);
         };
-        let plan = read_plan(reads, &tag, source, role, row?)?;
+        let plan_parent = read_plan_parent(reads, &tag, source, role, row?)?;
         let compiler = status(reads, source, false)?;
         if let Some(choice) = release(reads, report, Some(compiler))? {
             return Ok(choice);
         }
 
         // The owners slot takes precedence even while its upload is starting.
-        let progress = match progress_read(role, assets.contains_key(OWNERS)) {
-            None => Some(plan),
+        let saved = match progress_read(role, assets.contains_key(REPORT_OWNERS_ASSET)) {
+            None => plan_parent,
             Some(kind) => {
                 let name = if matches!(kind, Plan::Owners) {
-                    OWNERS
+                    REPORT_OWNERS_ASSET
                 } else {
                     PROGRESS
                 };
                 uploaded(&assets, name)?
-                    .map(|row| read_plan(reads, &tag, source, kind, row))
+                    .map(|row| read_plan_parent(reads, &tag, source, kind, row))
                     .transpose()?
+                    .flatten()
             }
-        };
-        let saved = match progress.as_ref().and_then(|p| p.get("compiler_parent")) {
-            None | Some(Value::Null) => None,
-            Some(p) => Some(
-                saved_parent(p["run"].as_u64(), p["attempt"].as_u64())
-                    .ok_or("invalid compiler parent in Report progress")?,
-            ),
         };
         let parent = matching(reads, source, saved.map(|(run, _)| run))?;
         let current = parent

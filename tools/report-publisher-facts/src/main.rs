@@ -143,6 +143,7 @@ fn main() -> std::process::ExitCode {
         (b"report-checkout", Entry::Run(checkout_request::run)),
         (b"report-compiler-session", Entry::Run(session_control::run)),
         (b"report-owner-layout", Entry::Run(owner_layout::run)),
+        (b"report-ensure-owners", Entry::Run(owner_layout::publish)),
         (b"report-poll-workers", Entry::Run(poll::run)),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),

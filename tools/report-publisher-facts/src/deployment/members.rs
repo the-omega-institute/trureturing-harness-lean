@@ -147,7 +147,13 @@ mod runtime {
                 return Err("report layout digest mismatch".into());
             }
             let layout: Value =
-                serde_json::from_slice(&raw).map_err(|_| "invalid report layout")?;
+                if crate::publication_policy::is_report_owners_asset(filename.as_bytes()) {
+                    crate::unique_json::owner_document(&raw)
+                        .map_err(|_| "invalid report layout")?
+                        .0
+                } else {
+                    serde_json::from_slice(&raw).map_err(|_| "invalid report layout")?
+                };
             let invalid = "report layout identity mismatch";
             if !layout_matches(
                 layout["schema"].as_str().ok_or(invalid)?.as_bytes(),

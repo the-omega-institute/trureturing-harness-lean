@@ -67,7 +67,13 @@ fn overflow(lane: usize, width: usize, index: usize) -> Option<usize> {
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (same && uploaded && size == expected && expected > 0 && digest),
 ))]
-fn confirmed(same: bool, uploaded: bool, size: u64, expected: u64, digest: bool) -> bool {
+pub(super) fn confirmed(
+    same: bool,
+    uploaded: bool,
+    size: u64,
+    expected: u64,
+    digest: bool,
+) -> bool {
     same && uploaded && size == expected && expected > 0 && digest
 }
 

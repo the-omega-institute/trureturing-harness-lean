@@ -131,7 +131,7 @@ pub(crate) use runtime::upload;
 mod runtime {
     use super::{delimited_id, next_batch, upload_action, UploadAction};
     use crate::{assignment::write_name, observer_io::wire_json};
-    use serde_json::{json, Value};
+    use serde_json::{json, value::RawValue, Value};
     use std::{
         env, fs,
         io::{self, Write},
@@ -149,7 +149,7 @@ mod runtime {
         phase: &str,
         attempt: u64,
         batch: u64,
-        execution: &Value,
+        execution: (&Value, Option<&RawValue>),
     ) -> Result<(u64, u64)> {
         let runner = env::var_os("RUNNER_TEMP")
             .filter(|path| !path.is_empty())
@@ -175,11 +175,12 @@ mod runtime {
         phase: &str,
         publisher_attempt: u64,
         mut batch: u64,
-        execution: &Value,
+        execution: (&Value, Option<&RawValue>),
         (runner, workspace): (&Path, &Path),
         mut run: impl FnMut(&mut Command) -> io::Result<ExitStatus>,
         mut sleep: impl FnMut(Duration),
     ) -> Result<(u64, u64)> {
+        let (execution, original) = execution;
         let source = execution["layout"]["source"]
             .as_str()
             .ok_or("missing Report assignment source")?;
@@ -188,7 +189,28 @@ mod runtime {
             .ok_or("missing Report assignment observation")?;
         let directory = runner.join("report-progress");
         let action = workspace.join("report-workflow-uploader/dist/upload/index.js");
-        let plan = wire_json(execution)?;
+        let plan = if let Some(original) = original {
+            #[derive(serde::Serialize)]
+            #[serde(untagged)]
+            enum Field<'a> {
+                Layout(&'a RawValue),
+                Other(&'a Value),
+            }
+            let mut fields = std::collections::BTreeMap::new();
+            for (name, value) in execution.as_object().ok_or("invalid Report assignment")? {
+                fields.insert(
+                    name,
+                    if name == "layout" {
+                        Field::Layout(original)
+                    } else {
+                        Field::Other(value)
+                    },
+                );
+            }
+            wire_json(&fields)?
+        } else {
+            wire_json(execution)?
+        };
         let mut attempt = 1;
         loop {
             batch = next_batch(batch).ok_or("Report assignment batch overflow")?;
@@ -311,7 +333,7 @@ mod runtime {
             let mut calls = 0;
             let mut waits = Vec::new();
             let result = stage(
-                "current", 2, 4, &execution(), (runner.path(), workspace),
+                "current", 2, 4, (&execution(), None), (runner.path(), workspace),
                 |cmd| {
                     calls += 1;
                     let batch = 4 + calls;
@@ -367,7 +389,7 @@ mod runtime {
                     "backlog",
                     1,
                     0,
-                    &execution(),
+                    (&execution(), None),
                     (runner.path(), Path::new("/workspace")),
                     |cmd| {
                         actual_calls += 1;
@@ -404,7 +426,7 @@ mod runtime {
                     phase,
                     attempt,
                     batch,
-                    &plan,
+                    (&plan, None),
                     (runner.path(), Path::new("/workspace")),
                     |_| panic!("invalid assignment reached the uploader"),
                     |_| panic!("invalid assignment reached retry"),

@@ -497,7 +497,7 @@ pub(crate) mod runtime {
     use crate::publication_policy::commit_id;
     use crate::sparse_manifest::runtime::decode;
     use crate::{INDEX_ASSET, PLAN_ASSET};
-    use serde_json::{Value, json};
+    use serde_json::{Value, json, value::RawValue};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
 
@@ -617,6 +617,13 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn read_asset(reads: &impl Reads, row: &Value) -> PinResult<Value> {
+        Ok(read_asset_with_owner_wire(reads, row)?.0)
+    }
+
+    pub(crate) fn read_asset_with_owner_wire(
+        reads: &impl Reads,
+        row: &Value,
+    ) -> PinResult<(Value, Option<Box<RawValue>>)> {
         let id = row["id"]
             .as_u64()
             .filter(|&id| id > 0)
@@ -626,11 +633,15 @@ pub(crate) mod runtime {
         if !authentic(row, &data) {
             return Err(format!("Release asset {name} differs from its digest or size").into());
         }
-        let value = decode(&data)?;
+        let (value, wire) = if crate::publication_policy::is_report_owners_asset(name.as_bytes()) {
+            crate::unique_json::owner_document(&data)?
+        } else {
+            (decode(&data)?, None)
+        };
         if !value.is_object() {
             return Err(format!("expected an object in Release asset {name}").into());
         }
-        Ok(value)
+        Ok((value, wire))
     }
 
     fn document(mut value: Value) -> Document {
@@ -881,6 +892,42 @@ pub(crate) mod runtime {
         fn plan(sha: &str) -> Value {
             json!({"version":format!("lean-modules-{sha}"), "source":sha,
                 "kind":"compiler","schema":"lean-module-shards-v1"})
+        }
+
+        #[test]
+        fn only_the_authenticated_owners_asset_accepts_deep_metadata() {
+            let body = format!(
+                r#"{{"schema":"report-progress-v1","source":"{OLD}","compiler_parent":{{"run":10,"attempt":2}},"metadata":{}9007199254740993.0{}}}"#,
+                "[".repeat(130),
+                "]".repeat(130),
+            )
+            .into_bytes();
+            let read = |name, data: Vec<u8>| {
+                let asset = row(name, 42, &body);
+                let remote = Mock(RefCell::new(VecDeque::from([Asset(42, data)])));
+                let result = read_asset(&remote, &asset);
+                assert!(remote.0.borrow().is_empty());
+                result
+            };
+            let layout =
+                read(crate::publication_policy::REPORT_OWNERS_ASSET, body.clone()).unwrap();
+            assert_eq!(layout["source"], OLD);
+            assert_eq!(layout["compiler_parent"], json!({"run":10,"attempt":2}));
+            for name in [
+                "report-progress-v1.json",
+                "report-compiler-owners-v1.json.old",
+            ] {
+                let error = read(name, body.clone()).unwrap_err();
+                assert!(error.to_string().contains("recursion limit exceeded"));
+            }
+            let mut changed = body.clone();
+            changed[0] = b'[';
+            let error = read(crate::publication_policy::REPORT_OWNERS_ASSET, changed).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("differs from its digest or size")
+            );
         }
 
         #[test]

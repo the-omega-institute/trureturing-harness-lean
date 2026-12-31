@@ -5,7 +5,7 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
     allowed <==> (publisher && crate::assignment::source_sha(source@)),
 ))]
-fn authorized(publisher: bool, source: &[u8]) -> bool {
+pub(crate) fn authorized(publisher: bool, source: &[u8]) -> bool {
     publisher && crate::policy::report_hex(source, 40)
 }
 
@@ -63,7 +63,7 @@ fn clock_nanos(seconds: i64, nanos: i64) -> Option<u64> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{monotonic_ns, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -143,7 +143,7 @@ mod native {
     }
 
     #[cfg(target_os = "linux")]
-    fn monotonic_ns() -> Result<u64> {
+    pub(crate) fn monotonic_ns() -> Result<u64> {
         use rustix::time::{clock_gettime, ClockId};
 
         let clock = clock_gettime(ClockId::Monotonic);
@@ -151,7 +151,7 @@ mod native {
     }
 
     #[cfg(target_os = "macos")]
-    fn monotonic_ns() -> Result<u64> {
+    pub(crate) fn monotonic_ns() -> Result<u64> {
         // CLOCK_UPTIME_RAW converts mach_absolute_time to nanoseconds, the
         // clock CPython uses for time.monotonic_ns on Darwin.
         let mut clock = libc::timespec {

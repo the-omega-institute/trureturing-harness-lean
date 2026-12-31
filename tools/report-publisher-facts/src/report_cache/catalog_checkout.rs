@@ -35,7 +35,7 @@ struct Compiler<M, E> {
     external: Option<E>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Source {
     pub(crate) source: String,
     #[serde(flatten)]
@@ -70,6 +70,12 @@ fn digest(root: &Path, path: &Path) -> Result<Option<[u8; 32]>> {
 }
 
 impl Projection {
+    #[cfg(test)]
+    pub(crate) fn bind_fixture(&mut self, root: &Path, listed: &str) -> Result<()> {
+        self.files = bindings(root, listed, || panic!("unexpected inventory"))?.0;
+        Ok(())
+    }
+
     pub(crate) fn recheck(&self, root: &Path) -> Result<()> {
         for (path, prior) in &self.files {
             if *prior != digest(root, path)? {
@@ -477,7 +483,7 @@ mod tests {
         fs::create_dir_all(source.parent().unwrap())?;
         fs::write(&source, "old")?;
         let mut projection: Projection = serde_json::from_str(REPORT)?;
-        projection.files = bindings(&root, name, || panic!("unexpected inventory"))?.0;
+        projection.bind_fixture(&root, name)?;
         projection.recheck(&root)?;
         fs::write(&source, "new")?;
         assert!(projection.recheck(&root).is_err());

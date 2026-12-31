@@ -186,7 +186,7 @@ pub(super) fn build(
     let mut selected = File::create_new(logs.join("selected-modules.json"))?;
     std::io::copy(&mut writer::read_scope(&inputs.scope)?, &mut selected)?;
     command
-        .args(["build", ":moduleReports"])
+        .args(["--log-level=error", "build", ":moduleReports"])
         .env("STRATALINT_INSPECTOR_SCOPE_FILE", &inputs.scope)
         .env("STRATALINT_INSPECTOR_UTILITY_INPUT", &inputs.utility);
     for (key, name) in [

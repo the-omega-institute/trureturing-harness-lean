@@ -25,6 +25,7 @@ pub(crate) use catalog_writer::run as publish;
 mod compiler_input;
 pub(crate) mod final_group;
 pub(crate) mod final_outputs;
+pub(crate) mod final_repair;
 mod inventory;
 pub(crate) mod lane_restore;
 #[cfg(not(verus_keep_ghost))]

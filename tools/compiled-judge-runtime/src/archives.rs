@@ -332,7 +332,7 @@ pub(crate) const REPAIR_PREFIX: &'static str = "published compiler prerequisite 
         result.is_none()
     }
 })))]
-fn repair_name(message: &[u8]) -> Option<&[u8]> {
+pub(crate) fn repair_name(message: &[u8]) -> Option<&[u8]> {
     let prefix = REPAIR_PREFIX.as_bytes();
     let start = prefix.len();
     if start >= message.len() || !crate::inspector_rows::equal_bytes(&message[0..start], prefix) {
@@ -369,7 +369,10 @@ spec fn repair_names(members: Seq<(String, bool, bool)>, end: nat) -> Seq<String
     result.is_some() ==> result.unwrap()@ == repair_names(members@, members@.len()),
     result.is_some() ==> result.unwrap()@.map_values(|s: String| s@).to_set().contains(missing@),
 ))]
-fn repair_selection(missing: String, members: Vec<(String, bool, bool)>) -> Option<Vec<String>> {
+pub(crate) fn repair_selection(
+    missing: String,
+    members: Vec<(String, bool, bool)>,
+) -> Option<Vec<String>> {
     let mut selected = Vec::<String>::new();
     let mut found = false;
     let mut rows = members.into_iter();

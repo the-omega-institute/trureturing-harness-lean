@@ -318,7 +318,7 @@ mod native {
     use crate::report_cache::base::{outstanding, Checkpoints, Publications, Reader};
     use crate::report_cache::catalog_checkout::{self, Projection, Sources};
     use crate::report_cache::lane_restore::{Facets, Imports};
-    use crate::report_cache::{final_group, final_outputs};
+    use crate::report_cache::{final_group, final_outputs, final_repair};
     use crate::report_pair::runtime::{CompilerIndex, Groups, Target};
     use crate::{inputs, report_shard, report_source, report_trace};
     use serde::Deserialize;
@@ -1364,11 +1364,18 @@ mod native {
             for (owner, members) in self.groups(&scope) {
                 // Never prefetch compiler shards or retry a conflict by unlinking.
                 // A later group may need other members of this very same shard.
-                let installed = self.install(root, &owner, members, remote, reader);
+                let installed = self.install(
+                    root,
+                    &root.join(".lake/build"),
+                    &owner,
+                    members,
+                    remote,
+                    reader,
+                );
                 super::acknowledge(&mut self.installed, installed)?;
             }
             if let Some(&i) = super::positions(&scope, &self.installed, false).first() {
-                return Err(format!("{}{}", crate::archives::REPAIR_PREFIX, scope[i]).into());
+                return Err(Missing(scope[i].clone()).into());
             }
             Ok(Some(facets))
         }
@@ -1376,6 +1383,7 @@ mod native {
         fn install(
             &mut self,
             root: &Path,
+            dest: &Path,
             owner: &str,
             members: Vec<String>,
             remote: &mut impl Publications,
@@ -1402,7 +1410,6 @@ mod native {
             }
             let size = row["bytes"].as_u64().ok_or("missing archive size")?;
             let lake = root.join(".lake");
-            let dest = lake.join("build");
             if lake.is_symlink() {
                 return Err("unsafe restore destination".into());
             }
@@ -1421,16 +1428,7 @@ mod native {
             private_file(&file, size)?;
             let mut modules = serde_json::Map::new();
             for name in &members {
-                let source = self
-                    .sources
-                    .get(name)
-                    .ok_or("missing compiler worker module")?;
-                let mut fields = source.layout.clone();
-                fields.insert("source".into(), json!(source.source));
-                let module: crate::compiler_install::runtime::Module =
-                    serde_json::from_value(Value::Object(fields))?;
-                module.check()?;
-                modules.insert(name.clone(), json!(module));
+                modules.insert(name.clone(), final_repair::module(&self.sources, name)?);
             }
             let request = RestoreRequest {
                 members,
@@ -1443,7 +1441,7 @@ mod native {
                 row: &row,
                 modules: &Value::Object(modules),
                 request: &request,
-                dest: &dest,
+                dest,
                 scratch: scratch.path(),
             }
             .install(
@@ -1458,20 +1456,7 @@ mod native {
                         Some(&mask),
                     )
                 },
-                || {
-                    crate::archives::publication_with(
-                        json!([
-                            root,
-                            self.identity[0],
-                            self.identity[1],
-                            self.identity[2],
-                            null
-                        ]),
-                        |dir, args| checkout_git(dir, args, &mask),
-                    )?;
-                    // Lake and Git may have waited after the staged-file checks.
-                    self.projection.recheck(root)
-                },
+                || Self::recheck(root, &mask, &self.identity, &self.projection),
                 || mask.check(),
                 |member, files| {
                     if let Some(verified) = &mut self.verified {
@@ -1501,6 +1486,166 @@ mod native {
                 return Err("incomplete compiler installation result".into());
             }
             Ok(installed.restored.into_iter().collect())
+        }
+    }
+
+    // Only the exact missing-member result can start repair. A transport,
+    // cancellation, cleanup or publisher error with similar text cannot.
+    #[derive(Debug)]
+    struct Missing(String);
+
+    impl std::fmt::Display for Missing {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}{}", crate::archives::REPAIR_PREFIX, self.0)
+        }
+    }
+    impl std::error::Error for Missing {}
+
+    struct Repair {
+        compiler: Prerequisites,
+        required: Names,
+        repaired: Names,
+    }
+
+    impl Repair {
+        fn load(
+            start: &Start,
+            current: &Prerequisites,
+            remote: &mut impl Publications,
+            checkout: impl FnOnce() -> Result<(Sources, Projection)>,
+        ) -> Result<Option<Self>> {
+            let plan = Plan::deserialize(&start.plan)?;
+            let index = remote.index(&plan.compiler_version, true)?;
+            if index["source"] != plan.source
+                || index["version"] != plan.compiler_version
+                || index["mathlib"] != plan.mathlib
+                || index["schema"] != "lean-module-shards-v1"
+                || index.get("kind").is_some_and(|k| k != "compiler")
+            {
+                return Ok(None);
+            }
+            let index = serde_json::from_value(index)?;
+            let checked = checkout()?;
+            let imports = Imports::new(&checked.1)?;
+            let wanted = crate::report_cache::lane_restore::members(&start.plan, start.lane)?;
+            // Use every assigned report, including hits and the saved prefix.
+            let Some(all) = Facets::pending(&wanted, &Names::new(), &current.projection)? else {
+                return Ok(None);
+            };
+            let required = imports.scope(&all)?.into_iter().collect();
+            Ok(Some(Self {
+                compiler: Prerequisites::new(index, checked, current.identity.clone(), imports),
+                required,
+                repaired: Names::new(),
+            }))
+        }
+
+        fn attempt(
+            &mut self,
+            missing: &str,
+            root: &Path,
+            guard: &fs::File,
+            remote: &mut impl Publications,
+        ) -> Result<bool> {
+            let compiler = &mut self.compiler;
+            let Some((owner, names)) =
+                final_repair::select(missing, &self.required, &compiler.index)
+            else {
+                return Ok(false);
+            };
+            let group = owner.clone();
+            final_repair::once(&mut self.repaired, owner, || {
+                compiler.repair(root, guard, &group, names, remote)
+            })
+        }
+    }
+
+    impl Prerequisites {
+        // Use the original repair index for both destinations. Re-evaluate
+        // every selected key, including keys omitted by the first restore.
+        fn restore_subset(
+            &mut self,
+            root: &Path,
+            destination: &Path,
+            owner: &str,
+            mut pending: Names,
+            remote: &mut impl Publications,
+            reader: &mut Option<report_trace::Reader>,
+        ) -> Result<Names> {
+            let members = pending.iter().cloned().collect::<Vec<_>>();
+            for (group, selected) in self.groups(&members) {
+                if group != owner {
+                    return Err("compiler repair owner changed".into());
+                }
+                for name in self.install(root, destination, &group, selected, remote, reader)? {
+                    pending.remove(&name);
+                }
+            }
+            Ok(pending)
+        }
+
+        fn repair(
+            &mut self,
+            root: &Path,
+            guard: &fs::File,
+            owner: &str,
+            names: Names,
+            remote: &mut impl Publications,
+        ) -> Result<()> {
+            let mut reader = None;
+            let lake = root.join(".lake");
+            let live = lake.join("build");
+            self.verified = None;
+            let conflicts = self.restore_subset(root, &live, owner, names, remote, &mut reader)?;
+            if conflicts.is_empty() {
+                return Ok(());
+            }
+            if lake.is_symlink() {
+                return Err("unsafe restore destination".into());
+            }
+            fs::create_dir_all(&lake)?;
+            let stage = tempfile::tempdir_in(&lake)?;
+            let clean = stage.path().join("incoming");
+            self.verified = Some(BTreeMap::new());
+            let remaining =
+                self.restore_subset(root, &clean, owner, conflicts.clone(), remote, &mut reader)?;
+            if !remaining.is_empty() {
+                let row = serde_json::to_value(&self.index.shards[owner])?;
+                let asset = crate::compiler_install::runtime::field(&row, "asset")?;
+                let missing = remaining.into_iter().collect::<Vec<_>>().join(", ");
+                return Err(format!("incomplete report compiler prerequisites in clean restore of {asset}: {missing}").into());
+            }
+            let verified = self
+                .verified
+                .take()
+                .ok_or("missing staged compiler inventory")?;
+            if !verified.keys().eq(conflicts.iter()) {
+                return Err("incomplete staged compiler inventory".into());
+            }
+            drop(reader);
+            let mask = report_shard::InstallMask::block()?;
+            Self::recheck(root, &mask, &self.identity, &self.projection)?;
+            mask.check()?;
+            final_repair::adopt(guard, &live, &clean, &self.sources, &verified, || {
+                mask.check()
+            })?;
+            stage.close()?;
+            mask.check()?;
+            Ok(())
+        }
+
+        fn recheck(
+            root: &Path,
+            mask: &report_shard::InstallMask,
+            identity: &Value,
+            projection: &Projection,
+        ) -> Result<()> {
+            crate::archives::publication_with(
+                json!([root, identity[0], identity[1], identity[2], null]),
+                |dir, args| checkout_git(dir, args, mask),
+            )?;
+            // Lake and Git may have waited after the staged-file checks.
+            projection.recheck(root)
         }
     }
 
@@ -1672,7 +1817,6 @@ mod native {
         let mut raw = Vec::new();
         io::Read::read_to_end(&mut io::stdin().lock(), &mut raw)?;
         let plan = crate::unique_json::decode(&raw)?;
-        drop(raw);
         let destination = final_group::Destination {
             source: crate::compiler_install::runtime::field(&plan, "source")?.to_owned(),
             version: crate::compiler_install::runtime::field(&plan, "version")?.to_owned(),
@@ -1687,9 +1831,60 @@ mod native {
             |start| checkout(&root, start),
             Reader::new,
         )?;
-        let counts = work.publish_groups(&root, &worker, &destination)?;
-        writeln!(io::stdout().lock(), "{counts}")?;
-        Ok(())
+        let mut repair = None;
+        loop {
+            let error = match work.publish_groups(&root, &worker, &destination) {
+                Ok(counts) => {
+                    writeln!(io::stdout().lock(), "{counts}")?;
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            // Require both the local error type and the same parser used by
+            // the deployed repair reader. Never classify arbitrary I/O text.
+            let Some(missing) = prerequisite(error.as_ref()) else {
+                return Err(error);
+            };
+            let start = Start {
+                plan: crate::unique_json::decode(&raw)?,
+                lane,
+            };
+            {
+                let guard = final_outputs::lock(&root)?;
+                publication(&root, &start)?;
+                work.compiler.projection.recheck(&root)?;
+                if repair.is_none() {
+                    repair = Repair::load(&start, &work.compiler, &mut work.remote, || {
+                        catalog_checkout::compiler(&root)
+                    })?;
+                }
+                let Some(state) = &mut repair else {
+                    return Err(error);
+                };
+                if !state.attempt(missing, &root, &guard, &mut work.remote)? {
+                    return Err(error);
+                }
+            }
+            // Keep the original deadline. Drop all attempt-local installation
+            // and counter state, then consult the saved prefix again. The
+            // warmup is deliberately confined to the initial checkout.
+            let Lane { remote, .. } = work;
+            work = Lane::open(
+                start,
+                |start| {
+                    publication(&root, start)?;
+                    catalog_checkout::full(&root)
+                },
+                || Ok(remote),
+            )?;
+        }
+    }
+
+    fn prerequisite<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a str> {
+        let missing = error.downcast_ref::<Missing>()?;
+        let message = missing.to_string();
+        crate::archives::repair_name(message.as_bytes())?;
+        Some(&missing.0)
     }
 
     pub(crate) fn run() -> Result<()> {
@@ -2341,6 +2536,74 @@ mod native {
             assert_eq!(lane.queue.front().unwrap().0, "Z");
             assert_eq!(lane.remote.calls, previous);
             assert!(lane.compiler.installed.is_empty());
+            assert!(!root.path().join(".lake").exists());
+            Ok(())
+        }
+
+        #[test]
+        fn repair_is_typed_and_not_triggered_by_transport_diagnostics() {
+            assert_eq!(prerequisite(&Missing("D5.A".into())), Some("D5.A"));
+            for invalid in ["D5..A", "D5.A\n", "", "A: conflict"] {
+                assert_eq!(prerequisite(&Missing(invalid.to_owned())), None);
+            }
+            let message = Missing("A".into()).to_string();
+            assert_eq!(prerequisite(&io::Error::other(message)), None);
+        }
+
+        #[test]
+        fn repair_rejects_a_mismatched_publication_before_reading_the_checkout() -> Result<()> {
+            for (field, value) in [
+                ("mathlib", "other"),
+                ("kind", "report"),
+                ("schema", "unrecognized"),
+            ] {
+                let (start, remote) = assigned();
+                let mut lane = Lane::open(start, observed, || Ok(remote))?;
+                let (start, _) = assigned();
+                let before = lane.remote.calls.len();
+                lane.remote.compiler[field] = json!(value);
+                let state = Repair::load(&start, &lane.compiler, &mut lane.remote, || {
+                    panic!("unbound checkout")
+                })?;
+                assert!(state.is_none());
+                assert_eq!(lane.remote.calls.len(), before + 1);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn repair_reads_one_compiler_index_and_covers_all_assigned_reports() -> Result<()> {
+            let (start, remote) = assigned();
+            let mut lane = Lane::open(start, observed, || Ok(remote))?;
+            let (start, _) = assigned();
+            let before = lane.remote.calls.len();
+            let mut state = Repair::load(&start, &lane.compiler, &mut lane.remote, || {
+                let (sources, mut compiler) = observed(&start)?;
+                compiler.targets.insert(
+                    "Support".into(),
+                    serde_json::from_value(json!({"key":"aux","deps":[]}))?,
+                );
+                Ok((sources, compiler))
+            })?
+            .unwrap();
+            assert_eq!(
+                state
+                    .required
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["A", "B", "Other", "Support"]
+            );
+            assert_eq!(lane.remote.calls.len(), before + 1);
+            // Neither an out-of-scope name nor a repeated owner can ask for
+            // the archive or authorize a retry.
+            state.repaired.insert("Z".into());
+            let root = tempfile::tempdir()?;
+            let guard = final_outputs::lock(root.path())?;
+            for name in ["A", "unknown"] {
+                assert!(!state.attempt(name, root.path(), &guard, &mut lane.remote)?);
+            }
+            assert_eq!(lane.remote.calls.len(), before + 1);
             assert!(!root.path().join(".lake").exists());
             Ok(())
         }

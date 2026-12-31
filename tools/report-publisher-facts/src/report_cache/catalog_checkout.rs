@@ -270,17 +270,59 @@ fn check_registration(binding: &Binding, sources: &Sources) -> Result<()> {
 }
 
 pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
+    bound(root, |reader, manifest, listed| {
+        let (sources, projection, _) = query::<Sources, Projection, IgnoredAny>(
+            reader,
+            root,
+            manifest,
+            Scope::Full(listed),
+            Command::output,
+        )?;
+        Ok((sources.ok_or("missing checkout modules")?, projection))
+    })
+}
+
+// Repair uses the compiler graph just as the pinned host's compiler-only
+// checkout does. Never infer it from a pending Report subset.
+pub(crate) fn compiler(root: &Path) -> Result<(Sources, Projection)> {
+    bound(root, |reader, _, listed| {
+        let reader = reader
+            .filter(|path| path.is_absolute())
+            .ok_or("TRURETURING_REPORT_TARGETS must be an absolute path")?;
+        compiler_only(reader, root, listed, Command::output)
+    })
+}
+
+fn compiler_only(
+    reader: &Path,
+    root: &Path,
+    listed: &str,
+    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<(Sources, Projection)> {
+    let keys = source_keys::<Sources, IgnoredAny>(reader, root, listed, &mut run)?;
+    Ok((
+        keys.modules.ok_or("missing checkout modules")?,
+        Projection {
+            targets: keys
+                .targets
+                .into_iter()
+                .map(|(n, row)| (n, row.into_iter().collect()))
+                .collect(),
+            reported: BTreeMap::new(),
+            utilities: BTreeMap::new(),
+            files: Files::new(),
+        },
+    ))
+}
+
+fn bound(
+    root: &Path,
+    fetch: impl FnOnce(Option<&Path>, &Path, &str) -> Result<(Sources, Projection)>,
+) -> Result<(Sources, Projection)> {
     let (reader, manifest) = installed()?;
     let listed = fs::read_to_string(&manifest)?;
     let (files, registration) = bindings(root, &listed, || registered(root, reader.as_deref()))?;
-    let (sources, mut projection, _) = query::<Sources, Projection, IgnoredAny>(
-        reader.as_deref(),
-        root,
-        &manifest,
-        Scope::Full(&listed),
-        Command::output,
-    )?;
-    let sources = sources.ok_or("missing checkout modules")?;
+    let (sources, mut projection) = fetch(reader.as_deref(), &manifest, &listed)?;
     if fs::read_to_string(&manifest)? != listed {
         return Err("Inspector input list changed during checkout".into());
     }
@@ -308,6 +350,39 @@ pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
     Ok((sources, projection))
 }
 
+fn read_checkout(
+    root: &Path,
+    command: &mut Command,
+    run: &mut impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<Vec<u8>> {
+    let output = run(command.current_dir(root).stderr(Stdio::inherit()))?;
+    if !output.status.success() {
+        return Err(format!("Report checkout reader failed: {}", output.status).into());
+    }
+    if !starts_object(&output.stdout) {
+        return Err("Expected a checkout response object".into());
+    }
+    Ok(output.stdout)
+}
+
+// The compiler needs the ignored Inspector sources from the hosted runtime.
+fn source_keys<M: DeserializeOwned, E: DeserializeOwned>(
+    reader: &Path,
+    root: &Path,
+    listed: &str,
+    run: &mut impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<Compiler<M, E>> {
+    let data = read_checkout(
+        root,
+        Command::new(reader)
+            .arg("compiler-source-keys")
+            .env(HOST, root.canonicalize()?)
+            .env(FILES, listed.replace("\r\n", "\n").replace('\r', "\n")),
+        run,
+    )?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
 fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
     reader: Option<&Path>,
     root: &Path,
@@ -318,36 +393,19 @@ fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
     let reader = reader
         .filter(|path| path.is_absolute())
         .ok_or("TRURETURING_REPORT_TARGETS must be an absolute path")?;
-    let mut read = |command: &mut Command| -> Result<Vec<u8>> {
-        let output = run(command.current_dir(root).stderr(Stdio::inherit()))?;
-        if !output.status.success() {
-            return Err(format!("Report checkout reader failed: {}", output.status).into());
+    let owned;
+    let listed = match scope {
+        Scope::Full(listed) => listed,
+        _ => {
+            owned = fs::read_to_string(manifest)?;
+            &owned
         }
-        if !starts_object(&output.stdout) {
-            return Err("Expected a checkout response object".into());
-        }
-        Ok(output.stdout)
     };
-
-    // The compiler needs the ignored Inspector sources from the hosted runtime.
     let Compiler::<M, E> {
         targets,
         modules,
         external,
-    } = serde_json::from_slice(&read(
-        Command::new(reader)
-            .arg("compiler-source-keys")
-            .env(HOST, root.canonicalize()?)
-            .env(
-                FILES,
-                match scope {
-                    Scope::Full(listed) => listed.to_owned(),
-                    _ => fs::read_to_string(manifest)?,
-                }
-                .replace("\r\n", "\n")
-                .replace('\r', "\n"),
-            ),
-    )?)?;
+    } = source_keys(reader, root, listed, &mut run)?;
     let siblings = matches!(scope, Scope::Siblings(_));
     if !siblings && modules.is_none() {
         return Err("missing checkout modules".into());
@@ -374,12 +432,14 @@ fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
             targets,
         })?,
     )?;
-    let rows = read(
+    let rows = read_checkout(
+        root,
         Command::new(reader)
             .arg("checkout-report-targets")
             .arg(request)
             .env_remove(HOST)
             .env_remove(FILES),
+        &mut run,
     )?;
 
     Ok((modules, serde_json::from_slice(&rows)?, external))
@@ -567,6 +627,28 @@ mod tests {
                 assert!(result.is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repair_reads_the_full_compiler_graph_without_a_report_projection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut calls = 0;
+        let (_, input) =
+            compiler_only(Path::new(READER), dir.path(), "Inspector.lean\r\n", |cmd| {
+                calls += 1;
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    [OsStr::new("compiler-source-keys")]
+                );
+                assert!(cmd
+                    .get_envs()
+                    .any(|(k, v)| k == FILES && v == Some(OsStr::new("Inspector.lean\n"))));
+                Ok(reply(0, COMPILER))
+            })?;
+        assert_eq!(calls, 1);
+        assert_eq!(input.targets["A"]["key"], "a");
+        assert_eq!(input.targets["Ω"]["deps"], serde_json::json!(["B"]));
         Ok(())
     }
 

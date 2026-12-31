@@ -127,7 +127,7 @@ fn extend<K: Copy>(s: &mut Vec<K>, deps: &[K]) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{prepare, Facets, Imports};
+pub(crate) use native::{members, prepare, Facets, Imports};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -151,7 +151,7 @@ mod native {
     type Names = BTreeSet<String>;
     type Modules = BTreeMap<String, (String, Value)>;
 
-    fn members(plan: &Value, lane: usize) -> Result<Vec<String>> {
+    pub(crate) fn members(plan: &Value, lane: usize) -> Result<Vec<String>> {
         let mut names = Names::new();
         for group in plan["lanes"][lane]
             .as_array()

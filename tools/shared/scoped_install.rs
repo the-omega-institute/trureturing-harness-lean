@@ -13,7 +13,7 @@ fn can_rollback(same_device: bool, same_inode: bool) -> bool {
 pub use runtime::install;
 
 #[cfg(not(verus_keep_ghost))]
-mod runtime {
+pub(crate) mod runtime {
     use rustix::fs::{linkat, mkdirat, open, openat, statat, unlinkat};
 
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
@@ -91,7 +91,7 @@ mod runtime {
         root: &Path,
         stage: &Path,
         files: &BTreeSet<String>,
-        mut checkpoint: impl FnMut() -> io::Result<()>,
+        checkpoint: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         if files.is_empty() {
             return Ok(());
@@ -99,17 +99,36 @@ mod runtime {
         let Some(base) = root.file_name() else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
+        let base_parent = root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        install_at(
+            || Ok((open(base_parent, DIRECTORY, Mode::empty())?, Some(base))),
+            stage,
+            files,
+            checkpoint,
+        )
+    }
+
+    // With no child name, install directly under the pinned build directory.
+    // All links and reverse rollback then use the same anchor as displacement.
+    pub(crate) fn install_at<'a>(
+        destination: impl FnOnce() -> io::Result<(OwnedFd, Option<&'a std::ffi::OsStr>)>,
+        stage: &Path,
+        files: &BTreeSet<String>,
+        mut checkpoint: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         if files
             .iter()
             .any(|s| s.split('/').any(|p| matches!(p, "" | "." | "..")))
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let base_parent = root
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let anchor = open(base_parent, DIRECTORY, Mode::empty())?;
+        let (anchor, base) = destination()?;
+        if base.is_some_and(|name| Path::new(name).file_name() != Some(name)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let staged = open(stage, DIRECTORY, Mode::empty())?;
         let mut journal = Vec::new();
         let result = files.iter().try_for_each(|file| -> io::Result<()> {
@@ -120,7 +139,10 @@ mod runtime {
             if FileType::from_raw_mode(identity.st_mode) != FileType::RegularFile {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let relative = Path::new(base).join(source);
+            let relative = match base {
+                Some(base) => Path::new(base).join(source),
+                None => source.to_owned(),
+            };
             let target = parent(&anchor, &relative, Some(&mut journal))?;
             linkat(&dir, name, &target, name, AtFlags::empty())?;
             journal.push(Created {

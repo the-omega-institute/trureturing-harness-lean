@@ -348,7 +348,7 @@ pub(crate) fn repair_name(message: &[u8]) -> Option<&[u8]> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn repair_names(members: Seq<(String, bool, bool)>, end: nat) -> Seq<String>
+pub(crate) open spec fn repair_names(members: Seq<(String, bool, bool)>, end: nat) -> Seq<String>
     decreases end
 {
     if end == 0 {

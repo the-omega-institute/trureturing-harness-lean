@@ -578,6 +578,7 @@ pub mod runtime {
     use super::*;
     pub(crate) use crate::compiler_paths::runtime::plugin_paths;
     use crate::compiler_paths::{archive_owner, runtime::declared_paths};
+    use crate::compiler_workers::runtime::Layout;
     use crate::module_publication::runtime::check_publisher;
     use crate::publication_policy::{
         Release, addressed_tag, commit_id, release_matches, verified_index,
@@ -1562,14 +1563,10 @@ pub mod runtime {
                 owners[*name] = json!(group);
             }
         }
-        let dag = crate::compiler_workers::runtime::capture(json!({
-            "schedule":{"units":{},"coherent":true},
-            "plan":{"kind":"compiler","targets":targets},
-            "modules":checkout["modules"]
-        }))?;
+        let layout = Layout::published(&targets, &checkout["modules"])?;
         let plan = ArchivePlan {
             source,
-            dag,
+            layout: &layout,
             owners,
             rows,
             fallbacks: json!({}),
@@ -2753,10 +2750,10 @@ pub mod runtime {
         Ok(())
     }
 
-    pub(crate) struct ArchivePlan {
+    pub(crate) struct ArchivePlan<'a> {
         pub(crate) source: String,
         pub(crate) rows: Value,
-        pub(crate) dag: Value,
+        pub(crate) layout: &'a Layout,
         pub(crate) owners: Value,
         pub(crate) fallbacks: Value,
     }
@@ -2918,11 +2915,11 @@ pub mod runtime {
     fn selected_files(
         request: &RestoreRequest,
         traces: &BTreeMap<Vec<u8>, TraceOutputs>,
-        resolved: &ArchivePlan,
+        resolved: &ArchivePlan<'_>,
         owner: &str,
         manifest: &BTreeMap<String, Value>,
+        modules: &Value,
     ) -> Result<Selection> {
-        let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
         let mut selected = BTreeMap::new();
         let mut skipped = BTreeSet::new();
         for name in &request.members {
@@ -3639,7 +3636,7 @@ pub mod runtime {
     }
 
     fn read_archive(
-        resolved: &ArchivePlan,
+        resolved: &ArchivePlan<'_>,
         key: &str,
         archive: &std::path::Path,
         request: &RestoreRequest,
@@ -3647,10 +3644,20 @@ pub mod runtime {
     ) -> Result<Installed> {
         let row = resolved.rows.get(key).ok_or("unknown archive owner")?;
         let checked = inspect_archive(row, archive, Some(dest))?;
-        let selection = selected_files(request, &checked.traces, resolved, key, &checked.manifest)?;
         let root = checked.scratch.0.join("selected");
-        stage_selected(&checked, &root, &selection.files)?;
-        let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
+        let selection = resolved.layout.stage(|modules| {
+            let selection = selected_files(
+                request,
+                &checked.traces,
+                resolved,
+                key,
+                &checked.manifest,
+                modules,
+            )?;
+            stage_selected(&checked, &root, &selection.files)?;
+            Ok(selection)
+        })?;
+        let modules = resolved.layout.modules();
         let mut checks = BackendChecks::default();
         for (name, files) in &selection.files {
             checks.collect(
@@ -3667,7 +3674,7 @@ pub mod runtime {
             &root,
             selection,
             &checked.manifest,
-            &modules,
+            modules,
             &resolved.source,
         )
     }
@@ -3714,13 +3721,12 @@ pub mod runtime {
     }
 
     pub(crate) fn apply_restore(
-        plan: &ArchivePlan,
-        modules: &Value,
+        plan: &ArchivePlan<'_>,
         req: MemberRequest,
     ) -> Result<Option<Vec<String>>> {
-        let optional =
-            optional_restore(plan.dag["coherent"] == true, req.candidates, req.fallbacks)
-                .ok_or("expected a coherent compiler restore with optional fallbacks")?;
+        let modules = plan.layout.modules();
+        let optional = optional_restore(plan.layout.coherent, req.candidates, req.fallbacks)
+            .ok_or("expected a coherent compiler restore with optional fallbacks")?;
         let owners = if req.fallbacks {
             &plan.fallbacks
         } else {

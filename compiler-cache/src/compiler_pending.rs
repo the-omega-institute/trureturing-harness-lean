@@ -426,10 +426,11 @@ pub(crate) mod runtime {
                 checked.clone(),
             )?;
             let dag = &plan["compiler_dag"];
-            let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
+            let layout = crate::compiler_workers::runtime::Layout::planned(dag)?;
+            let modules = layout.modules();
             let archive = crate::module_promotion::runtime::ArchivePlan {
                 source: source.to_owned(),
-                dag: dag.clone(),
+                layout: &layout,
                 rows: inputs["rows"].take(),
                 owners: inputs["owners"].take(),
                 fallbacks: inputs["fallbacks"].take(),
@@ -440,7 +441,6 @@ pub(crate) mod runtime {
                     serde_json::from_value(plan["shards"][group]["members"].clone())?;
                 if !crate::assigned_units::runtime::install(
                     &archive,
-                    &modules,
                     &mut installed,
                     &members,
                     false,
@@ -449,7 +449,7 @@ pub(crate) mod runtime {
                     return Err("missing compiler shard input".into());
                 }
                 crate::module_promotion::runtime::publish_group(
-                    &plan, checked, &modules, group, lane,
+                    &plan, checked, modules, group, lane,
                 )?;
             }
         }

@@ -30,6 +30,29 @@ fn environment_matches(
     same_partitions && equal_bytes(toolchain, local) && equal_bytes(elan, active)
 }
 
+// A staged selection can reach backend verification only after both fresh
+// observations succeed. Archive inspection precedes the first observation.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires before.requires(()), stage.requires(()), after.requires(()),
+    ensures match result {
+        Ok(value) => before.ensures((), Ok(())) && stage.ensures((), Ok(value))
+            && after.ensures((), Ok(())),
+        Err(e) => before.ensures((), Err(e)) ||
+            (before.ensures((), Ok(())) && (stage.ensures((), Err(e)) ||
+                ((exists|v: T| #[trigger] stage.ensures((), Ok(v))) && after.ensures((), Err(e))))),
+    },
+))]
+fn checked_stage<T, E>(
+    before: impl FnOnce() -> Result<(), E>,
+    stage: impl FnOnce() -> Result<T, E>,
+    after: impl FnOnce() -> Result<(), E>,
+) -> Result<T, E> {
+    before()?;
+    let value = stage()?;
+    after()?;
+    Ok(value)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -99,25 +122,43 @@ pub(crate) mod runtime {
         if plan["kind"] != "compiler" || !request["schedule"]["units"].is_object() {
             return Err("invalid compiler worker schedule".into());
         }
+        let (inputs, modules) = snapshot(&plan["targets"], &request["modules"], environment, root)?;
+        let mut schedule = request["schedule"].take();
+        let rows = modules
+            .into_iter()
+            .map(|(name, module)| (name, module.tuple()))
+            .collect();
+        schedule["modules"] = Value::Object(rows);
+        schedule["environment"] = json!(inputs.environment);
+        schedule["files"] = json!(inputs.files);
+        Ok(schedule)
+    }
+
+    fn snapshot(
+        targets: &Value,
+        available: &Value,
+        environment: crate::Environment,
+        root: PathBuf,
+    ) -> Result<(Inputs, BTreeMap<String, Module>)> {
         let pin = Path::new("Meta/tools-release.json");
         let pinned = pin.is_file();
         let mut modules = BTreeMap::new();
         let mut paths = BTreeSet::new();
-        for name in plan["targets"]
+        for name in targets
             .as_object()
             .ok_or("missing compiler targets")?
             .keys()
         {
-            let module: Module = serde_json::from_value(request["modules"][name].clone())?;
+            let module = Module::deserialize(&available[name])?;
             module.check()?;
-            modules.insert(name.clone(), module.tuple());
             if bind_source(
                 pinned,
                 module.source.starts_with(INSPECTOR),
                 module.package == "leanInspectorInterface",
             ) {
-                paths.insert(module.source);
+                paths.insert(module.source.clone());
             }
+            modules.insert(name.clone(), module);
         }
         let mut files = BTreeMap::new();
         if pinned {
@@ -154,42 +195,124 @@ pub(crate) mod runtime {
                 files.insert(path, sha);
             }
         }
-        let mut schedule = request["schedule"].take();
-        schedule["modules"] = json!(modules);
-        schedule["environment"] = json!(environment);
-        schedule["files"] = json!(files);
-        Ok(schedule)
+        Ok((Inputs { environment, files }, modules))
     }
 
-    pub(crate) fn checked_modules(dag: &Value) -> Result<Value> {
-        let expected: crate::Environment = serde_json::from_value(dag["environment"].clone())?;
-        let files: BTreeMap<PathBuf, String> = serde_json::from_value(dag["files"].clone())?;
-        let rows: BTreeMap<String, Value> = serde_json::from_value(dag["modules"].clone())?;
-        let local = current_environment()?;
-        if !environment_matches(
-            expected.0.as_bytes(),
-            local.0.as_bytes(),
-            expected.2.as_bytes(),
-            local.2.as_bytes(),
-            expected.1 == local.1,
-        ) {
-            return Err("compiler environment differs from plan".into());
-        }
-        let root = env::current_dir()?.canonicalize()?;
-        for (path, expected) in files {
-            if !file_matches(expected.as_bytes(), file(&root, &path)?.as_bytes()) {
-                return Err(format!("compiler input differs from plan: {}", path.display()).into());
+    struct Inputs {
+        environment: crate::Environment,
+        files: BTreeMap<PathBuf, String>,
+    }
+
+    impl Inputs {
+        fn check(&self) -> Result<()> {
+            let expected = &self.environment;
+            let local = current_environment()?;
+            if !environment_matches(
+                expected.0.as_bytes(),
+                local.0.as_bytes(),
+                expected.2.as_bytes(),
+                local.2.as_bytes(),
+                expected.1 == local.1,
+            ) {
+                return Err("compiler environment differs from plan".into());
             }
-        }
-        let mut modules = BTreeMap::new();
-        for (name, row) in rows {
-            if !row.is_array() {
-                return Err("expected compiler module tuple".into());
+            let root = env::current_dir()?.canonicalize()?;
+            for (path, expected) in &self.files {
+                if !file_matches(expected.as_bytes(), file(&root, path)?.as_bytes()) {
+                    return Err(
+                        format!("compiler input differs from plan: {}", path.display()).into(),
+                    );
+                }
             }
-            let module: Module = serde_json::from_value(row)?;
-            module.check()?;
-            modules.insert(name, module);
+            Ok(())
         }
-        Ok(json!(modules))
+    }
+
+    // Only the immutable module tuples are reusable. Keep the inputs that
+    // authorize them together with the layout, even as archive owners change.
+    pub(crate) struct Layout {
+        inputs: Inputs,
+        modules: Value,
+        pub(crate) coherent: bool,
+    }
+
+    impl Layout {
+        pub(crate) fn planned(dag: &Value) -> Result<Self> {
+            let inputs = Inputs {
+                environment: crate::Environment::deserialize(&dag["environment"])?,
+                files: BTreeMap::deserialize(&dag["files"])?,
+            };
+            let rows: BTreeMap<String, Value> = serde_json::from_value(dag["modules"].clone())?;
+            inputs.check()?;
+            let mut modules = serde_json::Map::new();
+            for (name, row) in rows {
+                if !row.is_array() {
+                    return Err("expected compiler module tuple".into());
+                }
+                let module: Module = serde_json::from_value(row)?;
+                module.check()?;
+                modules.insert(name, json!(module));
+            }
+            Ok(Self {
+                inputs,
+                modules: Value::Object(modules),
+                coherent: dag["coherent"] == true,
+            })
+        }
+
+        pub(crate) fn published(targets: &Value, available: &Value) -> Result<Self> {
+            let (inputs, modules) = snapshot(
+                targets,
+                available,
+                current_environment()?,
+                env::current_dir()?.canonicalize()?,
+            )?;
+            Ok(Self {
+                inputs,
+                modules: json!(modules),
+                coherent: true,
+            })
+        }
+
+        pub(crate) fn modules(&self) -> &Value {
+            &self.modules
+        }
+
+        pub(crate) fn stage<T>(&self, select: impl FnOnce(&Value) -> Result<T>) -> Result<T> {
+            super::checked_stage(
+                || self.inputs.check(),
+                || select(&self.modules),
+                || self.inputs.check(),
+            )
+        }
+    }
+
+    #[test]
+    fn failed_observations_and_staging_preserve_the_first_error() {
+        use std::cell::RefCell;
+        for fail in [Some("before"), Some("stage"), Some("after"), None] {
+            let calls = RefCell::new(Vec::new());
+            let step = |label| {
+                calls.borrow_mut().push(label);
+                if Some(label) == fail {
+                    Err(label)
+                } else {
+                    Ok(())
+                }
+            };
+            let result = checked_stage(
+                || step("before"),
+                || step("stage").map(|()| 42),
+                || step("after"),
+            );
+            assert_eq!(result, fail.map_or(Ok(42), Err));
+            let expected = ["before", "stage", "after"];
+            let count = match fail {
+                Some("before") => 1,
+                Some("stage") => 2,
+                _ => 3,
+            };
+            assert_eq!(calls.into_inner(), &expected[..count]);
+        }
     }
 }

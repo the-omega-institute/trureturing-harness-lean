@@ -149,6 +149,10 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::listing_session::run),
         ),
         (b"report-poll-workers", Entry::Run(poll::run)),
+        (
+            b"report-wave-evidence",
+            Entry::Run(report_cache::evidence::run),
+        ),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),

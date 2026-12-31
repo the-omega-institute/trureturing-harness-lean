@@ -381,6 +381,8 @@ mod native {
         catalogs: HashMap<String, Catalog>,
         release_ids: HashMap<String, u64>,
         absent: HashSet<String>,
+        checked_layout: Option<u64>,
+        legacy: Option<((u64, u64, String), Value)>,
     }
 
     fn decode_catalog(mut page: Value, tag: &str, compiler: bool) -> Result<(Catalog, bool)> {
@@ -526,6 +528,8 @@ mod native {
                 catalogs: HashMap::new(),
                 release_ids: HashMap::new(),
                 absent: HashSet::new(),
+                checked_layout: None,
+                legacy: None,
             })
         }
 
@@ -587,6 +591,7 @@ mod native {
             // A Report prerelease can be inspected, but is still changing.
             // Its next miss must consult GitHub again, even in this lane.
             if regular {
+                self.absent.remove(tag);
                 self.catalogs.insert(tag.into(), Rc::clone(&assets));
             }
             Ok(assets)
@@ -838,17 +843,9 @@ mod native {
         }
     }
 
-    impl Publications for Reader {
-        fn index(&mut self, tag: &str, compiler: bool) -> Result<Value> {
+    impl Reader {
+        fn index_file(&self, tag: &str, compiler: bool, meta: Entry) -> Result<Value> {
             let source = version_source(tag, !compiler, false)?;
-            let catalog = self.catalog(tag, compiler)?;
-            let row = catalog
-                .get("index.json")
-                .ok_or("missing complete module version index")?;
-            let meta = entry(row, true)?;
-            if compiler {
-                self.published(tag, source)?;
-            }
             let key = format!("lean-module-index-{}", &tag[PREFIX.len()..]);
             let mut file = tempfile::tempfile()?;
             let size = meta.size;
@@ -871,6 +868,261 @@ mod native {
                 return Err("module index identity differs from its version".into());
             }
             Ok(v)
+        }
+    }
+    use super::super::{evidence, evidence_history};
+    use crate::publication_policy::{commit_id, verified_index};
+
+    impl Reader {
+        pub(crate) fn for_wave(slot: &mut Option<Self>, deadline: Instant) -> Result<&mut Self> {
+            if let Some(reader) = slot {
+                reader.deadline = deadline;
+                reader.http = Http::bounded(deadline);
+                return Ok(reader);
+            }
+            let reader = Self::connect(deadline, true)?;
+            reader.require_owner_repository()?;
+            Ok(slot.insert(reader))
+        }
+
+        fn wave_index(&self, tag: &str, compiler: bool) -> Result<Option<(Catalog, Entry)>> {
+            let source = version_source(tag, !compiler, false)?;
+            let page = match self.api(&format!("releases/tags/{tag}")) {
+                Ok(page) => page,
+                Err(e) if e.status == Some(404) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            if page["tag_name"] != tag {
+                return Err("unexpected module Release".into());
+            }
+            if page["draft"] == true || page["prerelease"] == true {
+                return Ok(None);
+            }
+            let (assets, _) = decode_catalog(page, tag, true)?;
+            let Some(index) = assets
+                .get("index.json")
+                .filter(|v| v["state"] == "uploaded")
+            else {
+                return Ok(None);
+            };
+            let meta = wave_entry(index)?;
+            let label = verified_index(
+                b"index.json",
+                index["label"].as_str().unwrap_or_default().as_bytes(),
+                !compiler,
+            );
+            let proof = assets
+                .get("published.json")
+                .filter(|row| row["state"] == "uploaded")
+                .map(|row| {
+                    let claim = json!({"index_digest":index["digest"],"version":tag}).to_string();
+                    row["digest"] == format!("sha256:{:x}", Sha256::digest(claim.as_bytes()))
+                });
+            match evidence::acceptance(compiler, label, proof) {
+                Some(false) => return Err("module promotion differs from release index".into()),
+                Some(true) => (),
+                None => {
+                    let marker = if compiler {
+                        "heads/lean-modules-published"
+                    } else {
+                        "heads/lean-modules-published-report"
+                    };
+                    let row = match self.api(&format!("git/ref/{marker}")) {
+                        Ok(row) => row,
+                        Err(e) if e.status == Some(404) => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    };
+                    let value = row["object"]["sha"].as_str().unwrap_or_default();
+                    if row["ref"] != format!("refs/{marker}") || !commit_id(value.as_bytes()) {
+                        return Err("invalid published module cache ref".into());
+                    }
+                    if value != source {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(Some((assets, meta)))
+        }
+
+        fn wave_catalog(&mut self, tag: &str) -> Result<Option<Catalog>> {
+            if self.absent.contains(tag) {
+                return Ok(None);
+            }
+            if let Some(rows) = self.catalogs.get(tag) {
+                return Ok(Some(rows.clone()));
+            }
+            self.fresh(tag)
+        }
+    }
+
+    // Historical Release indexes and layouts accept either digest spelling.
+    // Published shard confirmation below still requires the complete prefix.
+    fn wave_entry(row: &Value) -> Result<Entry> {
+        if let Some(digest) = row["digest"]
+            .as_str()
+            .filter(|s| policy::report_digest(s.as_bytes()))
+        {
+            let mut normalized = row.clone();
+            normalized["digest"] = json!(format!("sha256:{digest}"));
+            entry(&normalized, true)
+        } else {
+            entry(row, true)
+        }
+    }
+
+    impl evidence::History for Reader {
+        fn latest(&mut self, compiler: bool) -> Result<Option<Value>> {
+            let found = evidence_history::latest(
+                compiler,
+                self.deadline,
+                || {
+                    let branch = self.api("branches/dev")?;
+                    if branch["protected"] != true {
+                        return Err("module discovery requires protected dev".into());
+                    }
+                    Ok(branch["commit"]["sha"]
+                        .as_str()
+                        .ok_or("missing protected dev tip")?
+                        .to_owned())
+                },
+                |tag| self.wave_index(tag, compiler),
+            )?;
+            let Some((tag, (assets, meta))) = found else {
+                return Ok(None);
+            };
+            self.absent.remove(&tag);
+            self.catalogs.insert(tag.to_owned(), assets);
+            self.index_file(&tag, compiler, meta).map(Some)
+        }
+
+        fn published(&mut self, tag: &str) -> Result<Option<Value>> {
+            let Some((assets, meta)) = self.wave_index(tag, true)? else {
+                return Ok(None);
+            };
+            let source = version_source(tag, false, false)?;
+            let reference = self.api(&format!("git/ref/tags/{tag}"))?;
+            if reference["object"]["type"] != "commit" || reference["object"]["sha"] != source {
+                return Err("module tag differs from its claimed source".into());
+            }
+            self.absent.remove(tag);
+            self.catalogs.insert(tag.to_owned(), assets);
+            self.index_file(tag, true, meta).map(Some)
+        }
+
+        fn confirmed(&mut self, compiler: bool, _group: &str, row: &Value) -> Result<bool> {
+            let tag = row["version"].as_str().ok_or("missing shard version")?;
+            version_source(tag, !compiler, true)?;
+            let Some(catalog) = self.wave_catalog(tag)? else {
+                return Ok(false);
+            };
+            let name = row["asset"].as_str().ok_or("missing published asset")?;
+            let Some(asset) = catalog.get(name) else {
+                return Ok(false);
+            };
+            let digest = format!(
+                "sha256:{}",
+                row["sha256"].as_str().ok_or("missing shard digest")?
+            );
+            Ok(evidence::confirmed(
+                asset["state"] == "uploaded",
+                asset["size"].as_u64().ok_or("missing Release asset size")?,
+                row["bytes"].as_u64().ok_or("missing shard size")?,
+                asset["digest"].as_str().unwrap_or_default().as_bytes(),
+                digest.as_bytes(),
+            ))
+        }
+    }
+
+    impl evidence::Checkpoints for Reader {
+        fn layout(&mut self, version: &str) -> Result<Option<Value>> {
+            const LAYOUT: &str = "report-progress-v1.json";
+            version_source(version, true, false)?;
+            let now = crate::poll::monotonic_ns()?;
+            let refresh = super::super::owner_release::needs_refresh(self.checked_layout, now);
+            let catalog = if refresh {
+                let catalog = self.fresh(version)?;
+                self.checked_layout = Some(now);
+                catalog
+            } else {
+                self.wave_catalog(version)?
+            };
+            let row = catalog.as_ref().and_then(|assets| assets.get(LAYOUT));
+            let Some(row) = row.filter(|r| !(r["state"] == "starter" && r["size"] == 0)) else {
+                self.legacy = None;
+                return Ok(None);
+            };
+            let meta = wave_entry(row)?;
+            let address = (meta.id, meta.size, meta.sha.clone());
+            if let Some((held, layout)) = &self.legacy {
+                if *held == address {
+                    return Ok(Some(layout.clone()));
+                }
+            }
+            let mut file = tempfile::tempfile()?;
+            self.fetch(version, LAYOUT, meta, &file)?;
+            file.rewind()?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)?;
+            let layout = evidence::layout(&data)?;
+            self.legacy = Some((address, layout.clone()));
+            Ok(Some(layout))
+        }
+        fn check_tag(&mut self, tag: &str, source: &str) -> Result<()> {
+            if version_source(tag, true, true)? != source {
+                return Err("unexpected Report tag".into());
+            }
+            let row = self.api(&format!("git/ref/tags/{tag}"))?;
+            if super::owner_ref(
+                tag.as_bytes(),
+                source.as_bytes(),
+                row["ref"].as_str().unwrap_or_default().as_bytes(),
+                row["object"]["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .as_bytes(),
+                row["object"]["sha"].as_str().unwrap_or_default().as_bytes(),
+            ) {
+                Ok(())
+            } else {
+                Err("early report tag differs from its claimed source".into())
+            }
+        }
+        fn parts(&mut self, version: &str) -> Result<Vec<String>> {
+            candidates(version, self.volumes(version)?)
+        }
+        fn assets(&mut self, tag: &str) -> Result<Option<Catalog>> {
+            self.fresh(tag)
+        }
+        fn matches(
+            &self,
+            tag: &str,
+            name: &str,
+            row: &Value,
+            sha: &str,
+            fingerprint: &str,
+        ) -> Result<bool> {
+            if row["size"].as_u64().unwrap_or_default() < 75 {
+                return Ok(false);
+            }
+            Ok(policy::report_header(
+                &self.header(tag, name, row, sha)?,
+                fingerprint.as_bytes(),
+            ))
+        }
+    }
+
+    impl Publications for Reader {
+        fn index(&mut self, tag: &str, compiler: bool) -> Result<Value> {
+            let source = version_source(tag, !compiler, false)?;
+            let catalog = self.catalog(tag, compiler)?;
+            let row = catalog
+                .get("index.json")
+                .ok_or("missing complete module version index")?;
+            let meta = entry(row, true)?;
+            if compiler {
+                self.published(tag, source)?;
+            }
+            self.index_file(tag, compiler, meta)
         }
 
         fn shard(

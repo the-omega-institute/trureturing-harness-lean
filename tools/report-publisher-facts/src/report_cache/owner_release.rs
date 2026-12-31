@@ -3,7 +3,7 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const REFRESH_NS: u64 = 300_000_000_000;
+pub(super) const REFRESH_NS: u64 = 300_000_000_000;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const MAX_LAYOUT_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -13,7 +13,7 @@ const MAX_LAYOUT_BYTES: u64 = 128 * 1024 * 1024;
         Some(last) => now < last || now as int - last as int >= REFRESH_NS,
     },
 ))]
-fn needs_refresh(checked: Option<u64>, now: u64) -> bool {
+pub(super) fn needs_refresh(checked: Option<u64>, now: u64) -> bool {
     match checked {
         None => true,
         Some(last) => now < last || now - last >= REFRESH_NS,

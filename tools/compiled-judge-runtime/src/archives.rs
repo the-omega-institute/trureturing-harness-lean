@@ -822,7 +822,7 @@ mod native {
     use std::fs::File;
     use std::io::{self, BufRead, Read, Write};
 
-    type Candidate = (String, String, Value, Value, Value);
+    pub(crate) type Candidate = (String, String, Value, Value, Value);
 
     fn release_version(version: &str) -> bool {
         let Some(version) = version.strip_prefix('v') else {
@@ -1564,7 +1564,7 @@ mod native {
         Ok(json!([keys, requested, expected]))
     }
 
-    fn candidates(rows: &[Candidate]) -> (BTreeMap<&str, (&str, u64, &str)>, Vec<&str>) {
+    pub(crate) fn candidates(rows: &[Candidate]) -> (BTreeMap<&str, (&str, u64, &str)>, Vec<&str>) {
         use super::Mirror;
 
         let mut groups = BTreeMap::new();

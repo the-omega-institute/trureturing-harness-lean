@@ -10,7 +10,7 @@ use vstd::prelude::*;
         deadline as int - now as int
     } else { cap as int }),
 ))]
-fn remaining(now: u64, deadline: u64, cap: u64) -> Option<u64> {
+pub(super) fn remaining(now: u64, deadline: u64, cap: u64) -> Option<u64> {
     if now >= deadline || cap == 0 {
         return None;
     }

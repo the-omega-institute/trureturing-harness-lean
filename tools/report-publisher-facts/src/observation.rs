@@ -123,15 +123,52 @@ fn quota(delay: u64, remaining: Option<i64>, reset: Option<i64>, now: u64) -> (u
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn transient_http(text: &str) -> bool {
-    text.match_indices("http ").any(|(start, prefix)| {
+fn transient_http(text: &str) -> Option<&'static str> {
+    text.match_indices("http ").find_map(|(start, prefix)| {
         let status = &text[start + prefix.len()..];
-        matches!(
-            status.get(..3),
-            Some("408" | "500" | "502" | "503" | "504" | "618")
-        ) && !text[..start].chars().next_back().is_some_and(word)
-            && !status[3..].chars().next().is_some_and(word)
+        let signal = match status.get(..3)? {
+            "408" => "HTTP 408",
+            "500" => "HTTP 500",
+            "502" => "HTTP 502",
+            "503" => "HTTP 503",
+            "504" => "HTTP 504",
+            "618" => "HTTP 618",
+            _ => return None,
+        };
+        (!text[..start].chars().next_back().is_some_and(word)
+            && !status[3..].chars().next().is_some_and(word))
+        .then_some(signal)
     })
+}
+
+// Forward only an observed retry signal. Git diagnostics may contain URLs.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn read_signal(stderr: &[u8]) -> Option<&'static str> {
+    // git-remote-https also uses libcurl's numeric status diagnostic.
+    let text = String::from_utf8_lossy(stderr)
+        .to_lowercase()
+        .replace("the requested url returned error: ", "http ");
+    if text.match_indices("http 429").any(|(i, value)| {
+        !text[..i].chars().next_back().is_some_and(word)
+            && !text[i + value.len()..].chars().next().is_some_and(word)
+    }) {
+        return Some("HTTP 429");
+    }
+    ["API rate limit exceeded", "secondary rate limit"]
+        .into_iter()
+        .find(|s| text.contains(&s.to_lowercase()))
+        .or_else(|| transient_http(&text))
+        .or_else(|| {
+            [
+                "github connection interrupted",
+                "recv failure: connection reset by peer",
+                "remote end hung up unexpectedly",
+                "empty reply from server",
+            ]
+            .iter()
+            .any(|s| text.contains(s))
+            .then_some("GitHub connection interrupted")
+        })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -151,7 +188,7 @@ pub(crate) fn response(request: &serde_json::Value) -> Option<serde_json::Value>
                             http_429: text.contains("http 429"),
                             api_limit: text.contains("api rate limit exceeded"),
                             secondary_limit: text.contains("secondary rate limit"),
-                            transient_http: transient_http(&text),
+                            transient_http: transient_http(&text).is_some(),
                             interrupted: text.contains("github connection interrupted"),
                         },
                         attempt,

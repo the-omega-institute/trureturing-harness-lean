@@ -263,15 +263,75 @@ mod cases {
         assert!(empty.status.success() && empty.stderr.is_empty());
         assert_eq!(fs::read(output.join("hits.json")).unwrap(), b"{}");
         let batch = |operation: &str, entries: Value| {
+            let mut request = json!({"operation":operation, "entries":entries, "directory":output});
+            if operation == "mirror-unit" {
+                request["source"] = json!("a".repeat(40));
+            }
             invoke(
                 install,
                 "report-cache-batch",
-                json!({"operation":operation, "entries":entries, "directory":output})
-                    .to_string()
-                    .as_bytes(),
+                request.to_string().as_bytes(),
             )
         };
         fs::write(output.join("hits.json"), b"stale").unwrap();
+        // A missing archive exposes reads before selection or workflow authorization.
+        let fingerprint = "b".repeat(64);
+        let unit = json!({"id":"c".repeat(64), "members":["A","B"], "fingerprint":fingerprint});
+        let descriptor = json!({
+            "members":["B","A","A"], "fingerprint":fingerprint, "sha256":"d".repeat(64), "bytes":10
+        });
+        let repeated = batch(
+            "mirror-unit",
+            json!({
+                "units":[unit], "names":["A","A","B"], "path":output.join("missing.tar.gz"), "descriptor":descriptor
+            }),
+        );
+        assert!(repeated.status.success());
+        assert_eq!(repeated.stdout, b"[]\n");
+        let mirror = |units: Value, archive: Value| {
+            let result = batch(
+                "mirror-unit",
+                json!({
+                    "units":units, "names":["B","A"], "path":output.join("missing.tar.gz"),
+                    "descriptor":archive
+                }),
+            );
+            assert_eq!(fs::read(output.join("hits.json")).unwrap(), b"stale");
+            assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+            result
+        };
+        let mut other = unit.clone();
+        other["id"] = json!("e".repeat(64));
+        other["fingerprint"] = json!("f".repeat(64));
+        // The last exact row wins. A later partial row cannot shadow it.
+        let mut partial = other.clone();
+        partial["members"] = json!(["A"]);
+        let denied = mirror(json!([other, unit, partial]), descriptor.clone());
+        assert_eq!(denied.status.code(), Some(1));
+        assert!(denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("protected report publisher"));
+
+        let mut incomplete = descriptor.clone();
+        incomplete["members"] = json!(["A"]);
+        let mut reversed = unit.clone();
+        reversed["members"] = json!(["B", "A"]);
+        let mut with_facts = other.clone();
+        with_facts["fingerprint"] = json!(fingerprint);
+        with_facts["facts"] = json!({});
+        let mut null_facts = with_facts.clone();
+        null_facts["facts"] = Value::Null;
+        for (units, archive) in [
+            (json!([partial]), descriptor.clone()),
+            (json!([reversed]), descriptor.clone()),
+            (json!([unit]), incomplete),
+            (json!([unit, other]), descriptor.clone()),
+            (json!([unit, with_facts]), descriptor.clone()),
+            (json!([unit, null_facts]), descriptor),
+        ] {
+            let skipped = mirror(units, archive);
+            assert!(skipped.status.success(), "{skipped:?}");
+            assert_eq!(skipped.stdout, b"[]\n");
+        }
         for op in [
             "get-unit-assigned",
             "get-catalog-base",

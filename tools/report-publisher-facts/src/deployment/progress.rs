@@ -111,7 +111,12 @@ mod runtime {
         let release_url = format!("https://github.com/{REPO}/releases/tag/{tag}");
         let mut assets = members::release_assets(api, &tag)?;
         let legacy = members::read_layout(api, &assets, "report-progress-v1.json", &source)?;
-        let owners = members::read_layout(api, &assets, "report-compiler-owners-v1.json", &source)?;
+        let owners = members::read_layout(
+            api,
+            &assets,
+            crate::publication_policy::REPORT_OWNERS_ASSET,
+            &source,
+        )?;
         if legacy.is_none() && owners.is_none() {
             return Ok(Some((label, release_url)));
         }

@@ -36,9 +36,11 @@ fn layout(split: bool) -> Value {
             "c":{"asset":"c","members":{"D":"key"}}
         }});
     }
-    json!({"schema":"report-progress-v1","layout_kind":"compiler-owners","source":SOURCE,
+    let mut owners = json!({"schema":"report-progress-v1","layout_kind":"compiler-owners","source":SOURCE,
            "mathlib":"f".repeat(40),"mathlib_version":"v4",
-           "groups":{"D5.Root":{"members":{(MODULE):"1".repeat(64),"D5.Root.Other":"2".repeat(64)}}}})
+           "groups":{"D5.Root":{"members":{(MODULE):"1".repeat(64),"D5.Root.Other":"2".repeat(64)}}}});
+    owners["metadata"] = (0..130).fold(Value::Null, |value, _| Value::Array(vec![value]));
+    owners
 }
 fn row() -> Value {
     json!({"id":7,"run_attempt":2,"head_sha":SOURCE,"head_branch":"dev","event":"workflow_run",

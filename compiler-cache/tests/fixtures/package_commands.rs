@@ -39,9 +39,29 @@ const START: &str = "2026-01-01T00:00:00Z";
 
 fn owners(case: &str) -> String {
     let minimum = if case == "stale" { 2 } else { 1 };
-    json!({"schema":"report-progress-v1", "source":"a".repeat(40),
-        "compiler_parent":{"run":10, "attempt":minimum}})
-    .to_string()
+    let mut layout = json!({"schema":"report-progress-v1", "source":"a".repeat(40),
+        "compiler_parent":{"run":10, "attempt":minimum}});
+    layout["metadata"] = (0..130).fold(Value::Null, |value, _| Value::Array(vec![value]));
+    match env::var("REPORT_PIN_OWNER_PARENT").as_deref() {
+        Ok("absent") => {
+            layout.as_object_mut().unwrap().remove("compiler_parent");
+            layout.to_string()
+        }
+        Ok("null") => {
+            layout["compiler_parent"] = Value::Null;
+            layout.to_string()
+        }
+        Ok("overflow") => {
+            layout["compiler_parent"] = Value::Null;
+            layout.to_string().replacen(
+                r#""compiler_parent":null"#,
+                &format!(r#""compiler_parent":{}"#, "9".repeat(400)),
+                1,
+            )
+        }
+        Err(env::VarError::NotPresent) => layout.to_string(),
+        value => panic!("unexpected owner parent fixture {value:?}"),
+    }
 }
 
 // Fixed reader exchanges. Require a single stream for both phase and session.
@@ -60,10 +80,16 @@ fn report_checks(case: &str) {
         "pending" | "stale" => {
             let history = ["d", "c", "b", "a"].map(|s| s.repeat(40));
             let source = &history[3];
+            let owner_parent = env::var("REPORT_PIN_OWNER_PARENT");
             let (min, decision) = if case == "stale" {
                 (2, "stale")
             } else {
                 (1, "compiler-active")
+            };
+            let saved = if owner_parent.is_ok() {
+                Value::Null
+            } else {
+                json!([10, min])
             };
             let mut reads = vec![
                 (
@@ -84,15 +110,14 @@ fn report_checks(case: &str) {
                 (
                     json!([
                         "report-phase",
-                        [
-                            "pending",
-                            ["missing", [10, min], [10, 1, "in_progress", null]]
-                        ]
+                        ["pending", ["missing", saved, [10, 1, "in_progress", null]]]
                     ]),
                     json!(decision),
                 ),
             ];
-            if case == "pending" {
+            if matches!(owner_parent.as_deref(), Ok("overflow")) {
+                reads.truncate(2);
+            } else if case == "pending" {
                 reads.extend([
                     (current, json!([0])),
                     (active, json!("active")),

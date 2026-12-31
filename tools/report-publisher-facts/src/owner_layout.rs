@@ -197,18 +197,35 @@ fn valid_parent(run: u64, attempt: u64) -> bool {
     run > 0 && attempt > 0
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> publisher && primary && crate::assignment::source_sha(source@),
+))]
+fn may_publish(publisher: bool, primary: bool, source: &[u8]) -> bool {
+    primary && crate::poll::authorized(publisher, source)
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{keys, run, select_rows};
+pub(crate) use native::{decode_owners, keys, publish, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::{claim, covers_reports, lane_count, project_keys, valid_parent, KeyInput};
-    use crate::{archives, layout_check, observer_io};
+    use crate::{
+        archives,
+        archives::select_rows,
+        checkout, checkout_request, layout_check, observer_io, poll,
+        report_cache::{
+            base::Reader,
+            owner_release::{OwnerDocument, OwnerStore, Owners},
+            request,
+        },
+    };
     use serde_json::{json, value::RawValue, Value};
     use std::{
         collections::{BTreeMap, BTreeSet},
+        env,
         error::Error,
-        io::{self, Read, Write},
+        io::{self, BufRead, Read, Write},
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -316,30 +333,6 @@ mod native {
         Ok(serde_json::from_str(raw.get())?)
     }
 
-    // Extensions have no bearing on the saved keys. Borrow their raw JSON
-    // so that deep metadata never enters the recursive Value decoder.
-    pub(crate) fn select_rows(raw: &RawValue, names: &[&str]) -> Result<Value> {
-        if !raw.get().starts_with('{') {
-            return Ok(Value::Null);
-        }
-        let rows: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
-        let mut result = serde_json::Map::new();
-        for (id, row) in rows {
-            let mut selected = Value::Null;
-            if row.get().starts_with('{') {
-                let fields: BTreeMap<String, &RawValue> = serde_json::from_str(row.get())?;
-                selected = json!({});
-                for &name in names {
-                    if let Some(value) = fields.get(name) {
-                        selected[name] = decode(value)?;
-                    }
-                }
-            }
-            result.insert(id, selected);
-        }
-        Ok(Value::Object(result))
-    }
-
     fn target_rows(raw: &RawValue) -> Result<Value> {
         select_rows(raw, &["key", "report_inputs"])
     }
@@ -380,6 +373,78 @@ mod native {
         Ok(layout)
     }
 
+    pub(crate) fn decode_owners(bytes: &[u8]) -> Result<OwnerDocument> {
+        let (layout, original) = crate::unique_json::owner_document(bytes)?;
+        if let Some(raw) = &original {
+            // Retain the normal shape and depth limits for consumed fields.
+            saved_layout(raw, true)?;
+        }
+        Ok(OwnerDocument { layout, original })
+    }
+
+    #[cfg(test)]
+    mod decoding_tests {
+        use super::*;
+
+        #[test]
+        fn owner_decode_preserves_full_layout_and_exact_wire() {
+            let expected = json!({
+                "schema": "report-progress-v1",
+                "layout_kind": "compiler-owners",
+                "source": "source",
+                "mathlib": "mathlib",
+                "mathlib_version": "version",
+                "compiler_plan_digest": "digest",
+                "compiler_parent": {"run": 21, "attempt": 2},
+                "groups": {"D5.A": {"members": {"D5.A": "key"}}},
+                "lanes": [["D5.A"]],
+            });
+            let mut extended = expected.clone();
+            extended["metadata"] = json!({"note": "\u{2603}"});
+            let text = serde_json::to_string(&extended).unwrap();
+            let mut utf16 = vec![0xff, 0xfe];
+            utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            assert_eq!(decode_owners(&utf16).unwrap().layout, extended);
+
+            let nested = (0..130).fold(Value::Null, |value, _| Value::Array(vec![value]));
+            extended["groups"]["D5.A"]["asset"] = nested.clone();
+            extended["metadata"] = nested.clone();
+            let full = serde_json::to_vec(&extended).unwrap();
+            let decoded = decode_owners(&full).unwrap();
+            assert_eq!(decoded.layout, extended);
+            let mut frame = Vec::new();
+            decoded.write_frame(&mut frame).unwrap();
+            assert_eq!(frame.strip_suffix(b"\n"), Some(full.as_slice()));
+
+            extended["lanes"] = nested;
+            assert!(decode_owners(&serde_json::to_vec(&extended).unwrap()).is_err());
+        }
+
+        #[test]
+        fn owner_projection_rejects_invalid_skipped_fields() {
+            let deep = format!("{}null{}", "[".repeat(130), "]".repeat(130));
+            for field in [
+                r#""ignored":{"duplicate":0,"\u0064uplicate":1}"#,
+                r#""ignored":"\uD800""#,
+                r#""ignored":1e5000"#,
+                r#""ignored":[0,]"#,
+                r#""deep":null"#,
+            ] {
+                let text = format!(r#"{{"deep":{deep},{field}}}"#);
+                assert!(decode_owners(text.as_bytes()).is_err(), "{field}");
+            }
+            for leaf in ["18446744073709551617", "-18446744073709551619"] {
+                let json = format!(r#"{{"metadata":{leaf}}}"#);
+                let doc = decode_owners(json.as_bytes()).unwrap();
+                let mut out = Vec::new();
+                doc.write_frame(&mut out).unwrap();
+                assert_eq!(out, format!("{json}\n").as_bytes());
+            }
+            let oversized = format!(r#"{{"deep":{}null{}}}"#, "[".repeat(1024), "]".repeat(1024));
+            assert!(decode_owners(oversized.as_bytes()).is_err());
+        }
+    }
+
     fn dispatch(input: &[u8]) -> Result<Value> {
         const INVALID: &str = "invalid report owner layout request";
         let parts: Vec<&RawValue> = serde_json::from_slice(input)?;
@@ -417,6 +482,106 @@ mod native {
         }
     }
 
+    // Both the coordinator and historical backfill address the primary Report
+    // release for SOURCE. The caller supplies no tag, asset ID or destination.
+    fn ensure<'a>(
+        owners: &'a mut Owners,
+        remote: &mut impl OwnerStore,
+        source: &str,
+        now_ns: u64,
+        mut plan: Value,
+        targets: &Value,
+        (workers, run, attempt): (u64, u64, u64),
+    ) -> Result<&'a OwnerDocument> {
+        let mathlib = plan["mathlib"].clone();
+        let version = plan["mathlib_version"].clone();
+        owners.ensure(
+            remote,
+            source,
+            now_ns,
+            || {
+                build(
+                    &mut plan,
+                    targets,
+                    &workers.into(),
+                    &run.into(),
+                    &attempt.into(),
+                )
+            },
+            |layout| {
+                layout_check::validate(layout, &json!(source), &mathlib, targets, Some(&version))
+            },
+        )
+    }
+
+    fn publish_frames<S: OwnerStore>(
+        input: impl BufRead,
+        mut out: impl Write,
+        source: &str,
+        mut verify_checkout: impl FnMut(&Value) -> Result<()>,
+        mut connect: impl FnMut() -> Result<S>,
+    ) -> Result<()> {
+        let mut owners = Owners::default();
+        let mut remote = None;
+        for frame in input.split(b'\n') {
+            let frame = frame?;
+            let (plan, targets, workers, run, attempt): (Value, &RawValue, u64, u64, u64) =
+                serde_json::from_slice(&frame)?;
+            if !valid_parent(run, attempt) {
+                return Err("invalid recorded compiler run or attempt".into());
+            }
+            verify_checkout(&plan)?;
+            let inputs = select_rows(targets, &["key", "compiler_input", "deps"])
+                .map_err(|_| checkout_request::INPUTS)?;
+            if !checkout::matches(&plan["targets"], &inputs) {
+                return Err(checkout_request::INPUTS.into());
+            }
+            let targets = target_rows(targets)?;
+            let remote = match &mut remote {
+                Some(remote) => remote,
+                slot @ None => slot.insert(connect()?),
+            };
+            let layout = ensure(
+                &mut owners,
+                remote,
+                source,
+                poll::monotonic_ns()?,
+                plan,
+                &targets,
+                (workers, run, attempt),
+            )?;
+            layout.write_frame(&mut out)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publish() -> Result<()> {
+        let getenv = |name: &str| env::var(name).unwrap_or_default();
+        let source = env::var("SOURCE")?;
+        let primary = env::var_os("STRATALINT_CACHE_REPO")
+            .is_none_or(|name| name == "the-omega-institute/trureturing");
+        if !super::may_publish(
+            request::publisher(&getenv, &getenv("GITHUB_EVENT_NAME")),
+            primary,
+            source.as_bytes(),
+        ) {
+            return Err(
+                "Report owners require the protected publisher and primary repository".into(),
+            );
+        }
+        let root = env::var("GITHUB_WORKSPACE")?;
+        if !std::path::Path::new(&root).is_absolute() {
+            return Err("Report owners require an absolute workspace".into());
+        }
+        publish_frames(
+            io::stdin().lock(),
+            io::stdout().lock(),
+            &source,
+            |plan| checkout_request::verify_plan(&root, &source, plan),
+            Reader::new,
+        )
+    }
+
     pub(crate) fn run() -> Result<()> {
         let mut input = Vec::new();
         io::stdin().lock().read_to_end(&mut input)?;
@@ -426,5 +591,156 @@ mod native {
         out.write_all(&reply)?;
         out.flush()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{publish_frames, Result};
+        use crate::report_cache::owner_release_tests::{Call, Store, SOURCE};
+        use serde_json::{json, Value};
+
+        const MATHLIB: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const INPUT: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+        const REPORT: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+        fn frame(group: &str, key: &str, attempt: u64) -> String {
+            let plan = json!({
+                "schema": "lean-module-shards-v1", "kind": "compiler", "source": SOURCE,
+                "version": format!("lean-modules-{SOURCE}"), "mathlib": MATHLIB,
+                "mathlib_version": "v4.29.0",
+                "targets": {"D5.A": {"key": INPUT, "deps": [], "shard": group}},
+                "shards": {(group): {"members": ["D5.A"]}},
+            });
+            let mut targets = json!({"D5.A": {
+                "key": key, "compiler_input": INPUT, "deps": [], "report_inputs": ["D5.A"],
+            }});
+            targets["D5.A"]["unused"] =
+                (0..130).fold(Value::Null, |nested, _| Value::Array(vec![nested]));
+            format!("[{plan},{targets},1,71,{attempt}]\n")
+        }
+
+        fn serve(request: &str, output: &mut Vec<u8>, store: &Store) -> Result<()> {
+            publish_frames(
+                request.as_bytes(),
+                output,
+                SOURCE,
+                |plan| {
+                    assert_eq!(plan["source"], SOURCE);
+                    Ok(())
+                },
+                || Ok(store.connect()),
+            )
+        }
+
+        #[test]
+        fn publication_frames_build_reuse_reject_and_retry() -> Result<()> {
+            let store = Store::default();
+            let first = frame("D5.First", REPORT, 1);
+            let later = frame("D5.Later", REPORT, 2);
+            let mut output = Vec::new();
+            serve(&(first + &later), &mut output, &store)?;
+            let mut lines = output.split_inclusive(|byte| *byte == b'\n');
+            let first = lines.next().unwrap();
+            let body = first.strip_suffix(b"\n").unwrap();
+            let saved: Value = serde_json::from_slice(body)?;
+            assert_eq!(saved["compiler_parent"], json!({"run": 71, "attempt": 1}));
+            assert_eq!(
+                saved["groups"],
+                json!({"D5.First": {"members": {"D5.A": REPORT}}})
+            );
+            assert_eq!(saved["lanes"], json!([["D5.First"]]));
+            assert_eq!(lines.next(), Some(first));
+            assert!(lines.next().is_none());
+            let calls = store.take_calls();
+            assert_eq!(
+                calls.iter().filter(|c| matches!(c, Call::Fetch(_))).count(),
+                1
+            );
+            assert_eq!(
+                calls.iter().filter(|c| matches!(c, Call::Create)).count(),
+                1
+            );
+            assert_eq!(
+                calls.iter().filter(|c| matches!(c, Call::Upload)).count(),
+                1
+            );
+
+            // A new publisher session reads the original layout even when its
+            // compiler plan assigns the same reports to a different owner.
+            let mut restarted = Vec::new();
+            serve(&later, &mut restarted, &store)?;
+            assert_eq!(restarted.as_slice(), first);
+
+            let mut rejected = Vec::new();
+            let conflict = frame("D5.Later", &"3".repeat(64), 2);
+            let error = serve(&conflict, &mut rejected, &store).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "report group differs from the pinned inputs: D5.A"
+            );
+            assert!(rejected.is_empty());
+
+            let mut retried = Vec::new();
+            serve(&later, &mut retried, &store)?;
+            assert_eq!(retried.as_slice(), first);
+            let retries = store.take_calls();
+            assert_eq!(
+                retries
+                    .iter()
+                    .filter(|c| matches!(c, Call::Fetch(_)))
+                    .count(),
+                3
+            );
+            assert!(!retries
+                .iter()
+                .any(|c| matches!(c, Call::Create | Call::Upload | Call::Remove(_))));
+            Ok(())
+        }
+
+        #[test]
+        fn publication_frames_preserve_deep_saved_metadata_across_sessions() -> Result<()> {
+            use serde_json::value::RawValue;
+
+            let mut output = Vec::new();
+            serve(
+                &frame("D5.First", REPORT, 1),
+                &mut output,
+                &Store::default(),
+            )?;
+            let mut saved: Value = serde_json::from_slice(&output)?;
+            let depth = 130;
+            let nested = (0..depth).fold(Value::Null, |value, _| Value::Array(vec![value]));
+            saved["metadata"] = json!({"unconsumed": nested, "text": "first\r\nsecond\nthird"});
+            saved.sort_all_objects();
+            let expected = serde_json::to_string(&saved)?;
+            let body = expected.replacen(&"[".repeat(depth), &"[\r\n".repeat(depth), 1);
+            assert!(body.contains("\r\n"));
+            let store = Store::from_body(body.into_bytes());
+
+            let later = frame("D5.Later", REPORT, 2);
+            for (request, frames) in [(later.repeat(2), 2), (later, 1)] {
+                output.clear();
+                serve(&request, &mut output, &store)?;
+                let mut lines = output.split_inclusive(|byte| *byte == b'\n');
+                for _ in 0..frames {
+                    let line = lines.next().unwrap().strip_suffix(b"\n").unwrap();
+                    assert!(!line.contains(&b'\r'));
+                    let actual: &RawValue = serde_json::from_slice(line)?;
+                    assert_eq!(actual.get(), expected);
+                }
+                assert!(lines.next().is_none());
+                let calls = store.take_calls();
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|call| matches!(call, Call::Fetch(_)))
+                        .count(),
+                    1
+                );
+                assert!(!calls
+                    .iter()
+                    .any(|call| matches!(call, Call::Create | Call::Upload | Call::Remove(_))));
+            }
+            Ok(())
+        }
     }
 }

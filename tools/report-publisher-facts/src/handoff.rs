@@ -42,7 +42,7 @@ mod native {
         report_submit, stage,
     };
     use serde::Deserialize;
-    use serde_json::{json, Value};
+    use serde_json::{json, value::RawValue, Value};
     use std::{
         collections::{BTreeMap, BTreeSet},
         env,
@@ -57,12 +57,31 @@ mod native {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Batch {
+    struct Batch<'a> {
         free: usize,
         occupied: Vec<String>,
         active: Vec<u64>,
         batch: u64,
-        execution: Value,
+        #[serde(borrow)]
+        execution: &'a RawValue,
+    }
+
+    // Only the immutable owner layout may carry deep historical extensions.
+    // Other execution fields keep the normal JSON depth limit.
+    fn decode_execution(raw: &RawValue) -> Result<(Value, Option<Box<RawValue>>)> {
+        let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+        let mut execution = json!({});
+        let mut original = None;
+        for (name, value) in fields {
+            execution[&name] = if name == "layout" {
+                let doc = crate::owner_layout::decode_owners(value.get().as_bytes())?;
+                original = doc.original;
+                doc.layout
+            } else {
+                serde_json::from_str(value.get())?
+            };
+        }
+        Ok((execution, original))
     }
 
     fn run_number(name: &str) -> Result<u64> {
@@ -98,6 +117,7 @@ mod native {
             batch,
             execution,
         } = serde_json::from_slice(&bytes)?;
+        let (execution, original) = decode_execution(execution)?;
         drop(bytes);
 
         let next = batch.checked_add(1).ok_or("Report batch overflow")?;
@@ -149,7 +169,8 @@ mod native {
             return Err("unauthorized or conflicting Report assignment".into());
         }
 
-        let (batch, artifact) = stage::upload(&phase, attempt, batch, &execution)?;
+        let (batch, artifact) =
+            stage::upload(&phase, attempt, batch, (&execution, original.as_deref()))?;
         let start = report_submit::since();
         let mut api = Api::new(REPOSITORY);
         let mut confirmed = Vec::new();

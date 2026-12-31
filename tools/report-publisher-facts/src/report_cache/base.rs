@@ -4,6 +4,19 @@
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (
+    reference@.len() == "refs/tags/".spec_bytes().len() + tag@.len()
+    && reference@.subrange(0, "refs/tags/".spec_bytes().len() as int) == "refs/tags/".spec_bytes()
+    && reference@.subrange("refs/tags/".spec_bytes().len() as int, reference@.len() as int) == tag@
+    && kind@ == "commit".spec_bytes() && sha@ == source@
+)))]
+fn owner_ref(tag: &[u8], source: &[u8], reference: &[u8], kind: &[u8], sha: &[u8]) -> bool {
+    use crate::publication_policy::{equal_bytes, joined};
+    joined(reference, "refs/tags/".as_bytes(), tag)
+        && equal_bytes(kind, "commit".as_bytes())
+        && equal_bytes(sha, source)
+}
+
 // @actions/cache 5.3.0 permits reads in "write" and unrecognized modes.
 // Disabling a module lookup must leave its pinned Release available.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -33,6 +46,39 @@ fn module_writes(flag: &[u8], mode: &[u8]) -> bool {
 ))]
 fn complete(index: bool, uploaded: bool, valid: bool, size: u64) -> bool {
     uploaded && valid && size > 0 && (!index || size <= 128 * 1024 * 1024)
+}
+
+pub(super) enum OwnerDeleteError<E> {
+    InvalidId,
+    Status(u16),
+    Transport(E),
+}
+
+// Only the selected asset ID can be sent, and the sender can be called once.
+// A lost response leaves the outcome unknown. Only HTTP 204 confirms deletion.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires id > 0 ==> send.requires((id,)),
+    ensures match result {
+        Ok(()) => id > 0 && send.ensures((id,), Ok::<u16, E>(204u16)),
+        Err(OwnerDeleteError::<E>::InvalidId) => id == 0,
+        Err(OwnerDeleteError::<E>::Status(code)) => id > 0 && code != 204
+            && send.ensures((id,), Ok::<u16, E>(code)),
+        Err(OwnerDeleteError::<E>::Transport(error)) => id > 0
+            && send.ensures((id,), Err::<u16, E>(error)),
+    },
+))]
+pub(super) fn delete_owner_once<E>(
+    id: u64,
+    send: impl FnOnce(u64) -> Result<u16, E>,
+) -> Result<(), OwnerDeleteError<E>> {
+    if id == 0 {
+        return Err(OwnerDeleteError::<E>::InvalidId);
+    }
+    match send(id) {
+        Ok(204) => Ok(()),
+        Ok(code) => Err(OwnerDeleteError::<E>::Status(code)),
+        Err(error) => Err(OwnerDeleteError::<E>::Transport(error)),
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -138,9 +184,10 @@ pub(crate) use native::{outstanding, Checkpoints, Publications, Reader};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::super::{
+        owner_release::OwnerStore,
         release::Asset,
         sdk::{self, Compression},
-        transport::{Failure, Http, Remote},
+        transport::{Failure, Http, Remote, REPORT_RELEASE_REPO},
     };
     use crate::{
         asset_policy::segment, operation_budget, policy, publication_policy::addressed_tag,
@@ -160,6 +207,7 @@ mod native {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const PREFIX: &str = "lean-modules-";
+    use crate::publication_policy::REPORT_OWNERS_ASSET as OWNER_LAYOUT;
 
     pub(crate) trait Publications {
         fn index(&mut self, tag: &str, compiler: bool) -> Result<Value>;
@@ -419,7 +467,7 @@ mod native {
             let deadline = Instant::now() + Duration::from_secs(seconds.into());
             let repo = match env::var("STRATALINT_CACHE_REPO") {
                 Ok(repo) => repo,
-                Err(env::VarError::NotPresent) => "the-omega-institute/trureturing".to_owned(),
+                Err(env::VarError::NotPresent) => REPORT_RELEASE_REPO.to_owned(),
                 Err(e) => return Err(e.into()),
             };
             if !repo
@@ -556,6 +604,13 @@ mod native {
                 .release_asset(&a, dest, self.deadline, &self.credential)?;
             Ok(())
         }
+
+        fn require_owner_repository(&self) -> Result<()> {
+            if self.repo != REPORT_RELEASE_REPO {
+                return Err("unexpected Report owner repository".into());
+            }
+            Ok(())
+        }
     }
 
     use super::super::final_group::{Archive, Releases};
@@ -644,6 +699,62 @@ mod native {
             ) {
                 eprintln!("Actions cache put unavailable for {key}: {err}");
             }
+        }
+    }
+
+    impl OwnerStore for Reader {
+        fn check_source(&self, tag: &str, source: &str, allow_absent: bool) -> Result<()> {
+            self.require_owner_repository()?;
+            if version_source(tag, true, false)? != source {
+                return Err("unexpected Report owner tag".into());
+            }
+            let row = match self.api(&format!("git/ref/tags/{tag}")) {
+                Ok(row) => row,
+                Err(error) if allow_absent && error.status == Some(404) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            if !super::owner_ref(
+                tag.as_bytes(),
+                source.as_bytes(),
+                row["ref"].as_str().unwrap_or_default().as_bytes(),
+                row["object"]["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .as_bytes(),
+                row["object"]["sha"].as_str().unwrap_or_default().as_bytes(),
+            ) {
+                return Err("Report owner tag differs from its source".into());
+            }
+            Ok(())
+        }
+
+        fn fetch_owners(
+            &self,
+            tag: &str,
+            row: &Value,
+        ) -> Result<crate::report_cache::owner_release::OwnerDocument> {
+            self.require_owner_repository()?;
+            version_source(tag, true, false)?;
+            if row["name"] != OWNER_LAYOUT {
+                return Err("unexpected Report owner asset name".into());
+            }
+            let meta = entry(row, true)?;
+            let size = meta.size;
+            let mut file = tempfile::tempfile()?;
+            // The transfer checks the complete stream against the catalog size and digest.
+            self.fetch(tag, OWNER_LAYOUT, meta, &file)?;
+            if file.metadata()?.len() != size {
+                return Err("incomplete Report owner asset".into());
+            }
+            file.rewind()?;
+            let mut bytes = Vec::with_capacity(size as usize);
+            file.read_to_end(&mut bytes)?;
+            crate::owner_layout::decode_owners(&bytes)
+        }
+
+        fn remove_empty_owner(&self, id: u64) -> Result<()> {
+            self.require_owner_repository()?;
+            Ok(self.http.remove_empty_owner(&self.credential, id)?)
         }
     }
 
@@ -750,6 +861,24 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn owner_tag_must_resolve_to_the_exact_commit() {
+            let matches = |reference: &str, kind: &str, sha: &str| {
+                super::super::owner_ref(
+                    b"reports",
+                    b"abc",
+                    reference.as_bytes(),
+                    kind.as_bytes(),
+                    sha.as_bytes(),
+                )
+            };
+            assert!(matches("refs/tags/reports", "commit", "abc"));
+            assert!(!matches("refs/tags/reports-1", "commit", "abc"));
+            assert!(!matches("refs/heads/reports", "commit", "abc"));
+            assert!(!matches("refs/tags/reports", "tag", "abc"));
+            assert!(!matches("refs/tags/reports", "commit", "def"));
+        }
+
         #[test]
         fn module_reads_follow_the_runner_mode_and_the_literal_opt_in() {
             for mode in ["none", "read", " READ "] {

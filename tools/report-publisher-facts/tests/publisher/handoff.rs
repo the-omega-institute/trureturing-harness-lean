@@ -476,6 +476,48 @@ pub(super) fn check(root: &Path, install: &Path) {
     accepted.succeeded(5, &[(91, FIRST_MODULES), (92, &["D5.C"])], None);
     accepted.dispatched("current", &[5], PLAN_BYTES, &posts, 0);
 
+    let owners = json!({
+        "schema": "report-progress-v1", "layout_kind": "compiler-owners", "source": SOURCE,
+        "mathlib": "b".repeat(40), "mathlib_version": "v4.29.0",
+        "compiler_plan_digest": "c".repeat(64), "compiler_parent": {"run": 42, "attempt": 5},
+        "groups": {
+            "D5.B": {"members": {"D5.A": "1".repeat(64), "D5.B": "2".repeat(64)}},
+            "D5.C": {"members": {"D5.C": "3".repeat(64)}},
+        },
+        "lanes": [["D5.B"], ["D5.C"]], "metadata": null,
+    })
+    .to_string();
+    let (before, after) = owners.split_once(r#""metadata":null"#).unwrap();
+    let (open, close) = ("[".repeat(130), "]".repeat(130));
+    let metadata = format!(
+        r#"{{"z":null,"a":{open}{{"z":false,"integer":18446744073709551617,"a":"é 🦉\u007f\r\n"}}{close}}}"#
+    );
+    let wire_metadata = format!(
+        r#"{{"a":{open}{{"a":"\u00e9 \ud83e\udd89\u007f\r\n","integer":18446744073709551617,"z":false}}{close},"z":null}}"#
+    );
+    let stub = format!(r#"{{"source":"{SOURCE}"}}"#);
+    let with_owners = |execution: &str, metadata: &str| {
+        let (prefix, suffix) = execution.split_once(&stub).unwrap();
+        format!(r#"{prefix}{before}"metadata":{metadata}{after}{suffix}"#)
+    };
+    let historical = request(4, &with_owners(EXECUTION, &metadata));
+    let historical_plan = with_owners(PLAN_BYTES, &wire_metadata);
+    let deep = run("historical-owners-metadata", &[], &historical, &posts);
+    deep.succeeded(5, &[(91, FIRST_MODULES), (92, &["D5.C"])], None);
+    deep.dispatched("current", &[5], &historical_plan, &posts, 0);
+
+    let shallow_metadata = r#"{"integer":-18446744073709551619}"#;
+    let shallow_request = request(4, &with_owners(EXECUTION, shallow_metadata));
+    let shallow_plan = with_owners(PLAN_BYTES, shallow_metadata);
+    let shallow = run(
+        "historical-owners-shallow-integer",
+        &[],
+        &shallow_request,
+        &posts,
+    );
+    shallow.succeeded(5, &[(91, FIRST_MODULES), (92, &["D5.C"])], None);
+    shallow.dispatched("current", &[5], &shallow_plan, &posts, 0);
+
     for (name, posts) in [
         ("active-id", &[Post::Accepted(90)][..]),
         ("repeated-id", &[Post::Accepted(91), Post::Accepted(91)]),

@@ -516,6 +516,10 @@ mod installed {
             let output = dir.0.join("output");
             let pin = dir.0.join("runner temp/pin/selection.json");
             let mut cmd = dir.pin_command();
+            let owner_parent = case.strip_prefix("pending-parent-");
+            if let Some(parent) = owner_parent {
+                cmd.env("REPORT_PIN_OWNER_PARENT", parent);
+            }
             cmd.args(["pin-report-phase", phase])
                 .env("GITHUB_RUN_ID", "97123")
                 .env("GITHUB_RUN_ATTEMPT", attempt)
@@ -526,7 +530,7 @@ mod installed {
                     "PIN_CASE",
                     if case == "backfill-staged" {
                         "report-staged"
-                    } else if matches!(case, "pending" | "stale") {
+                    } else if matches!(case, "pending" | "stale") || owner_parent.is_some() {
                         "report-prefix"
                     } else {
                         "report-verified"
@@ -557,7 +561,12 @@ mod installed {
                 fs::write(dir.0.join("reads"), "").unwrap();
             }
             let mut run = |scenario: &str, success: bool| {
-                cmd.env("REPORT_PIN_CASE", scenario);
+                let fixture = if owner_parent.is_some() {
+                    "pending"
+                } else {
+                    scenario
+                };
+                cmd.env("REPORT_PIN_CASE", fixture);
                 let until = Instant::now() + Duration::from_secs(15);
                 let out = operation_budget::output_until(&mut cmd, until).unwrap();
                 if let Ok(error) = fs::read_to_string(dir.0.join("unexpected")) {
@@ -570,6 +579,9 @@ mod installed {
                 );
                 assert!(out.stdout.is_empty(), "{scenario}: {out:?}");
                 assert_eq!(out.stderr.is_empty(), success, "{scenario}: {out:?}");
+                if owner_parent == Some("overflow") {
+                    assert_eq!(out.stderr, b"invalid compiler parent in Report progress\n");
+                }
                 if !success {
                     assert_eq!(fs::read(&output).unwrap(), b"x=1\n", "{scenario}");
                     assert!(!pin.try_exists().unwrap(), "{scenario}: incomplete pin");
@@ -593,8 +605,16 @@ mod installed {
                 assert!(reads.split_whitespace().any(|s| s == "index"), "{case}");
             }
             match case {
-                "empty-current" | "empty-backlog" | "active" | "pending" | "stale"
-                | "invalid-reply" | "retry" => {
+                "empty-current"
+                | "empty-backlog"
+                | "active"
+                | "pending"
+                | "stale"
+                | "invalid-reply"
+                | "retry"
+                | "pending-parent-absent"
+                | "pending-parent-null"
+                | "pending-parent-overflow" => {
                     assert!(dir.0.join("reader-done").is_file(), "{case}");
                 }
                 "backfill" | "backfill-staged" => assert!(dir.0.join("compiler-index").is_file()),
@@ -639,6 +659,17 @@ mod installed {
             Some((&source, Some(10))),
             &["parent_run=10"],
         );
+        for case in ["pending-parent-absent", "pending-parent-null"] {
+            check(
+                case,
+                "backlog",
+                "1",
+                "",
+                Some((&source, Some(10))),
+                &["parent_run=10"],
+            );
+        }
+        check("pending-parent-overflow", "backlog", "1", "", None, &[]);
         check("invalid-reply", "current", "1", "", None, &[]);
         check(
             "active",

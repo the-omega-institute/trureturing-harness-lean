@@ -1,5 +1,6 @@
 #![cfg(not(verus_keep_ghost))]
 //! HTTP boundary for the Report cache. Blob requests carry no GitHub headers.
+use super::base::{delete_owner_once, OwnerDeleteError};
 use super::release::Asset;
 use super::{redirect_get, retry_ms, Phase};
 use crate::asset_policy::authorize;
@@ -15,6 +16,8 @@ use ureq::{
     http::{Response, Uri},
     Agent, Body, SendBody,
 };
+
+pub(super) const REPORT_RELEASE_REPO: &str = "the-omega-institute/trureturing";
 
 #[derive(Clone, Debug)]
 pub(super) struct Failure {
@@ -580,7 +583,10 @@ impl Http {
                     .header("Authorization", credential)
                     .content_type("application/json")
                     .send(bytes.as_bytes())
-                    .map_err(|_| Failure::invalid("Report Release creation failed"))
+                    .map_err(|_| Failure {
+                        interrupted: true,
+                        ..Failure::invalid("Report Release creation failed")
+                    })
             },
             thread::sleep,
         )?)
@@ -615,10 +621,39 @@ impl Http {
                     .content_type("application/octet-stream")
                     .header("Content-Length", bytes.to_string())
                     .send(SendBody::from_reader(&mut *file))
-                    .map_err(|_| Failure::invalid("Report asset upload failed"))
+                    .map_err(|_| Failure {
+                        interrupted: true,
+                        ..Failure::invalid("Report asset upload failed")
+                    })
             },
             thread::sleep,
         )?)
+    }
+
+    // The owner publisher has checked the name, starter state and zero size.
+    pub(super) fn remove_empty_owner(&self, credential: &str, id: u64) -> Result<()> {
+        delete_owner_once(id, |id| {
+            let timeout = self.timeout(Duration::from_secs(120))?;
+            let url =
+                format!("https://api.github.com/repos/{REPORT_RELEASE_REPO}/releases/assets/{id}");
+            self.agent
+                .delete(&url)
+                .config()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(timeout))
+                .build()
+                .header("Accept", "application/vnd.github+json")
+                .header("Authorization", credential)
+                .call()
+                .map(|reply| reply.status().as_u16())
+                .map_err(|_| Failure::invalid("Report owner deletion request failed"))
+        })
+        .map_err(|error| match error {
+            OwnerDeleteError::InvalidId => Failure::invalid("invalid Report owner asset ID"),
+            OwnerDeleteError::Status(code) => Failure::http(code),
+            OwnerDeleteError::Transport(error) => error,
+        })
     }
 
     pub(super) fn catalog(&self, url: &str, credential: &str) -> Result<Value> {
@@ -737,6 +772,57 @@ impl Remote for Http {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_deletion_sends_once_and_requires_acknowledgment() {
+        use std::sync::Arc;
+        use ureq::{http::Request, middleware::MiddlewareNext};
+
+        for status in [
+            None,
+            Some(202),
+            Some(204),
+            Some(302),
+            Some(404),
+            Some(429),
+            Some(503),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            let mut http = Http::bounded(Instant::now() + Duration::from_secs(120));
+            http.agent = Agent::config_builder()
+                .middleware(move |request: Request<SendBody>, _: MiddlewareNext<'_>| {
+                    assert_eq!(observed.fetch_add(1, Relaxed), 0);
+                    assert_eq!(request.method(), "DELETE");
+                    assert_eq!(
+                        request.uri(),
+                        "https://api.github.com/repos/the-omega-institute/trureturing/releases/assets/42"
+                    );
+                    assert_eq!(request.headers()["Authorization"], "Bearer test-token");
+                    let code = status.ok_or(ureq::Error::ConnectionFailed)?;
+                    Ok(Response::builder()
+                        .status(code)
+                        .header("Location", "https://example.invalid/")
+                        .header("Retry-After", "1")
+                        .body(Body::builder().data(""))
+                        .unwrap())
+                })
+                .build()
+                .new_agent();
+            assert!(http.remove_empty_owner("Bearer test-token", 0).is_err());
+            let result = http.remove_empty_owner("Bearer test-token", 42);
+            assert_eq!(calls.load(Relaxed), 1);
+            if status == Some(204) {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result.unwrap_err().status, status);
+            }
+            http.deadline = Some(Instant::now());
+            assert!(http.remove_empty_owner("Bearer test-token", 42).is_err());
+            assert_eq!(calls.load(Relaxed), 1);
+        }
+    }
+
     #[test]
     fn compiler_inventory_retries_quota_without_restarting_the_deadline() {
         let remaining = std::cell::Cell::new(121);

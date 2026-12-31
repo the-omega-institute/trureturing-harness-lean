@@ -230,6 +230,7 @@ mod cases {
             "report-dispatch-batch",
             "report-checkout",
             "report-owner-layout",
+            "report-ensure-owners",
             "report-poll-workers",
             "report-compiler-session",
             "report-plan-job",
@@ -519,6 +520,44 @@ mod cases {
             ),
             [json!(["replace", []])]
         );
+        let key = "a".repeat(64);
+        let mut group = json!({"members":{"A":key}});
+        let deep = (0..130).fold(Value::Null, |value, _| Value::Array(vec![value]));
+        group["asset"] = deep;
+        let request = json!(["report-owners",["commit","v1",{"A":group},{"A":key}]]);
+        let mut invalid = request.clone();
+        invalid[1][2]["A"]["members"]["A"] = json!("bad");
+        let mut missing = request.clone();
+        missing[1][2]["A"]
+            .as_object_mut()
+            .unwrap()
+            .remove("members");
+        let mut array = request.clone();
+        array[1][2]["B"] = json!([{"B": key}]);
+        array[1][3] = json!({"B": key});
+        let mut refresh = request.clone();
+        refresh[1][2]["A"]["asset"] = Value::Null;
+        let stream = format!("{request}\n{invalid}\n{missing}\n{array}\n{refresh}\n");
+        let selected = json!([{"A":key},["A"],["commit-A-report","commit-A.tar.gz-report","v1-A.tar.gz-report"]]);
+        assert_eq!(
+            lines(install, "report-archive-checks", stream.as_bytes()),
+            [
+                selected.clone(),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                selected
+            ]
+        );
+        let mut unrelated = request;
+        unrelated[0] = json!("report-source");
+        let bad = invoke(
+            install,
+            "report-archive-checks",
+            unrelated.to_string().as_bytes(),
+        );
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(bad.stdout.is_empty());
         for op in ["candidates", "report-mirrors"] {
             let malformed = json!([op, [["missing fields"]]]);
             let bad = invoke(
@@ -590,7 +629,7 @@ mod cases {
         let cases = [
             (
                 "coordinate",
-                format!("report-unit-row report-lanes report-owner-layout report-checkout report-owner-lanes {facts} report-dispatch \
+                format!("report-unit-row report-lanes report-owner-layout report-checkout report-owner-lanes report-ensure-owners {facts} report-dispatch \
                          report-workers report-assignment-name report-dispatch-batch report-poll-workers report-compiler-session \
                          report-phase report-plan-job report-plan-source report-session report-writer report-plan-artifact \
                          report-prepare-wave report-merge-catalog report-select-units"),
@@ -641,7 +680,7 @@ mod cases {
             ),
             (
                 "backfill",
-                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-owner-lanes {facts} \
+                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-owner-lanes report-ensure-owners {facts} \
                          report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, false], [true, true]),

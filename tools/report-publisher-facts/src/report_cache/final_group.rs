@@ -77,7 +77,8 @@ pub(crate) use native::{Archive, Destination, Group, Releases, Worker};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::super::{
-        catalog_checkout::Sources, final_outputs, lane_restore::Facets, unit_packing,
+        catalog_checkout::Sources, final_outputs, lane_restore::Facets, transport::Failure,
+        unit_packing,
     };
     use crate::{
         child,
@@ -172,6 +173,14 @@ mod native {
         fn cache(&self, key: &str, archive: &mut Archive);
     }
 
+    // A rate-limit delay outside the remaining budget is a terminal
+    // refusal. Only uncertain writes may be reconciled with a fresh GET.
+    fn exhausted(error: &(dyn std::error::Error + 'static)) -> bool {
+        error
+            .downcast_ref::<Failure>()
+            .is_some_and(|f| f.inventory_wait.is_some())
+    }
+
     impl Destination {
         fn page(&self, tag: &str, part: usize) -> Value {
             let repo = "https://github.com/the-omega-institute/trureturing/releases";
@@ -208,6 +217,7 @@ mod native {
                     }
                     None => match remote.create(&tag, self.page(&tag, part)) {
                         Ok(v) => v,
+                        Err(create) if exhausted(create.as_ref()) => return Err(create),
                         Err(create) => remote.volume(&tag, true)?.ok_or(create)?,
                     },
                 };
@@ -235,6 +245,7 @@ mod native {
                             response = upload;
                             &response
                         }
+                        Err(error) if exhausted(error.as_ref()) => return Err(error),
                         Err(error) => {
                             // A lost response can follow a successful write. Refresh
                             // exactly this volume before considering a later one.
@@ -558,11 +569,18 @@ mod native {
             save: impl FnOnce(Archive) -> Result<R>,
             launch: &Launch<'_>,
         ) -> Result<R> {
-            let inherited = guard.try_clone()?;
+            let inherited = facets.as_ref().map(|_| guard.try_clone()).transpose()?;
             super::produce(
                 facets,
                 |req| self.members(root, req, launch),
-                move |dir| self.generate(root, dir, &inherited, launch),
+                move |dir| {
+                    self.generate(
+                        root,
+                        dir,
+                        &inherited.ok_or("missing Report checkout guard")?,
+                        launch,
+                    )
+                },
                 move || {
                     let names = group.modules.keys();
                     let archive = self.pack(root, group, launch)?;
@@ -774,6 +792,8 @@ mod native {
                     |mut archive| {
                         calls.borrow_mut().push("save");
                         assert_eq!(archive.file.stream_position()?, 0);
+                        // No writer lock can outlive packing, even on a full hit.
+                        let _available = final_outputs::lock(root)?;
                         if case == "save" {
                             return Err("save refused".into());
                         }
@@ -818,6 +838,12 @@ mod native {
             calls: Vec<String>,
             cached: Cell<bool>,
         }
+        fn quota() -> Box<dyn std::error::Error> {
+            let mut failure = Failure::http(429);
+            failure.inventory_wait = Some(std::time::Duration::from_secs(60));
+            Box::new(failure)
+        }
+
         impl Releases for Service {
             fn volume(&mut self, tag: &str, refresh: bool) -> Result<Option<(u64, Catalog)>> {
                 self.calls.push(format!("read {tag} {refresh}"));
@@ -826,7 +852,7 @@ mod native {
                 }
                 let mut rows = std::collections::HashMap::new();
                 match self.scenario {
-                    "full" => {
+                    "full" | "create-quota" => {
                         for i in 0..900 {
                             rows.insert(i.to_string(), Value::Null);
                         }
@@ -863,10 +889,16 @@ mod native {
                 assert_eq!(page["tag_name"], tag);
                 assert_eq!(page["target_commitish"], "a".repeat(40));
                 assert_eq!(page["make_latest"], "false");
+                if self.scenario == "create-quota" {
+                    return Err(quota());
+                }
                 Ok((4, Catalog::default()))
             }
             fn upload(&mut self, id: u64, name: &str, _: &mut Archive) -> Result<Value> {
                 self.calls.push(format!("upload {id} {name}"));
+                if self.scenario == "upload-quota" {
+                    return Err(quota());
+                }
                 if matches!(self.scenario, "lost" | "changed" | "rejected") {
                     return Err("upload failed".into());
                 }
@@ -895,7 +927,16 @@ mod native {
             assert_eq!(super::super::overflow(0, 1, 9998), None);
             let planned = json!({"key":KEY,"asset":KEY,"artifact_kind":"report","members":["A","B"],"fingerprint":"a".repeat(64)});
             for case in [
-                "normal", "existing", "starter", "full", "lost", "rejected", "changed", "missing",
+                "normal",
+                "existing",
+                "starter",
+                "full",
+                "lost",
+                "rejected",
+                "changed",
+                "missing",
+                "upload-quota",
+                "create-quota",
                 "conflict",
             ] {
                 let dir = tempfile::tempdir()?;
@@ -916,13 +957,13 @@ mod native {
                 let result = dest.save(&mut remote, &planned, &mut archive);
                 let success = matches!(case, "normal" | "existing" | "starter" | "full" | "lost");
                 assert_eq!(remote.cached.get(), success, "{case} {result:?}");
-                let overflow = matches!(case, "full" | "starter");
+                let overflow = matches!(case, "full" | "starter" | "create-quota");
                 let mut expected = vec![format!("read {version} false")];
                 if overflow {
                     expected.push(format!("read {version}-part-4 false"));
                     expected.push(format!("create {version}-part-4"));
                 }
-                if !matches!(case, "existing" | "conflict" | "missing") {
+                if !matches!(case, "existing" | "conflict" | "missing" | "create-quota") {
                     expected.push(format!("upload {} {KEY}", if overflow { 4 } else { 1 }));
                 }
                 if matches!(case, "lost" | "changed" | "rejected") {

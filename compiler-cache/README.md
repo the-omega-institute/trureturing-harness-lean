@@ -164,6 +164,19 @@ write `module-plan.json` and append the matrix and work signal to
 `GITHUB_OUTPUT` when supplied. The compiler prints shard and lane counts.
 Report planning leaves stdout empty.
 
+On a source without the historical host script, cold compiler planning
+requires a fixed publisher profile in `Meta/publication-planner/mise.toml`.
+The controller still selects the executable. A source overlay, archived
+workspace or redirected profile cannot opt into this route.
+
+The compiler keys use a separate contract. A source with the fixed
+`Meta/omegamath-verifier/mise.toml` profile can retain Mathlib-only keys
+when the direct Omega requirement, release receipt, toolchain and both
+Lake locks agree. Reg inherits Omega through the root. The workflow must
+run the pinned verifier to check the product and its dependencies.
+Unknown imports and custom settings retain the complete fingerprint.
+The source profiles identify the tools and never enter the serialized key.
+
 The production Verus root checks the route, replay precedence and newline
 boundary. The installed publisher tests cover checkout identity, release
 reads, decoding, writes, rejection and recovery. Historical source actions

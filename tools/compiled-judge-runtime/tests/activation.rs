@@ -2991,7 +2991,83 @@ mod controls {
         assert!(!build.host.join(".cache").exists());
     }
 
+    // Block before announcing readiness so the test cannot miss the signal.
+    fn wait_for_cancellation() {
+        let stage = PathBuf::from(env::var_os("TRURETURING_REPORT_WORKER_STAGE").unwrap());
+        // A driver can exit while its helper is still settling a nested writer.
+        if env::var_os("NESTED_CANCEL").is_some() {
+            let mut helper = Command::new(env::current_exe().unwrap())
+                .env_remove("NESTED_CANCEL")
+                .env("AFTER_DRIVER", "1")
+                .spawn()
+                .unwrap();
+            let _ = helper.wait().unwrap();
+            return;
+        }
+        let mut received = 0;
+        // SAFETY: this mock is single-threaded. Wait on an initialized set and
+        // bound a broken forwarding path even if the launcher dies first.
+        unsafe {
+            let mut set = std::mem::zeroed();
+            assert_eq!(libc::sigemptyset(&mut set), 0);
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                assert_eq!(libc::sigaddset(&mut set, signal), 0);
+            }
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()),
+                0
+            );
+            libc::alarm(8);
+            println!("{}", stage.display());
+            assert_eq!(libc::sigwait(&set, &mut received), 0);
+        }
+        if env::var_os("AFTER_DRIVER").is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        assert!(stage.join("git").is_symlink());
+        println!("{received}");
+        if env::var_os("RESIST_CANCEL").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            println!("missed cancellation deadline");
+        }
+    }
+
+    fn cancel_report(f: &Fixture, mut cmd: Command, group: bool, signal: i32) {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let cache = f.host.join(CACHE);
+        let other = cache.join(".report-worker-other");
+        fs::create_dir_all(&other).unwrap();
+        let mut launcher = cmd
+            .process_group(0)
+            .env("WAIT_FOR_CANCEL", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(launcher.stdout.take().unwrap()).lines();
+        let stage = PathBuf::from(lines.next().unwrap().unwrap());
+        assert_eq!(stage.parent(), Some(cache.as_path()));
+        let guard = File::open(cache.join("install.lock")).unwrap();
+        assert!(guard.try_lock().is_err());
+        let pid = launcher.id() as i32;
+        // SAFETY: the unreaped launcher leads a new process group.
+        assert_eq!(
+            unsafe { libc::kill(if group { -pid } else { pid }, signal) },
+            0
+        );
+        let status = launcher.wait().unwrap();
+        assert_eq!(status.signal(), Some(signal));
+        guard.try_lock().unwrap();
+        assert!(!stage.exists());
+        assert!(other.is_dir());
+        fs::remove_dir(other).unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), signal.to_string());
+        assert!(lines.next().is_none());
+    }
+
     fn mock_report_child(name: &str, args: &[String]) {
+        if env::var_os("WAIT_FOR_CANCEL").is_some() {
+            return wait_for_cancellation();
+        }
         if name == RUNTIME && env::var_os("FINAL_PUBLISHER").is_some() {
             use std::os::unix::fs::MetadataExt;
             assert_eq!(args, ["report-final-lane"]);
@@ -3401,6 +3477,10 @@ mod controls {
             f.refuse(native(FINAL).env("INPUT_OPERATION", "publish"), UNBOUND);
             f.refuse(&mut native(WORK), UNBOUND);
             f.refuse(&mut native(&FINAL[..4]), UNBOUND);
+            let mut nested = native(FINAL);
+            nested.env("NESTED_CANCEL", "1");
+            cancel_report(&f, nested, true, libc::SIGINT);
+            cancel_report(&f, native(FINAL), false, libc::SIGTERM);
             Fixture::assert_run(native(FINAL).output().unwrap(), 37, "");
             let stage = fs::read_to_string(f.host.join("private-stage")).unwrap();
             assert!(!Path::new(&stage).exists());
@@ -3418,6 +3498,10 @@ mod controls {
                 .env("TRURETURING_SHARD_READER_DOTNET", f.bin.join("git"));
             cmd
         };
+        cancel_report(&f, f.launch(WORK), false, libc::SIGINT);
+        let mut resistant = f.launch(FINAL);
+        resistant.env("RESIST_CANCEL", "1");
+        cancel_report(&f, resistant, true, libc::SIGTERM);
         for (args, operation) in [(WORK, "publish"), (FINAL, "finalize-lane")] {
             Fixture::assert_run(lane(args, operation).output().unwrap(), 0, "");
             f.refuse(&mut lane(args, "coordinate"), UNBOUND);

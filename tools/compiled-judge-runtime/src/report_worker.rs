@@ -342,6 +342,28 @@ fn inspector_keeps_the_original_operands_and_fallback() {
     );
 }
 
+// The leader must remain unreaped until we no longer need its group ID.
+enum DriverStep {
+    Wait,
+    Reap,
+    Cancel,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(step => ensures
+    (step is Cancel) == pending,
+    (step is Reap) == (exited && !pending),
+    (step is Wait) == (!exited && !pending),
+))]
+fn driver_step(exited: bool, pending: bool) -> DriverStep {
+    if pending {
+        DriverStep::Cancel
+    } else if exited {
+        DriverStep::Reap
+    } else {
+        DriverStep::Wait
+    }
+}
+
 enum Output {
     InvalidTools,
     InvalidReader,
@@ -586,6 +608,61 @@ mod native {
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     }
 
+    fn run_report(
+        cmd: &mut std::process::Command,
+        guard: &File,
+        mask: &crate::child_group::InterruptMask,
+    ) -> Result<u8> {
+        use super::DriverStep;
+        use rustix::process::{kill_process_group, Pid};
+        use std::time::Duration;
+
+        inherit_guard(cmd, guard);
+        mask.restore_in_child(cmd);
+        mask.check()?;
+        let mut child = match cmd.process_group(0).spawn() {
+            Ok(child) => child,
+            Err(error) => return Ok(exec_error("Report worker", error)),
+        };
+        let mut pause = Duration::from_millis(1);
+        let observed = loop {
+            let exited = match group_exited(&child) {
+                Ok(exited) => exited,
+                // Without an unreaped child the group ID is no longer ours.
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                    return Err(error.into())
+                }
+                Err(error) => break Err(error),
+            };
+            let pending = match mask.pending() {
+                Ok(signal) => signal,
+                Err(error) => break Err(error),
+            };
+            match super::driver_step(exited, pending.is_some()) {
+                // A proxy may have died while Lake still owns its inherited locks.
+                DriverStep::Reap => return Ok(exit_status(child.wait()?)),
+                DriverStep::Cancel => {
+                    let signal = pending.expect("pending driver signal");
+                    if let Err(error) = kill_process_group(Pid::from_child(&child), signal) {
+                        break Err(error.into());
+                    }
+                    // Even if the driver exits immediately, a proxy may still be
+                    // settling a nested group. Keep the stage and installation
+                    // guard through the grace period before stopping stragglers.
+                    std::thread::sleep(Duration::from_secs(1));
+                    break Ok(());
+                }
+                DriverStep::Wait => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(50));
+                }
+            }
+        };
+        let status = finish_group(&mut child)?;
+        observed?;
+        Ok(exit_status(status))
+    }
+
     fn launch(
         root: &Path,
         exe: &Path,
@@ -596,6 +673,8 @@ mod native {
         let script = Path::new(script).canonicalize()?;
         require_file(&script)?;
         let dll = managed_reader(package)?;
+        // Restore pending signals only after the private stage and guard drop.
+        let mask = crate::child_group::InterruptMask::block()?;
         let (cache, guard) = shared_guard(root)?;
         read_guard(&guard, true)?;
         let stage = tempfile::Builder::new().prefix(STAGE).tempdir_in(cache)?;
@@ -690,7 +769,9 @@ mod native {
                 std::iter::once(stage.path()).chain(path.iter().map(PathBuf::as_path)),
             )?,
         );
-        Ok(run_driver(&mut child, "Report worker", &guard))
+        let result = run_report(&mut child, &guard, &mask);
+        stage.close()?;
+        result
     }
 
     fn selected(

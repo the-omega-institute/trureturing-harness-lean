@@ -176,6 +176,11 @@ fn check(root: &Path, input: &str, raw: &str, mode: &str, code: i32, expected: &
         assert_eq!(result.stdout, b"reader progress\n");
         if mode == "unpaired" {
             assert_eq!(err, "reader diagnostic\ncurrent portable source requires a paired measurement response\n");
+        } else if mode == "duplicate" {
+            assert!(
+                err.starts_with("reader diagnostic\n") && err.contains("duplicate JSON field"),
+                "{err}"
+            );
         } else if code == 1 {
             assert!(
                 err.starts_with("reader diagnostic\n") && err.lines().count() > 1,
@@ -288,6 +293,31 @@ fn main() {
             check(&root, batch, &reply, "unpaired", 1, "prior");
         }
     }
+    // The ledger must see the original meaning of each object. A normal
+    // JSON map would discard the first value before the ledger reads it.
+    for fields in [
+        r#""strictEligible":true,"strictEligible":false"#,
+        r#""strictEligible":false,"strictEligible":true"#,
+        r#""strictEligible":null,"strict\u0045ligible":false"#,
+        r#""strictEligible":true,"strictEligible":true"#,
+        r#""strictEligible":true,"module":"D5.C""#,
+        r#""strictEligible":true,"declarations":[{"kind":"def","k\u0069nd":"theorem"}]"#,
+    ] {
+        let reply = format!(
+            r#"[{},{},{{"module":"D5.C",{fields}}}]"#,
+            valid[0], valid[1]
+        );
+        check(&root, batch, &reply, "duplicate", 1, "prior");
+    }
+    for malformed in ["\u{feff}[]", "[] []", "{}", "[true]"] {
+        check(&root, input, malformed, "malformed", 1, "prior");
+    }
+    let distinct = concat!(
+        r#"[{"module":"D5.A","strictEligible":true,"declarations":["#,
+        r#"{"nameKey":"A","value":-1},{"nameKey":"B","value":2.5}]}]"#,
+        "\n"
+    );
+    check(&root, input, distinct, "retry", 0, distinct);
     let reply = format!("[{}]\n", valid.join(","));
     check(&root, batch, &reply, "paired", 0, &reply);
     for count in [1, 16] {

@@ -4,6 +4,8 @@ mod observation;
 mod policy;
 mod slots;
 mod supervisor;
+#[path = "../../shared/unique_json.rs"]
+mod unique_json;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
     use crate::policy::{batch_end, module_segment};
@@ -321,8 +323,13 @@ mod refresh {
                     .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8,
             ));
         }
-        let modules: Vec<serde_json::Map<String, Value>> =
-            serde_json::from_reader(fs::File::open(&measured)?)?;
+        // Reject duplicates during decoding. A map would otherwise silently
+        // replace a field before either the pairing check or the ledger sees it.
+        let crate::unique_json::Unique(Value::Array(modules)) =
+            serde_json::from_reader(fs::File::open(&measured)?)?
+        else {
+            return Err(io::Error::other("expected a frozen measurement array"));
+        };
         // Only the paired reader can establish ineligibility. An official
         // Inspector row on its own has no answer, even on a clean checkout.
         let eligibility: Vec<_> = modules

@@ -228,11 +228,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         &["report-worker-owner", "report-verify-worker"],
     );
     bind("WAVE", r.wave, &["report-wave"]);
-    bind(
-        "READY_WAVE",
-        r.coordinator,
-        &["report-ready-wave", "report-group-reads"],
-    );
+    bind("READY_WAVE", r.coordinator, &["report-prepare-wave"]);
     bind("ASSIGNED_FACTS", r.assigned, &["report-assigned-facts"]);
     bind("COMPOSER", r.composer, &["report-compose-facts"]);
 

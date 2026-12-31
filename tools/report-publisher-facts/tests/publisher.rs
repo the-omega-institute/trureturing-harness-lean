@@ -7,6 +7,8 @@ mod deployment;
 mod dispatch;
 #[path = "publisher/handoff.rs"]
 mod handoff;
+#[path = "publisher/owner_layout.rs"]
+mod owner_layout;
 #[path = "publisher/poll.rs"]
 mod poll;
 #[path = "publisher/units.rs"]
@@ -221,6 +223,7 @@ mod cases {
             "report-workers",
             "report-assignment-name",
             "report-dispatch-batch",
+            "report-owner-layout",
             "report-poll-workers",
             "report-plan-job",
             "report-plan-source",
@@ -580,7 +583,7 @@ mod cases {
         let cases = [
             (
                 "coordinate",
-                format!("report-unit-row report-lanes report-owner-lanes {facts} report-dispatch \
+                format!("report-unit-row report-lanes report-owner-layout report-owner-lanes {facts} report-dispatch \
                          report-workers report-assignment-name report-dispatch-batch report-poll-workers \
                          report-phase report-plan-job report-plan-source report-session report-writer report-plan-artifact \
                          report-prepare-wave report-merge-catalog report-select-units"),
@@ -602,7 +605,7 @@ mod cases {
             ),
             (
                 "publish",
-                format!("report-unit-row report-unit-writes report-lanes {facts} report-worker-owner \
+                format!("report-unit-row report-unit-writes report-lanes report-owner-layout {facts} report-worker-owner \
                          report-verify-worker report-wave report-compose-facts report-select-units"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
@@ -631,7 +634,7 @@ mod cases {
             ),
             (
                 "backfill",
-                format!("report-unit-row report-backfill-units report-lanes report-owner-lanes {facts} \
+                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-owner-lanes {facts} \
                          report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, false], [true, true]),
@@ -2165,6 +2168,7 @@ mod cases {
         super::deployment::check(root, &install.join(NAME));
         super::dispatch::check(root, &install);
         super::handoff::check(root, &install);
+        super::owner_layout::installed(&install);
         super::poll::check(root, &install);
         inherited_facts(&install);
         prepare_wave(&install);

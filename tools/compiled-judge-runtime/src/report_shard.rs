@@ -293,19 +293,22 @@ mod native {
         if !stat.is_file() || stat.len() != length {
             return Err("invalid report address".into());
         }
-        snapshot_reader(source, length, digest, fingerprint)
+        let mut data = tempfile::tempfile()?;
+        check_archive(source, &mut data, length, digest, fingerprint)?;
+        data.rewind()?;
+        Ok(data)
     }
 
-    pub(crate) fn snapshot_reader(
+    pub(crate) fn check_archive(
         mut source: impl Read,
+        mut data: impl Write,
         length: u64,
         digest: &str,
         fingerprint: &str,
-    ) -> Result<File> {
+    ) -> Result<()> {
         if length < 75 || !policy::report_digest(digest.as_bytes()) {
             return Err("invalid report address".into());
         }
-        let mut data = tempfile::tempfile()?;
         let mut header = [0; 75];
         source.read_exact(&mut header)?;
         if !policy::report_header(&header, fingerprint.as_bytes()) {
@@ -326,8 +329,7 @@ mod native {
         if source.read(&mut buf)? != 0 || format!("{:x}", hash.finalize()) != digest {
             return Err("wrong report length or digest".into());
         }
-        data.rewind()?;
-        Ok(data)
+        Ok(())
     }
 
     fn member_paths(name: &str) -> super::MemberPaths<String> {

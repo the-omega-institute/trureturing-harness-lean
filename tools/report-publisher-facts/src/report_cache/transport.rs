@@ -104,21 +104,23 @@ impl From<io::Error> for Failure {
 }
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 
-// A download starts at the beginning of its reserved range. A retry or
-// fallback rewrites that range, never any previously verified suffix.
+// The caller supplies a private anonymous file. A cache retry or Release
+// fallback must start from an empty file, including after a short write.
 pub(super) fn write_verified(
     mut file: &std::fs::File,
     write: impl FnOnce(&mut &std::fs::File) -> Result<()>,
 ) -> Result<()> {
-    use std::io::{Seek, SeekFrom};
-    let start = file.stream_position()?;
-    let length = file.metadata()?.len();
+    use std::io::Seek;
+    if file.metadata()?.len() != 0 {
+        return Err(Failure::invalid("nonempty download destination"));
+    }
+    file.rewind()?;
     match write(&mut file) {
         Ok(()) => Ok(()),
         Err(error) => {
-            file.set_len(length)
-                .and_then(|_| file.seek(SeekFrom::Start(start)))
-                .map_err(|_| Failure::invalid("failed to discard incomplete download"))?;
+            // A failed truncation leaves a nonempty file. The guard above
+            // will refuse any retry or fallback without masking this error.
+            let _ = file.set_len(0);
             Err(error)
         }
     }
@@ -661,38 +663,26 @@ mod tests {
     }
 
     #[test]
-    fn failed_cache_fill_restarts_before_the_retained_shard() {
-        use std::io::{Seek, SeekFrom, Write};
-        let mut file = tempfile::tempfile().unwrap();
-        file.seek(SeekFrom::Start(4)).unwrap();
-        {
-            let mut out = &file;
-            write_verified(out, |f| {
-                f.write_all(b"first")?;
-                Ok(())
-            })
-            .unwrap();
-            out.rewind().unwrap();
-            assert!(write_verified(out, |f| {
-                f.write_all(b"xx")?;
-                Err(Failure::interrupted())
-            })
-            .is_err());
-            assert_eq!(out.stream_position().unwrap(), 0);
-            write_verified(out, |f| {
-                f.write_all(b"next")?;
-                Ok(())
-            })
-            .unwrap();
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"first");
-        file.set_len(4).unwrap();
-        file.rewind().unwrap();
-        bytes.clear();
-        file.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, b"next");
+    fn retry_rewinds_an_empty_download_and_never_truncates_a_completed_one() {
+        use std::io::{Seek, Write};
+        let mut dest = tempfile::tempfile().unwrap();
+        let error = write_verified(&dest, |out| {
+            out.write_all(b"partial")?;
+            Err(Failure::interrupted())
+        })
+        .unwrap_err();
+        assert!(error.interrupted);
+        assert_eq!(dest.metadata().unwrap().len(), 0);
+        write_verified(&dest, |out| {
+            out.write_all(b"retry")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(write_verified(&dest, |_| panic!("overwrite")).is_err());
+        dest.rewind().unwrap();
+        let mut data = Vec::new();
+        dest.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"retry");
     }
 
     #[test]

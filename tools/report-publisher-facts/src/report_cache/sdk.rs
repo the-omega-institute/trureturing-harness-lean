@@ -478,9 +478,7 @@ mod tests {
                 calls: Mutex::default(),
             };
             let len = data.len() as u64;
-            fs::write(&path, b"prior").unwrap();
-            let mut spool = fs::File::options().write(true).open(&path).unwrap();
-            std::io::Seek::seek(&mut spool, io::SeekFrom::End(0)).unwrap();
+            let spool = fs::File::create(&path).unwrap();
             let read = |s: &Modules| module(s, true, codec, key, &sha, len, &spool);
             assert!(!module(&service, false, codec, key, &sha, len, &spool).unwrap());
             for bad in ["", "a,b", "key\r", "key\n", &"\u{10000}".repeat(257)] {
@@ -497,21 +495,18 @@ mod tests {
             service.reply["matched_key"] = json!(key);
             let byte = service.bytes.pop().unwrap();
             assert!(read(&service).is_err());
-            assert_eq!(fs::read(&path).unwrap(), b"prior");
+            assert!(fs::read(&path).unwrap().is_empty());
             service.bytes.push(byte);
             let mut altered = data.to_vec();
             altered[0] ^= 1;
             let original = std::mem::replace(&mut service.bytes, encode(&altered));
             let err = read(&service).unwrap_err();
             assert!(err.corrupt);
-            assert_eq!(fs::read(&path).unwrap(), b"prior");
+            assert!(fs::read(&path).unwrap().is_empty());
             service.bytes = original;
             *service.retry.get_mut() = true;
             assert!(read(&service).unwrap());
-            assert_eq!(
-                fs::read(&path).unwrap(),
-                [b"prior".as_slice(), data].concat()
-            );
+            assert_eq!(fs::read(&path).unwrap(), data);
             assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
             assert_eq!(
                 *service.calls.get_mut().unwrap(),

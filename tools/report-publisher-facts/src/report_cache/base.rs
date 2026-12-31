@@ -281,19 +281,13 @@ mod native {
             Ok(())
         }
 
-        fn cached(&self, key: &str, sha: &str, size: u64, mut dest: &fs::File) -> Result<bool> {
+        fn cached(&self, key: &str, sha: &str, size: u64, dest: &fs::File) -> Result<bool> {
             let Some(codec) = self.codec else {
                 return Ok(false);
             };
-            let offset = dest.stream_position()?;
-            let length = dest.metadata()?.len();
             match sdk::module(&self.http, true, codec, key, sha, size, dest) {
                 Ok(hit) => Ok(hit),
                 Err(error) => {
-                    // Do not start a fallback at a partially advanced cursor.
-                    if dest.metadata()?.len() != length || dest.stream_position()? != offset {
-                        return Err(error.into());
-                    }
                     eprintln!("Actions module cache unavailable: {error}");
                     Ok(false)
                 }

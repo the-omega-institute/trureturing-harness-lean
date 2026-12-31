@@ -412,7 +412,6 @@ mod tests {
         let path = root.path().join("payload");
         let dest = File::create_new(&path).unwrap();
         let sha = format!("{:x}", Sha256::digest(b"123456"));
-        (&dest).write_all(b"prior").unwrap();
         for (case, attempts) in [
             ("short", 5),
             ("long", 1),
@@ -468,7 +467,7 @@ mod tests {
             assert!(res.is_err(), "{case}");
             assert_eq!(calls, attempts, "{case}");
             assert_eq!(delays, [1, 2, 4, 8][..attempts - 1]);
-            assert_eq!(fs::read(&path).unwrap(), b"prior");
+            assert!(fs::read(&path).unwrap().is_empty());
             assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
         }
     }

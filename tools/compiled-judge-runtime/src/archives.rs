@@ -1021,7 +1021,15 @@ mod native {
         }
     }
 
-    fn worker_owner(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn report_phase_prefix(phase: &str) -> String {
+        format!("report-work-{phase}-")
+    }
+
+    pub(crate) fn report_assignment_prefix(phase: &str, attempt: u64, batch: u64) -> String {
+        format!("{}{attempt}-{batch}", report_phase_prefix(phase))
+    }
+
+    pub(crate) fn worker_owner(request: Value) -> Result<Value, Box<dyn Error>> {
         const REPO: &str = "the-omega-institute/trureturing";
         type Job = (String, u64, u64, String, Option<i64>);
         type Batch = (String, Option<String>, bool, u64, String, String, i64);
@@ -1078,7 +1086,7 @@ mod native {
         };
         if !super::report_assignment(
             owner == run && sha == head,
-            prefix == format!("report-work-{phase}-{attempt}-{batch}"),
+            prefix == report_assignment_prefix(&phase, attempt, batch),
             annotation.is_none() || annotation == source,
             expired,
             digest

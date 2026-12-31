@@ -3,6 +3,8 @@
 mod catalog;
 #[path = "publisher/deployment.rs"]
 mod deployment;
+#[path = "publisher/dispatch.rs"]
+mod dispatch;
 #[path = "publisher/units.rs"]
 mod units;
 #[cfg(verus_keep_ghost)]
@@ -40,7 +42,7 @@ mod cases {
     use std::process::{Child, Command, Output, Stdio};
     use zip::{write::SimpleFileOptions, ZipWriter};
 
-    const NAME: &str = "trureturing-compiled-judge-runtime";
+    pub(super) const NAME: &str = "trureturing-compiled-judge-runtime";
     const READER: &str = "tools/scripts/worktree/ModuleArtifactHashes.lean";
     const BINARY: &str = env!("CARGO_BIN_EXE_trureturing-compiled-judge-runtime");
     const PACKAGE: &str = env!("CARGO_BIN_EXE_package-report-publisher");
@@ -202,12 +204,14 @@ mod cases {
             "report-projections",
             "report-dispatch",
             "report-workers",
+            "report-assignment-name",
             "report-plan-job",
             "report-plan-source",
             "report-session",
             "report-writer",
             "report-plan-artifact",
             "report-worker-owner",
+            "report-verify-worker",
             "report-wave",
             "report-ready-wave",
             "report-group-reads",
@@ -438,6 +442,8 @@ mod cases {
             vec![],
             vec!["--help", "extra"],
             vec!["report-archive-checks", "extra"],
+            vec!["report-assignment-name", "extra"],
+            vec!["report-verify-worker", "extra"],
         ] {
             let bad = Command::new(install.join(NAME))
                 .env_clear()
@@ -557,7 +563,7 @@ mod cases {
             (
                 "coordinate",
                 format!("report-unit-row report-lanes report-owner-lanes {facts} report-dispatch \
-                         report-workers report-phase report-plan-job report-plan-source report-session \
+                         report-workers report-assignment-name report-phase report-plan-job report-plan-source report-session \
                          report-writer report-plan-artifact report-ready-wave report-group-reads report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, true], [true, true]),
@@ -578,7 +584,7 @@ mod cases {
             (
                 "publish",
                 format!("report-unit-row report-unit-writes report-lanes {facts} report-worker-owner \
-                         report-wave report-compose-facts report-select-units"),
+                         report-verify-worker report-wave report-compose-facts report-select-units"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
                 false,
@@ -597,7 +603,7 @@ mod cases {
             (
                 "reuse",
                 format!("report-unit-row report-unit-writes {facts} report-worker-owner \
-                         report-assigned-facts report-compose-facts"),
+                         report-verify-worker report-assigned-facts report-compose-facts"),
                 "",
                 ([false, false], [true, true]),
                 false,
@@ -1751,6 +1757,9 @@ mod cases {
         let args: Vec<_> = env::args().collect();
         match Path::new(&args[0]).file_name().unwrap().to_str().unwrap() {
             "curl" => return super::deployment::curl(&args[1..]),
+            "gh" if env::var_os(super::dispatch::MOCK).is_some() => {
+                return super::dispatch::gh(&args[1..]);
+            }
             "gh" => return super::deployment::gh(&args[1..]),
             "lean" => return mock_lean(&args[1..]),
             "git" => return mock_git(&args[1..]),
@@ -1764,6 +1773,7 @@ mod cases {
         super::catalog::check(&install);
         super::units::check(&install);
         super::deployment::check(root, &install.join(NAME));
+        super::dispatch::check(root, &install);
         inherited_facts(&install);
         for name in ["lean", "git"] {
             symlink(env::current_exe().unwrap(), root.join(name)).unwrap();

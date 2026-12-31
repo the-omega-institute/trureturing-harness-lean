@@ -1207,8 +1207,11 @@ mod native {
     fn private_file(file: &fs::File, length: u64) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let stat = file.metadata()?;
-        if !stat.is_file() || stat.nlink() != 0 || stat.len() != length {
+        if !stat.is_file() || stat.nlink() != 0 {
             return Err("invalid private Report download".into());
+        }
+        if stat.len() != length {
+            return Err("shard length or checksum mismatch".into());
         }
         Ok(())
     }
@@ -1283,6 +1286,17 @@ mod native {
         let mut data = Vec::new();
         stdout.read_to_end(&mut data)?;
         Ok(data)
+    }
+
+    fn prerequisite_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        use crate::compiler_install::runtime::ArtifactError;
+        match error.downcast_ref::<ArtifactError>() {
+            Some(ArtifactError::UnsafeLink(path)) => {
+                format!("unsafe local compiler artifact: {path}").into()
+            }
+            Some(ArtifactError::Digest) => "shard length or checksum mismatch".into(),
+            None => error,
+        }
     }
 
     // The current compiler is paired before the first checkpoint lookup.
@@ -1469,7 +1483,7 @@ mod native {
                     Ok(())
                 },
             );
-            let result = result.and_then(|installed| {
+            let result = result.map_err(prerequisite_error).and_then(|installed| {
                 mask.check()?;
                 if installed.skipped
                     || installed.restored.len() + installed.conflicts.len() != request.members.len()
@@ -2000,6 +2014,22 @@ mod native {
         use std::cell::RefCell;
 
         #[test]
+        fn only_typed_installer_errors_get_report_diagnostics() {
+            use crate::compiler_install::runtime::ArtifactError;
+            let bad_link = ArtifactError::UnsafeLink("lib/lean/A.olean".into());
+            assert_eq!(
+                prerequisite_error(bad_link.into()).to_string(),
+                "unsafe local compiler artifact: lib/lean/A.olean"
+            );
+            assert_eq!(
+                prerequisite_error(ArtifactError::Digest.into()).to_string(),
+                "shard length or checksum mismatch"
+            );
+            let other = io::Error::other("compiler archive digest mismatch");
+            assert!(prerequisite_error(other.into()).is::<io::Error>());
+        }
+
+        #[test]
         fn only_bounded_multi_shard_plans_prefetch_and_keep_the_first_error() {
             const CAP: u64 = 1 << 30;
             for (items, allowed) in [
@@ -2133,7 +2163,12 @@ mod native {
             };
             assert!(downloaded(private(), len, &key, Some(&key)).is_err());
             assert!(downloaded(private(), len, &digest, Some(&"f".repeat(64))).is_err());
-            assert!(downloaded(private(), len - 1, &digest, Some(&key)).is_err());
+            assert_eq!(
+                downloaded(private(), len - 1, &digest, Some(&key))
+                    .unwrap_err()
+                    .to_string(),
+                "shard length or checksum mismatch"
+            );
             let file = private();
             let inode = file.metadata().unwrap().ino();
             let mut ready = downloaded(file, len, &digest, Some(&key)).unwrap();

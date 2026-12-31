@@ -692,6 +692,25 @@ pub(crate) mod runtime {
         Ok(())
     }
 
+    // The compiler command and the Report worker share this installer but
+    // present different diagnostics. Keep the evidence at the point of failure.
+    #[derive(Debug)]
+    pub(crate) enum ArtifactError {
+        UnsafeLink(String),
+        Digest,
+    }
+
+    impl std::fmt::Display for ArtifactError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(match self {
+                Self::UnsafeLink(_) => "unsafe local compiler link",
+                Self::Digest => "compiler archive digest mismatch",
+            })
+        }
+    }
+
+    impl std::error::Error for ArtifactError {}
+
     fn local_match(
         dest: &std::path::Path,
         stage: &std::path::Path,
@@ -720,7 +739,7 @@ pub(crate) mod runtime {
             other => other?,
         };
         match FileType::from_raw_mode(info.st_mode) {
-            FileType::Symlink => return Err("unsafe local compiler link".into()),
+            FileType::Symlink => return Err(ArtifactError::UnsafeLink(path.to_owned()).into()),
             FileType::RegularFile => (),
             _ => return Ok(Some(false)),
         }
@@ -985,7 +1004,7 @@ pub(crate) mod runtime {
         let size = row["bytes"].as_u64().ok_or("missing archive size")?;
         copy.rewind()?;
         if !verified_reader(&mut copy, size, field(row, "sha256")?)? {
-            return Err("compiler archive digest mismatch".into());
+            return Err(ArtifactError::Digest.into());
         }
         if let Some(fp) = archive_unit(row)? {
             copy.rewind()?;
@@ -1139,6 +1158,22 @@ pub(crate) mod runtime {
             )
         }
     }
+    #[test]
+    fn compiler_diagnostics_preserve_link_and_digest_failures() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::os::unix::fs::symlink("missing", root.path().join("A.olean"))?;
+        let err = local_match(root.path(), root.path(), "A.olean", false).unwrap_err();
+        assert_eq!(err.to_string(), "unsafe local compiler link");
+        assert!(
+            matches!(err.downcast_ref::<ArtifactError>(), Some(ArtifactError::UnsafeLink(path)) if path == "A.olean")
+        );
+        assert_eq!(
+            ArtifactError::Digest.to_string(),
+            "compiler archive digest mismatch"
+        );
+        Ok(())
+    }
+
     #[test]
     fn failed_observations_and_staging_preserve_the_first_error() {
         use std::cell::RefCell;

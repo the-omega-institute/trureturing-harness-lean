@@ -187,7 +187,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     bind(
         "LANES",
         r.lanes,
-        &["report-lanes", "report-owner-layout", "report-checkout"],
+        &[
+            "report-lanes",
+            "report-owner-layout",
+            "report-checkout",
+            "report-compiler-availability",
+        ],
     );
     bind(
         "OWNER_LANES",

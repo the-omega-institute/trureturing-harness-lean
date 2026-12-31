@@ -6,6 +6,7 @@ mod archives;
 #[path = "../../../compiler-cache/src/asset_policy.rs"]
 mod asset_policy;
 mod assignment;
+mod availability;
 mod bindings;
 mod cache;
 mod catalog;
@@ -59,6 +60,7 @@ mod observation;
 #[path = "../../../compiler-cache/src/observer_io.rs"]
 mod observer_io;
 mod owner_layout;
+mod paired;
 mod report_submit;
 mod session_control;
 mod session_reader;
@@ -108,6 +110,30 @@ mod wave;
 mod wave_inputs;
 
 #[cfg(not(verus_keep_ghost))]
+fn compiler_availability() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::Value;
+    use std::io::{self, Read, Write};
+    let mut input = Vec::new();
+    io::stdin().read_to_end(&mut input)?;
+    let Value::Array(request) = unique_json::decode(&input)? else {
+        return Err("expected a compiler availability request".into());
+    };
+    let Ok([operation, first, second, third, fourth, fifth]) = <[Value; 6]>::try_from(request)
+    else {
+        return Err("expected five compiler availability operands".into());
+    };
+    let result = match operation.as_str() {
+        Some("current") => availability::current(first, second, third, fourth, fifth)?,
+        Some("paired") => paired::paired(first, second, third, fourth, fifth)?,
+        _ => return Err("unknown compiler availability operation".into()),
+    };
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &result)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
     use std::env;
     use std::os::unix::ffi::OsStrExt;
@@ -141,6 +167,10 @@ fn main() -> std::process::ExitCode {
         ),
         (b"report-dispatch-batch", Entry::Run(handoff::run)),
         (b"report-checkout", Entry::Run(checkout_request::run)),
+        (
+            b"report-compiler-availability",
+            Entry::Run(compiler_availability),
+        ),
         (b"report-compiler-session", Entry::Run(session_control::run)),
         (b"report-owner-layout", Entry::Run(owner_layout::run)),
         (b"report-ensure-owners", Entry::Run(owner_layout::publish)),

@@ -72,6 +72,9 @@ struct Catalog {
 
 impl Catalog {
     fn decode(mut body: Vec<u8>, mathlib: &str, source: Option<&str>, hit: &Value) -> Result<Self> {
+        if !policy::starts_object(&body) {
+            return Err("Invalid Report catalog payload".into());
+        }
         let header: Header =
             serde_json::from_slice(&body).map_err(|_| "Invalid Report catalog payload")?;
         if !policy::accept_catalog(
@@ -502,6 +505,34 @@ mod tests {
         good["object"]["sha"] = json!(OLD);
         good["ref"] = json!("refs/heads/dev");
         assert!(check(&good).is_err());
+    }
+
+    #[test]
+    fn a_digest_bound_array_cannot_stand_in_for_a_catalog() {
+        let remote = Service::default();
+        let id = identity(MATHLIB, Some(MODERN));
+        let content = json!([SCHEMA, MATHLIB, MODERN]).to_string();
+        remote.seed_catalog(&id, MODERN, content.into_bytes());
+        seed(&remote, &identity(MATHLIB, None), MODERN);
+        for strict in [false, true] {
+            let mut calls = 0;
+            let mut attempt = |args: &[String], _| {
+                calls += 1;
+                request::dispatch(&remote, args, publisher)?;
+                Ok(Outcome::Complete)
+            };
+            let mut reader = Reader {
+                mathlib: MATHLIB,
+                attempt: &mut attempt,
+                environment: &publisher,
+            };
+            let error = reader
+                .read(Some(MODERN), strict)
+                .err()
+                .expect("array must fail");
+            assert_eq!(error.to_string(), "Invalid Report catalog payload");
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]

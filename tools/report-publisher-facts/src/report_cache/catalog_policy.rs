@@ -2,6 +2,38 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// A positional array can deserialize into a named struct. Require the
+// object token before handing the full document to the JSON parser.
+#[cfg_attr(verus_keep_ghost, verus_spec(i => ensures
+    i <= bytes.len(),
+    forall|j: int| 0 <= j < i ==> (#[trigger] bytes@[j] == 32 || bytes@[j] == 9 || bytes@[j] == 10 || bytes@[j] == 13),
+    i < bytes.len() ==> bytes@[i as int] != 32 && bytes@[i as int] != 9 && bytes@[i as int] != 10 && bytes@[i as int] != 13,
+))]
+fn first_token(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] bytes@[j] == 32 || bytes@[j] == 9 || bytes@[j] == 10 || bytes@[j] == 13),
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        if !matches!(bytes[i], 32 | 9 | 10 | 13) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> exists|i: int| 0 <= i < bytes.len() && #[trigger] bytes@[i] == 123 &&
+        forall|j: int| 0 <= j < i ==> (#[trigger] bytes@[j] == 32 || bytes@[j] == 9 || bytes@[j] == 10 || bytes@[j] == 13),
+))]
+pub(super) fn starts_object(bytes: &[u8]) -> bool {
+    let i = first_token(bytes);
+    i < bytes.len() && bytes[i] == 123
+}
+
 // A hit ends the search before validation. A bad payload must fail at that key.
 #[cfg_attr(verus_keep_ghost, verus_spec(probe => ensures
     probe <==> !has_source || !specific_hit,
@@ -62,6 +94,15 @@ pub(super) fn marker_missing(status: Option<bool>, diagnostic: bool) -> bool {
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_json_whitespace_may_precede_an_object() {
+        assert!(starts_object(b" \t\n\r{}"));
+        assert!(!starts_object(b"\x0c{}"));
+        assert!(!starts_object(b"  [ {} ]"));
+        assert!(!starts_object(b" "));
+        assert!(!starts_object(b""));
+    }
 
     #[test]
     fn specific_hit_stops_lookup_even_if_validation_fails() {

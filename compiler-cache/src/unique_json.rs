@@ -3,7 +3,11 @@
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use std::{borrow::Cow, collections::BTreeMap, fmt};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // Require unique decoded names at every depth, including unconsumed extensions.
@@ -11,11 +15,14 @@ struct Unique(Value);
 
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
-        decoder.deserialize_any(Reader).map(Self)
+        decoder.deserialize_any(Reader::default()).map(Self)
     }
 }
 
-struct Reader;
+#[derive(Default)]
+struct Reader {
+    ordered_field: Option<&'static str>,
+}
 
 impl<'de> Visitor<'de> for Reader {
     type Value = Value;
@@ -30,7 +37,17 @@ impl<'de> Visitor<'de> for Reader {
             if object.contains_key(&key) {
                 return Err(de::Error::custom(format!("{key}: duplicate JSON field")));
             }
-            object.insert(key, map.next_value::<Unique>()?.0);
+            let value = if self.ordered_field.is_some_and(|field| field == key) {
+                map.next_value::<Ordered>()?.0
+            } else {
+                map.next_value::<Unique>()?.0
+            };
+            object.insert(key, value);
+        }
+        if let Some(field) = self.ordered_field {
+            if !object.contains_key(field) {
+                return Err(de::Error::missing_field(field));
+            }
         }
         Ok(Value::Object(object))
     }
@@ -63,12 +80,64 @@ impl<'de> Visitor<'de> for Reader {
     }
 }
 
+struct Ordered(Value);
+
+impl<'de> Deserialize<'de> for Ordered {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        struct Pairs;
+
+        impl<'de> Visitor<'de> for Pairs {
+            type Value = Ordered;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object with unique keys")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut seen = BTreeSet::new();
+                let mut pairs = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("{key}: duplicate JSON field")));
+                    }
+                    let value = map.next_value::<Unique>()?.0;
+                    pairs.push(Value::Array(vec![Value::String(key), value]));
+                }
+                Ok(Ordered(Value::Array(pairs)))
+            }
+        }
+
+        decoder.deserialize_map(Pairs)
+    }
+}
+
 // json.loads(bytes) also recognizes UTF-16/32 from a BOM or the first JSON
 // character. The caller hashes and measures the wire bytes before decoding.
 // Both decoders retain serde_json's default recursion guard. Including the
 // root, the 128th nested object or array is rejected even in unused fields.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Value> {
-    Ok(serde_json::from_slice::<Unique>(&json_bytes(bytes)?)?.0)
+    decode_with_order(bytes, None)
+}
+
+/// Decode JSON with unique keys and optionally read a required top-level
+/// object field as ordered key-value pairs.
+pub(crate) fn decode_with_order(
+    bytes: &[u8],
+    ordered_field: Option<&'static str>,
+) -> Result<Value> {
+    let data = json_bytes(bytes)?;
+    let Some(field) = ordered_field else {
+        return Ok(serde_json::from_slice::<Unique>(&data)?.0);
+    };
+    let mut decoder = serde_json::Deserializer::from_slice(&data);
+    let value = decoder.deserialize_map(Reader {
+        ordered_field: Some(field),
+    })?;
+    decoder.end()?;
+    Ok(value)
 }
 
 fn json_bytes(bytes: &[u8]) -> Result<Cow<'_, [u8]>> {

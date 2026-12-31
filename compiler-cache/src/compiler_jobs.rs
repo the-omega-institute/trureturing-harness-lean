@@ -103,10 +103,10 @@ pub(crate) mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     #[derive(Deserialize)]
-    struct Dispatch {
-        workflow_id: u64,
-        repo: String,
-        title: String,
+    pub(crate) struct Dispatch {
+        pub(crate) workflow_id: u64,
+        pub(crate) repo: String,
+        pub(crate) title: String,
     }
 
     impl Dispatch {
@@ -144,15 +144,21 @@ pub(crate) mod runtime {
         jobs: Option<Vec<Value>>,
     }
 
-    fn results(dispatch: &Dispatch, poll: Poll) -> Result<Value> {
-        let Poll {
-            identifier,
-            matrix,
-            batches,
-            row,
-            exact,
-            jobs,
-        } = poll;
+    pub(crate) enum PollStep {
+        Run,
+        Jobs,
+        Outcomes(Vec<(u64, String)>),
+    }
+
+    pub(crate) fn results(
+        dispatch: &Dispatch,
+        identifier: u64,
+        matrix: bool,
+        batches: &[u64],
+        row: &Value,
+        exact: bool,
+        jobs: Option<&[Value]>,
+    ) -> Result<PollStep> {
         let distinct = batches.iter().collect::<BTreeSet<_>>();
         if identifier == 0
             || batches.is_empty()
@@ -165,32 +171,35 @@ pub(crate) mod runtime {
         }
         let terminal = row["status"] == "completed";
         if !matrix && !terminal && !row.is_null() {
-            return Ok(json!({"results":[]}));
+            return Ok(PollStep::Outcomes(Vec::new()));
         }
-        let matched = dispatch.matches(&row);
+        let matched = dispatch.matches(row);
         if !matched && !exact {
-            return Ok(json!({"fetch":"run"}));
+            return Ok(PollStep::Run);
         }
         if !belongs(
             identifier,
             row["id"].as_u64().unwrap_or(0),
-            !matrix || first(&row),
+            !matrix || first(row),
             true,
         ) || (!matched && terminal)
         {
             return Err(format!("untrusted compiler workflow run {identifier}").into());
         }
         if !matched || (!terminal && row["status"] != "in_progress") {
-            return Ok(json!({"results":[]}));
+            return Ok(PollStep::Outcomes(Vec::new()));
         }
         if !matrix {
-            return Ok(json!({"results":[[batches[0],conclusion(&row)?]]}));
+            return Ok(PollStep::Outcomes(vec![(
+                batches[0],
+                conclusion(row)?.to_owned(),
+            )]));
         }
         let Some(jobs) = jobs else {
-            return Ok(json!({"fetch":"jobs"}));
+            return Ok(PollStep::Jobs);
         };
         let mut indexed = BTreeMap::new();
-        for job in &jobs {
+        for job in jobs {
             let name = job["name"].as_str().ok_or("missing job name")?;
             if !name.starts_with("compiler batch ") {
                 continue;
@@ -208,7 +217,7 @@ pub(crate) mod runtime {
             }
         }
         let mut outcomes = Vec::new();
-        for batch in batches {
+        for &batch in batches {
             let name = format!("compiler batch {batch}");
             let completed = indexed
                 .get(name.as_str())
@@ -216,32 +225,61 @@ pub(crate) mod runtime {
             if resolved(completed.is_some(), terminal) {
                 let status = match completed {
                     Some(job) => conclusion(job)?.to_owned(),
-                    None => format!("missing completed job in {} matrix", conclusion(&row)?),
+                    None => format!("missing completed job in {} matrix", conclusion(row)?),
                 };
                 outcomes.push((batch, status));
             }
         }
-        Ok(json!({"results":outcomes}))
+        Ok(PollStep::Outcomes(outcomes))
     }
 
-    fn resolve(dispatch: &Dispatch, observed: u64, ids: &[u64]) -> Result<Value> {
-        if observed > 5 || (observed == 0 && !ids.is_empty()) {
+    pub(crate) enum Resolution {
+        Observe { delay: u64, poll: u64 },
+        Identified(u64),
+        Missing(String),
+    }
+
+    pub(crate) fn resolve(
+        dispatch: &Dispatch,
+        observed: u64,
+        rows: &[Value],
+    ) -> Result<Resolution> {
+        let ids: Vec<_> = rows
+            .iter()
+            .filter(|row| dispatch.matches(row))
+            .map(|row| {
+                row["id"]
+                    .as_u64()
+                    .filter(|&id| id > 0)
+                    .ok_or("missing compiler run id")
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        if observed == 0 && !rows.is_empty() {
+            return Err("unexpected initial compiler listing".into());
+        }
+        if observed > 5 {
             return Err("invalid compiler run observation".into());
         }
         // An uncertain POST can only be followed by reads. Never choose the first
         // of several matching rows, even if two pages report the same identifier.
         let delay = lookup_delay(observed, ids.len());
         if delay != 0 {
-            return Ok(json!({"delay":delay, "poll":observed+1}));
+            return Ok(Resolution::Observe {
+                delay,
+                poll: observed + 1,
+            });
         }
         let id = ids.first().copied().unwrap_or(0);
         if confirmed_child(observed, ids.len(), id) {
-            return Ok(json!({"identifier":id}));
+            return Ok(Resolution::Identified(id));
         }
         if !ids.is_empty() {
             return Err(format!("multiple workflow runs match dispatch {}", dispatch.title).into());
         }
-        Ok(json!({"error":format!("cannot identify the child run for {}",dispatch.title)}))
+        Ok(Resolution::Missing(format!(
+            "cannot identify the child run for {}",
+            dispatch.title
+        )))
     }
 
     fn execute(path: &OsStr, command: &OsStr) -> Result<Value> {
@@ -252,25 +290,31 @@ pub(crate) mod runtime {
         }
         if command == "resolve-compiler-dispatch" {
             let rows = request["rows"].as_array().ok_or("missing compiler runs")?;
-            let ids: Vec<_> = rows
-                .iter()
-                .filter(|row| dispatch.matches(row))
-                .map(|row| {
-                    row["id"]
-                        .as_u64()
-                        .filter(|&id| id > 0)
-                        .ok_or("missing compiler run id")
-                })
-                .collect::<std::result::Result<_, _>>()?;
             let observed = request["poll"]
                 .as_u64()
                 .ok_or("missing compiler poll number")?;
-            if observed == 0 && !rows.is_empty() {
-                return Err("unexpected initial compiler listing".into());
-            }
-            resolve(&dispatch, observed, &ids)
+            Ok(match resolve(&dispatch, observed, rows)? {
+                Resolution::Observe { delay, poll } => json!({"delay":delay,"poll":poll}),
+                Resolution::Identified(id) => json!({"identifier":id}),
+                Resolution::Missing(error) => json!({"error":error}),
+            })
         } else {
-            results(&dispatch, serde_json::from_value(request)?)
+            let poll: Poll = serde_json::from_value(request)?;
+            Ok(
+                match results(
+                    &dispatch,
+                    poll.identifier,
+                    poll.matrix,
+                    &poll.batches,
+                    &poll.row,
+                    poll.exact,
+                    poll.jobs.as_deref(),
+                )? {
+                    PollStep::Run => json!({"fetch":"run"}),
+                    PollStep::Jobs => json!({"fetch":"jobs"}),
+                    PollStep::Outcomes(outcomes) => json!({"results":outcomes}),
+                },
+            )
         }
     }
 
@@ -318,43 +362,58 @@ pub(crate) mod runtime {
         Ok(serde_json::from_reader(member.verifying_reader(reader))?)
     }
 
-    fn artifact(path: &OsStr, archive: Option<&OsStr>) -> Result<Value> {
-        let request: ArtifactRequest = serde_json::from_slice(&fs::read(path)?)?;
-        let name = format!("compiler-result-{}-{}", request.attempt, request.batch);
-        let mut matches = request.artifacts.iter().filter(|row| row["name"] == name);
+    pub(crate) struct Artifact<'a> {
+        pub(crate) id: u64,
+        digest: Option<&'a str>,
+    }
+
+    impl Artifact<'_> {
+        pub(crate) fn read(&self, raw: &[u8]) -> Result<Value> {
+            read_archive(raw, self.digest.ok_or("missing child result digest")?)
+        }
+    }
+
+    pub(crate) fn artifact_name(attempt: u64, batch: u64) -> String {
+        format!("compiler-result-{attempt}-{batch}")
+    }
+
+    pub(crate) fn find_artifact<'a>(
+        identifier: u64,
+        name: &str,
+        artifacts: &'a [Value],
+    ) -> Result<Option<Artifact<'a>>> {
+        let mut matches = artifacts.iter().filter(|row| row["name"] == name);
         let Some(row) = matches.next() else {
-            // Absence is retryable only while listing the child's artifacts.
-            return if archive.is_none() {
-                Ok(Value::Null)
-            } else {
-                Err("missing child result artifact".into())
-            };
+            return Ok(None);
         };
         let id = row["id"].as_u64().unwrap_or(0);
         let owner = row
             .get("workflow_run")
-            .map_or(request.identifier, |run| run["id"].as_u64().unwrap_or(0));
+            .map_or(identifier, |run| run["id"].as_u64().unwrap_or(0));
         if !result_artifact(
             matches.next().is_none(),
             row["expired"] == false,
             id,
-            request.identifier,
+            identifier,
             owner,
         ) {
-            return Err(format!(
-                "child {} has no unique live result artifact",
-                request.identifier
-            )
-            .into());
+            return Err(format!("child {identifier} has no unique live result artifact").into());
         }
+        Ok(Some(Artifact {
+            id,
+            digest: row["digest"].as_str(),
+        }))
+    }
+
+    fn artifact(path: &OsStr, archive: Option<&OsStr>) -> Result<Value> {
+        let request: ArtifactRequest = serde_json::from_slice(&fs::read(path)?)?;
+        let name = artifact_name(request.attempt, request.batch);
+        let selected = find_artifact(request.identifier, &name, &request.artifacts)?;
         match archive {
-            None => Ok(json!(id)),
-            Some(zip) => read_archive(
-                &fs::read(zip)?,
-                row["digest"]
-                    .as_str()
-                    .ok_or("missing child result digest")?,
-            ),
+            None => Ok(json!(selected.map(|artifact| artifact.id))),
+            Some(zip) => selected
+                .ok_or("missing child result artifact")?
+                .read(&fs::read(zip)?),
         }
     }
 

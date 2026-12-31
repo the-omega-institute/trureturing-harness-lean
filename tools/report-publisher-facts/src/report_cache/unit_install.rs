@@ -23,6 +23,66 @@ impl std::fmt::Display for Cancelled {
 }
 impl std::error::Error for Cancelled {}
 
+// A bind mount may have the same device number but still reject hard links.
+#[cfg(target_os = "linux")]
+fn mount_id(path: &Path) -> Option<u64> {
+    use rustix::fs::{statx, AtFlags, StatxFlags, CWD};
+    let fields = StatxFlags::MNT_ID;
+    let info = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, fields).ok()?;
+    (info.stx_mask & fields.bits() != 0).then_some(info.stx_mnt_id)
+}
+
+// A controller-owned directory outlives a terminated reader. Standalone
+// callers still stage directly beside the build for same-device hard links.
+fn staging_parent<'a>(lake: &'a Path, scratch: &'a Path) -> &'a Path {
+    staging_parent_with(
+        lake,
+        scratch,
+        #[cfg(target_os = "linux")]
+        mount_id,
+    )
+}
+
+fn staging_parent_with<'a>(
+    lake: &'a Path,
+    scratch: &'a Path,
+    #[cfg(target_os = "linux")] mount_id: impl Fn(&Path) -> Option<u64>,
+) -> &'a Path {
+    use std::os::unix::fs::MetadataExt;
+    let Some(name) = scratch.file_name() else {
+        return lake;
+    };
+    let direct = lake.is_absolute()
+        && lake.join(name).as_os_str() == scratch.as_os_str()
+        && lake
+            .canonicalize()
+            .is_ok_and(|path| path.as_os_str() == lake.as_os_str());
+    let named = scratch.to_str().is_some()
+        && name
+            .as_encoded_bytes()
+            .strip_prefix(b"report-unit-session-")
+            .is_some_and(|suffix| !suffix.is_empty());
+    if !direct || !named {
+        return lake;
+    }
+    let (Ok(session), Ok(parent)) = (fs::symlink_metadata(scratch), fs::symlink_metadata(lake))
+    else {
+        return lake;
+    };
+    let private = parent.is_dir()
+        && session.is_dir()
+        && session.mode() & 0o7777 == 0o700
+        && session.uid() == rustix::process::geteuid().as_raw();
+    let linkable = session.dev() == parent.dev();
+    #[cfg(target_os = "linux")]
+    let linkable = linkable && mount_id(lake).is_some_and(|id| mount_id(scratch) == Some(id));
+    if super::unit_owners::use_session(direct, named, private, linkable) {
+        scratch
+    } else {
+        lake
+    }
+}
+
 pub(super) struct Installer<'a> {
     root: &'a Path,
     modules: &'a Modules,
@@ -33,6 +93,8 @@ pub(super) struct Installer<'a> {
     // On cancellation the installer outlives the private downloads. Keep
     // the signal pending until those files and the reader have been reaped.
     cancelled: Option<report_shard::InstallMask>,
+
+    scratch: std::path::PathBuf,
 }
 
 impl<'a> Installer<'a> {
@@ -48,6 +110,7 @@ impl<'a> Installer<'a> {
             trusted,
             projections,
             reader: None,
+            scratch: std::env::temp_dir(),
             final_lane: false,
             cancelled: None,
         }
@@ -126,7 +189,7 @@ impl<'a> Installer<'a> {
         fs::create_dir_all(&lake)?;
         let temporary = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&lake)?;
+            .tempdir_in(staging_parent(&lake, &self.scratch))?;
         let stage = temporary.path().join("verified");
 
         // Verify the entire indexed unit, extracting only the requested reports.
@@ -532,6 +595,197 @@ mod tests {
                 assert_eq!(entry?.file_name(), "build", "{at} left its stage");
             }
         }
+        Ok(())
+    }
+
+    fn create_private_staging_dir(path: PathBuf) -> Result<PathBuf> {
+        fs::create_dir(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(path)
+    }
+
+    #[test]
+    fn install_stages_in_the_controller_session_and_cleans_failed_reads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let lake = create_private_staging_dir(root.join(".lake"))?;
+        let scratch = create_private_staging_dir(lake.join("report-unit-session-valid"))?;
+        let (path, unit, receipt) = shard(&root, &source_zip()?, false)?;
+        fs::write(root.join("A.lean"), "source")?;
+        let modules = Modules::from([("A".into(), ("A.lean".into(), Value::Null))]);
+        let mut installer = Installer::new(&root, &modules, false, false);
+        assert_eq!(installer.scratch, std::env::temp_dir());
+        installer.scratch = scratch.clone();
+        let mut seen = false;
+        let result = installer.install_with(
+            &path,
+            &unit,
+            &receipt,
+            &Names::from(["A".into()]),
+            |_, request, mask| {
+                assert!(mask.is_none());
+                let stage = Path::new(request[1].as_str().unwrap());
+                assert_eq!(stage.parent().unwrap().parent(), Some(scratch.as_path()));
+                assert!(stage.join("lean-inspector/modules/A.zip").is_file());
+                seen = true;
+                Err("failed hash exchange".into())
+            },
+        );
+        assert!(seen);
+        assert!(fs::read_dir(scratch)?.next().is_none());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "artifact differs from its Lake trace"
+        );
+        assert!(!root.join(".lake/build").exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_device_requires_the_same_known_mount() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lake = create_private_staging_dir(dir.path().canonicalize()?.join(".lake"))?;
+        let scratch = create_private_staging_dir(lake.join("report-unit-session-valid"))?;
+        for (parent, child) in [
+            (Some(8), Some(9)),
+            (Some(8), None),
+            (None, Some(9)),
+            (None, None),
+        ] {
+            let selected = staging_parent_with(&lake, &scratch, |path| {
+                if path == lake {
+                    parent
+                } else {
+                    assert_eq!(path, scratch);
+                    child
+                }
+            });
+            assert_eq!(selected, lake);
+        }
+        assert_eq!(staging_parent_with(&lake, &scratch, |_| Some(8)), scratch);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reject_non_utf8_session_paths_before_batch_encoding() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir()?;
+        let lake = create_private_staging_dir(dir.path().canonicalize()?.join(".lake"))?;
+        let name = std::ffi::OsStr::from_bytes(b"report-unit-session-\xff");
+        let scratch = create_private_staging_dir(lake.join(name))?;
+        assert_eq!(staging_parent(&lake, &scratch), lake);
+        Ok(())
+    }
+
+    #[test]
+    fn staging_parent_requires_an_exact_direct_session_child_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let lake = create_private_staging_dir(root.join(".lake"))?;
+        let name = "report-unit-session-valid";
+        create_private_staging_dir(lake.join(name))?;
+        create_private_staging_dir(lake.join("nested"))?;
+        let nested = create_private_staging_dir(lake.join("nested").join(name))?;
+        let other_lake = create_private_staging_dir(root.join(".lake-other"))?;
+        let outside = create_private_staging_dir(other_lake.join(name))?;
+        let bare_prefix = create_private_staging_dir(lake.join("report-unit-session-"))?;
+        let wrong_prefix = create_private_staging_dir(lake.join("other-report-unit-session-a"))?;
+        let mut duplicate_separator = lake.as_os_str().to_os_string();
+        duplicate_separator.push(format!("//{name}"));
+
+        for scratch in [
+            PathBuf::new(),
+            PathBuf::from(name),
+            lake.clone(),
+            nested,
+            outside,
+            bare_prefix,
+            wrong_prefix,
+            lake.join("report-unit-session-missing"),
+            lake.join(format!("./{name}")),
+            lake.join(format!("nested/../{name}")),
+            lake.join(format!("{name}/.")),
+            lake.join(format!("{name}/")),
+            PathBuf::from(duplicate_separator),
+        ] {
+            assert_eq!(
+                staging_parent(&lake, &scratch),
+                lake.as_path(),
+                "{scratch:?}"
+            );
+        }
+
+        for alias in [lake.join("."), lake.join("../.lake")] {
+            let scratch = alias.join(name);
+            assert_eq!(
+                staging_parent(&alias, &scratch).as_os_str(),
+                alias.as_os_str(),
+                "{scratch:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_parent_rejects_links_files_and_wrong_modes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let lake = create_private_staging_dir(root.join(".lake"))?;
+        let name = "report-unit-session-real";
+        let scratch = create_private_staging_dir(lake.join(name))?;
+
+        let link = lake.join("report-unit-session-link");
+        symlink(&scratch, &link)?;
+        assert_eq!(staging_parent(&lake, &link), lake.as_path());
+
+        let linked_lake = root.join("linked-lake");
+        symlink(&lake, &linked_lake)?;
+        assert_eq!(
+            staging_parent(&linked_lake, &linked_lake.join(name)),
+            linked_lake.as_path()
+        );
+
+        let file = lake.join("report-unit-session-file");
+        fs::write(&file, b"")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(staging_parent(&lake, &file), lake.as_path());
+
+        for mode in [0o500, 0o710, 0o701, 0o1700] {
+            fs::set_permissions(&scratch, fs::Permissions::from_mode(mode))?;
+            assert_eq!(
+                staging_parent(&lake, &scratch),
+                lake.as_path(),
+                "mode {mode:o}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_parent_keeps_concurrent_session_cleanup_isolated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lake = create_private_staging_dir(dir.path().canonicalize()?.join(".lake"))?;
+        let first = create_private_staging_dir(lake.join("report-unit-session-first"))?;
+        let second = create_private_staging_dir(lake.join("report-unit-session-second"))?;
+        let (first_stage, second_stage) = std::thread::scope(|scope| {
+            let first_stage = scope.spawn(|| tempfile::tempdir_in(staging_parent(&lake, &first)));
+            let second_stage = scope.spawn(|| tempfile::tempdir_in(staging_parent(&lake, &second)));
+            (first_stage.join().unwrap(), second_stage.join().unwrap())
+        });
+        let first_stage = first_stage?;
+        let second_stage = second_stage?;
+        assert_eq!(first_stage.path().parent(), Some(first.as_path()));
+        assert_eq!(second_stage.path().parent(), Some(second.as_path()));
+
+        // Simulate host cleanup when the first worker's TempDir destructor cannot run.
+        let first_stage = first_stage.keep();
+        fs::remove_dir_all(&first)?;
+        assert!(!first_stage.exists());
+        assert!(second_stage.path().is_dir());
+        assert_eq!(staging_parent(&lake, &first), lake.as_path());
+        assert_eq!(staging_parent(&lake, &second), second.as_path());
         Ok(())
     }
 }

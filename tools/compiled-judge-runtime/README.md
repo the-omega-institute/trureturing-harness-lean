@@ -81,6 +81,8 @@ Set `TRURETURING_RUNTIME_ISSUER` for each invocation. The packager accepts a sup
 
 The generic archive still contains 179 pinned source and license entries plus the launcher, manifest, provenance and managed distribution. The two Python capacity fixtures are absent. The Report restoration and frozen paths retain their separate inputs. Provision .NET 10 and Python for the entries that need them. The compiled judge itself uses the matching driver, Git, the Reg tools, Elan and the normal Lake dependencies.
 
+The Rust packager scans the entire staging tree before opening the archive. A missing directory, an unreadable directory or a failed entry lookup stops packaging. Empty directories contribute no members. Later read and write errors abort publication before the final hard link.
+
 Before publication the Rust packager reads each completed archive and checks that it contains exactly one regular launcher with mode `0755` and the expected bytes. The workflow treats the original restore and profile launchers as data. It packages twice on each platform and compares the archives byte for byte before running the runtime and activation tests. To run the activation controls locally against the two extracted archives, use the following command.
 
 ```sh

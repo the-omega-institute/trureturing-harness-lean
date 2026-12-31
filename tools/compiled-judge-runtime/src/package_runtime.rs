@@ -17,10 +17,17 @@ mod byte_match;
 use self::byte_match::same_bytes;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (regular && first && mode == (if launcher { 0o755u32 } else { 0o644u32 })),
+))]
+fn member_header(regular: bool, first: bool, mode: u32, launcher: bool) -> bool {
+    regular && first && mode == if launcher { 0o755 } else { 0o644 }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (regular && !seen && mode == 0o755u32 && actual@ == expected@),
 ))]
 fn launcher_matches(regular: bool, seen: bool, mode: u32, actual: &[u8], expected: &[u8]) -> bool {
-    regular && !seen && mode == 0o755 && same_bytes(actual, expected)
+    member_header(regular, !seen, mode, true) && same_bytes(actual, expected)
 }
 
 // The caller splits at most once. A second slash cannot match a platform.
@@ -545,15 +552,17 @@ mod native {
             if item.path_bytes().as_ref() != launcher.as_bytes() {
                 if let Some(expected) = &mut inputs {
                     let name = String::from_utf8(item.path_bytes().into_owned())?;
-                    if !expected.remove(&name)
-                        || !item.header().entry_type().is_file()
-                        || item.header().mode()? != 0o644
-                    {
+                    if !super::member_header(
+                        item.header().entry_type().is_file(),
+                        expected.remove(&name),
+                        item.header().mode()?,
+                        false,
+                    ) {
                         return Err("unexpected dependency input, type, count or mode".into());
                     }
                     let mut actual = Vec::new();
                     item.read_to_end(&mut actual)?;
-                    if actual != fs::read(payload.join(name))? {
+                    if !super::same_bytes(&actual, &fs::read(payload.join(name))?) {
                         return Err("changed dependency input".into());
                     }
                 }
@@ -907,6 +916,14 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
                 write_blob(&payload.join(name), name.as_bytes(), 0o644)?;
             }
             check()?;
+            let license = payload.join("LICENSE");
+            fs::set_permissions(&license, fs::Permissions::from_mode(0o755))?;
+            assert_eq!(
+                check().unwrap_err().to_string(),
+                "unexpected dependency input, type, count or mode"
+            );
+            fs::set_permissions(&license, fs::Permissions::from_mode(0o644))?;
+            check()?;
             write_blob(&payload.join(RUNTIME), b"wrong launcher", 0o755)?;
             assert!(check().is_err());
             Ok(())
@@ -928,16 +945,19 @@ PLATFORM must be linux-x86_64, linux-aarch64 or macos-aarch64.
             assert!(check().is_err());
             fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
             check()?;
-            for (regular, seen, mode) in [
-                (false, false, 0o755),
-                (true, true, 0o755),
-                (true, false, 0o700),
-            ] {
-                assert!(!super::super::launcher_matches(
-                    regular, seen, mode, b"x", b"x"
-                ));
-            }
             Ok(())
+        }
+
+        #[test]
+        fn only_a_first_regular_member_with_the_selected_mode_is_accepted() {
+            use super::super::member_header;
+            for (launcher, mode, wrong) in [(true, 0o755, 0o644), (false, 0o644, 0o755)] {
+                assert!(member_header(true, true, mode, launcher));
+                assert!(!member_header(false, true, mode, launcher));
+                assert!(!member_header(true, false, mode, launcher));
+                assert!(!member_header(true, true, wrong, launcher));
+                assert!(!member_header(true, true, 0o700, launcher));
+            }
         }
 
         #[test]

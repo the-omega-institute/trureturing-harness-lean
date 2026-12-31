@@ -450,6 +450,7 @@ mod cases {
 
     fn publisher_bindings(install: &Path, help: &str) {
         const COMMAND: &str = "report-publisher-bindings";
+        const SAVE: &str = "report-save-units";
         let check = |op: &str, commands: &[&str], published: bool, expected: Value| {
             let request = json!([op, commands, published]);
             assert_eq!(
@@ -466,6 +467,14 @@ mod cases {
             })
         };
         let installed: Vec<_> = help.split_whitespace().collect();
+        let mut historical = installed.clone();
+        historical.retain(|&word| word != SAVE);
+        let mut lookalikes = historical.clone();
+        lookalikes.extend([
+            "pre-report-save-units",
+            "report-save-units-old",
+            "REPORT-SAVE-UNITS",
+        ]);
         let facts = "report-publication report-fact-inputs report-archive-checks report-shard \
                      report-conflicts report-traces report-fingerprint report-source report-install \
                      report-row report-hash-stream report-index report-owners report-projections";
@@ -482,6 +491,7 @@ mod cases {
         );
         // Required words are in diagnostic order. The two reader snapshots are
         // independent expectations for minimal and fully capable installations.
+        // Compiler pins are (historical, with SAVE), each for published [false, true].
         let cases = [
             (
                 "coordinate",
@@ -489,7 +499,7 @@ mod cases {
                          report-workers report-phase report-plan-job report-plan-source report-session \
                          report-writer report-plan-artifact report-ready-wave report-group-reads report-merge-catalog report-select-units"),
                 "report-paired-shard",
-                [true, true],
+                ([true, true], [true, true]),
                 false,
                 (
                     "UNIT_ROW LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
@@ -509,7 +519,7 @@ mod cases {
                 format!("report-unit-row report-unit-writes report-lanes {facts} report-worker-owner \
                          report-wave report-compose-facts report-select-units"),
                 "report-paired-shard",
-                [false, false],
+                ([false, false], [true, true]),
                 false,
                 (
                     "UNIT_ROW UNIT_WRITES LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
@@ -528,7 +538,7 @@ mod cases {
                 format!("report-unit-row report-unit-writes {facts} report-worker-owner \
                          report-assigned-facts report-compose-facts"),
                 "",
-                [false, false],
+                ([false, false], [true, true]),
                 false,
                 reuse,
                 reuse,
@@ -538,7 +548,7 @@ mod cases {
                 format!("report-unit-row report-backfill-units report-lanes report-owner-lanes {facts} \
                          report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
-                [true, false],
+                ([true, false], [true, true]),
                 true,
                 (
                     "UNIT_ROW BACKFILL_UNITS LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
@@ -556,7 +566,7 @@ mod cases {
                 "finalize-lane",
                 "report-unit-row report-publication report-discover-units".to_owned(),
                 "report-repair-missing report-repair-members",
-                [false, false],
+                ([false, false], [false, false]),
                 false,
                 without_repair,
                 (
@@ -567,18 +577,29 @@ mod cases {
                 ),
             ),
         ];
-        for (op, required, optional, compiler, scribe, minimal, full) in cases {
+        for (op, required, optional, (legacy, current), scribe, minimal, full) in cases {
             let required: Vec<_> = required.split_whitespace().collect();
-            for (published, pin) in [(false, compiler[0]), (true, compiler[1])] {
-                check(op, &installed, published, reply(full, pin, scribe));
-                check(op, &required, published, reply(minimal, pin, scribe));
+            let mut repeated = required.clone();
+            repeated.extend([SAVE, SAVE]);
+            for (i, published) in [false, true].into_iter().enumerate() {
+                check(op, &installed, published, reply(full, current[i], scribe));
+                check(op, &historical, published, reply(full, legacy[i], scribe));
+                check(op, &lookalikes, published, reply(full, legacy[i], scribe));
+                check(op, &required, published, reply(minimal, legacy[i], scribe));
+                check(op, &repeated, published, reply(minimal, current[i], scribe));
+                check(
+                    op,
+                    &[SAVE, "report-unit-row", SAVE],
+                    published,
+                    json!({"missing": required[1]}),
+                );
             }
             let mut selected = required.clone();
             selected.extend(["report-unit-row", "report-paired-shard-old"]);
-            check(op, &selected, true, reply(minimal, compiler[1], scribe));
+            check(op, &selected, true, reply(minimal, legacy[1], scribe));
             selected.extend(optional.split_whitespace());
             selected.reverse();
-            check(op, &selected, false, reply(full, compiler[0], scribe));
+            check(op, &selected, false, reply(full, legacy[0], scribe));
 
             for (i, &missing) in required.iter().enumerate() {
                 let lookalike = format!("{missing}-old");

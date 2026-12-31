@@ -1,6 +1,6 @@
 //! Choose the protected Report readers before the host starts the selected operation.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -40,9 +40,18 @@ struct Readers {
     r.wave <==> op == Operation::Publish,
     r.assigned <==> op == Operation::Reuse,
     r.composer <==> op == Operation::Publish || op == Operation::Reuse || op == Operation::Backfill,
-    r.compiler <==> op == Operation::Coordinate || (op == Operation::Backfill && !published),
+    r.compiler <==> op == Operation::Coordinate || (op == Operation::Backfill && !published)
+        || ((op == Operation::Publish || op == Operation::Reuse || op == Operation::Backfill)
+            && advertised(words@, "report-save-units".spec_bytes())),
 ))]
-fn readers(op: Operation, published: bool, missing: bool, members: bool, paired: bool) -> Readers {
+fn readers(
+    op: Operation,
+    published: bool,
+    words: &[&[u8]],
+    missing: bool,
+    members: bool,
+    paired: bool,
+) -> Readers {
     let coordinator = matches!(op, Operation::Coordinate);
     let wave = matches!(op, Operation::Publish);
     let assigned = matches!(op, Operation::Reuse);
@@ -50,6 +59,13 @@ fn readers(op: Operation, published: bool, missing: bool, members: bool, paired:
     let finalize = matches!(op, Operation::Finalize);
     let owners = coordinator || backfill;
     let lanes = owners || wave;
+    // The native unit writer uses the compiler to pack Report archives.
+    let writer: &[&[u8]] = &["report-save-units".as_bytes()];
+    let native_writer = first_missing(writer, words).is_none();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(native_writer <==> advertised(words@, writer@[0]@));
+    }
     Readers {
         worker: wave || assigned,
         backfill,
@@ -63,7 +79,7 @@ fn readers(op: Operation, published: bool, missing: bool, members: bool, paired:
         wave,
         assigned,
         composer: !finalize && !coordinator,
-        compiler: coordinator || (backfill && !published),
+        compiler: coordinator || (backfill && !published) || (writes_units(op) && native_writer),
     }
 }
 
@@ -148,6 +164,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let r = readers(
         op,
         published,
+        &words,
         has("report-repair-missing"),
         has("report-repair-members"),
         has("report-paired-shard"),

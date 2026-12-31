@@ -55,11 +55,26 @@ pub fn usable_pin(success: bool, version: &[u8]) -> bool {
     success && !version.is_empty()
 }
 
-/// Portable sources always require a boolean paired measurement from Lake.
+/// Require an explicit decision on every supplied row. The ledger checks
+/// the module set against its request, including an empty response.
 #[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
-    accepted == (!portable || has_boolean)))]
-pub fn accepts_measurement(portable: bool, has_boolean: bool) -> bool {
-    !portable || has_boolean
+    accepted == (forall|i: int| 0 <= i < eligibility.len() ==>
+        (#[trigger] eligibility@[i]) is Some),
+))]
+pub fn paired_measurements(eligibility: &[Option<bool>]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= eligibility.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] eligibility@[j]) is Some,
+        decreases eligibility.len() - i,
+    ))]
+    while i < eligibility.len() {
+        if eligibility[i].is_none() {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Only a silent answer from the canonical ledger can distinguish membership from absence.

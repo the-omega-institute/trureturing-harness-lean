@@ -1,4 +1,4 @@
-//! Exercise the real driver with a single Rust double for both mise calls.
+//! Exercise the real driver with a single Rust double for the mise calls.
 #![cfg(not(verus_keep_ghost))]
 
 use rustix::process::{getpid, kill_process, Signal};
@@ -12,6 +12,7 @@ use std::time::Instant;
 
 const REQUEST: &str = "module names.json";
 const RESPONSE: &str = "results/measured response.json";
+const READER: &str = "trureturing-compiled-judge-runtime";
 const VERSION: &str = "0.1.0-alpha.66.pr.839.from.526";
 
 fn record(call: &[u8]) {
@@ -29,7 +30,7 @@ fn mise(args: &[String]) {
     assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
     let profile = root.join("Meta/frozen-membership");
     let mode = env::var("CASE").unwrap();
-    if args[0] == "--quiet" {
+    if args[0] == "--quiet" && args[1] == "config" {
         assert_eq!(
             args,
             [
@@ -45,12 +46,42 @@ fn mise(args: &[String]) {
         eprintln!("private config diagnostic");
         if mode == "empty" {
             println!("   ");
+        } else if mode == "moving" {
+            println!("latest");
         } else {
             println!(" {VERSION} ");
         }
         if mode == "unavailable" {
             process::exit(9);
         }
+        return;
+    }
+    let spec = format!("http:{READER}@{VERSION}");
+    let package = root.join("installed reader").join(VERSION);
+    assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
+    if args[0] == "--quiet" {
+        assert_eq!(
+            args,
+            [
+                "--quiet",
+                "-C",
+                profile.to_str().unwrap(),
+                "exec",
+                &spec,
+                "--",
+                "mise",
+                "--quiet",
+                "where",
+                &spec,
+            ]
+        );
+        record(b",where");
+        let found = match mode.as_str() {
+            "wrong version" => package.with_file_name("other"),
+            "redirected" => root.join("alternate").join(VERSION),
+            _ => package,
+        };
+        println!("{}", found.display());
         return;
     }
     assert_eq!(args.len(), 11);
@@ -60,16 +91,15 @@ fn mise(args: &[String]) {
             "-C",
             profile.to_str().unwrap(),
             "exec",
-            &format!("http:trureturing-compiled-judge-runtime@{VERSION}"),
+            &spec,
             "--",
-            "trureturing-compiled-judge-runtime",
+            package.join(READER).to_str().unwrap(),
             "--host-root",
             root.to_str().unwrap(),
             "read-frozen-dependencies",
             root.join(REQUEST).to_str().unwrap(),
         ]
     );
-    assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
     let stage = Path::new(&args[10]);
     assert_eq!(
         stage.parent().unwrap().parent().unwrap(),
@@ -132,8 +162,17 @@ fn check(root: &Path, input: &str, raw: &str, mode: &str, code: i32, expected: &
         assert_eq!(calls, "pin");
         assert!(result.stdout.is_empty());
         assert_eq!(err, "missing frozen measurement reader version\n");
+    } else if matches!(mode, "moving" | "wrong version" | "redirected") {
+        assert_eq!(calls, if mode == "moving" { "pin" } else { "pin,where" });
+        assert!(result.stdout.is_empty());
+        let reason = match mode {
+            "moving" => "expected a compatible fixed frozen",
+            "wrong version" => "unexpected frozen",
+            _ => "missing or redirected frozen executable",
+        };
+        assert!(err.starts_with(reason) && err.contains(READER), "{err}");
     } else {
-        assert_eq!(calls, "pin,reader");
+        assert_eq!(calls, "pin,where,reader");
         assert_eq!(result.stdout, b"reader progress\n");
         if mode == "unpaired" {
             assert_eq!(err, "reader diagnostic\ncurrent portable source requires a paired measurement response\n");
@@ -174,11 +213,26 @@ fn main() {
     }
     symlink(env::current_exe().unwrap(), root.join("bin/mise")).unwrap();
     symlink(REQUEST, root.join("input link")).unwrap();
+    let package = root.join("installed reader").join(VERSION);
+    let other = root.join("alternate").join(VERSION);
+    fs::create_dir_all(&package).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir(package.with_file_name("other")).unwrap();
+    fs::copy(env::current_exe().unwrap(), package.join(READER)).unwrap();
+    symlink(package.join(READER), other.join(READER)).unwrap();
     let input = r#"["D5.A"]"#;
-    check(&root, input, r#"[{"module":"D5.A","declarations":["Δ🙂"]}]"#, "missing flag", 0,
-          "[{\"module\":\"D5.A\",\"declarations\":[\"\\u0394\\ud83d\\ude42\"],\"strictEligible\":false}]\n");
-    let existing = "[{\"strictEligible\":\"false\"}]\n";
-    check(&root, input, existing, "existing flag", 0, existing);
+    // The official Inspector alone has no eligibility result. Losing the
+    // paired producer must not silently turn all of its rows into false.
+    let official = r#"[{"module":"D5.A","declarations":[]}]"#;
+    check(&root, input, official, "unpaired", 1, "prior");
+    check(
+        &root,
+        input,
+        r#"[{"module":"D5.A","declarations":["Δ🙂"],"strictEligible":false}]"#,
+        "paired",
+        0,
+        "[{\"module\":\"D5.A\",\"declarations\":[\"\\u0394\\ud83d\\ude42\"],\"strictEligible\":false}]\n",
+    );
     for (mode, raw, code) in [
         ("no request", "", 1),
         ("empty", "[]", 1),
@@ -194,30 +248,48 @@ fn main() {
     }
     // Module identity and completeness are checked by the ledger after this call.
     check(&root, input, "[]", "empty batch", 0, "[]\n");
+    for mode in ["moving", "wrong version", "redirected"] {
+        check(
+            &root,
+            input,
+            r#"[{"module":"D5.A","strictEligible":false}]"#,
+            mode,
+            1,
+            "prior",
+        );
+    }
     let restored = "[{\"module\":\"D5.A\",\"strictEligible\":true,\"declarations\":[]}]\n";
     check(&root, input, restored, "restored", 0, restored);
-    let pair = r#"["D5.A","D5.B"]"#;
-    for source in ["D5Checks", "OmegaChecks"] {
-        let dir = root.join("src").join(source);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("portable.py"), "").unwrap();
-        for invalid in [
-            r#"{}"#,
-            r#"{"strictEligible":null}"#,
-            r#"{"strictEligible":"true"}"#,
-        ] {
-            let rows = format!(r#"[{{"module":"D5.A","strictEligible":true}},{invalid}]"#);
-            check(&root, pair, &rows, "unpaired", 1, "prior");
+    let batch = r#"["D5.A","D5.B","D5.C"]"#;
+    let valid = [
+        r#"{"module":"D5.A","strictEligible":false,"declarations":[]}"#,
+        r#"{"module":"D5.B","strictEligible":true,"declarations":[]}"#,
+        r#"{"module":"D5.C","strictEligible":false,"declarations":[]}"#,
+    ];
+    for value in [
+        None,
+        Some("null"),
+        Some(r#""true""#),
+        Some("0"),
+        Some("[]"),
+        Some("{}"),
+    ] {
+        for i in 0..valid.len() {
+            let mut rows = valid;
+            let mut row: serde_json::Value = serde_json::from_str(valid[i]).unwrap();
+            if let Some(raw) = value {
+                row["strictEligible"] = serde_json::from_str(raw).unwrap();
+            } else {
+                row.as_object_mut().unwrap().remove("strictEligible");
+            }
+            let invalid = row.to_string();
+            rows[i] = &invalid;
+            let reply = format!("[{}]", rows.join(","));
+            check(&root, batch, &reply, "unpaired", 1, "prior");
         }
-        let valid = concat!(
-            r#"[{"module":"D5.A","strictEligible":false,"declarations":[]},"#,
-            r#"{"module":"D5.B","strictEligible":true,"declarations":[]}]"#,
-            "\n",
-        );
-        check(&root, pair, valid, "paired", 0, valid);
-        fs::remove_file(dir.join("portable.py")).unwrap();
     }
-    fs::write(root.join("src/D5Checks/portable.py"), "").unwrap();
+    let reply = format!("[{}]\n", valid.join(","));
+    check(&root, batch, &reply, "paired", 0, &reply);
     for count in [1, 16] {
         let names: Vec<_> = (0..count).map(|n| format!("D5.Mod{n}")).collect();
         let rows: Vec<_> = names

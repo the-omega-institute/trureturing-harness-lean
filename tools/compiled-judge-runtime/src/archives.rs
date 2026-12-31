@@ -810,7 +810,7 @@ mod native {
         }) && parts.next().is_none()
     }
 
-    fn dispatch(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn dispatch(request: Value) -> Result<Value, Box<dyn Error>> {
         type Modules = BTreeSet<String>;
         let (free, mut occupied, lanes): (usize, Modules, Vec<Modules>) =
             serde_json::from_value(request)?;
@@ -826,7 +826,7 @@ mod native {
         Ok(json!("admit"))
     }
 
-    fn workers(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn workers(request: Value) -> Result<Value, Box<dyn Error>> {
         // The host supplies filtered GitHub observations and monotonic nanoseconds.
         // An absent conclusion means that the run is still live.
         type Assignment = (Vec<String>, String);

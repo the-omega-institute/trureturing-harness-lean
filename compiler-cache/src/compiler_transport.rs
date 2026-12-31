@@ -187,13 +187,11 @@ fn dispatch_action(reported: Reported, number: u64, attempt: u8) -> DispatchActi
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
-    use crate::{
-        catalog_rate::runtime::retry_delay,
-        catalog_transport::runtime::{Response, parse},
-        observer_io::{Scratch, wire_json},
-        operation_budget::capture,
-    };
-    use serde_json::{Value, json};
+    use crate::catalog_rate::runtime::retry_delay;
+    use crate::catalog_transport::runtime::Response;
+    use crate::observer_io::Scratch;
+    use crate::operation_budget::capture;
+    use serde_json::Value;
     use std::{
         collections::BTreeMap,
         fs::File,
@@ -465,7 +463,7 @@ pub(crate) mod runtime {
             })
         }
 
-        fn submit_from(
+        pub(crate) fn submit_from(
             &mut self,
             endpoint: &str,
             payload: &Value,
@@ -478,7 +476,7 @@ pub(crate) mod runtime {
                 .classifier
                 .as_ref()
                 .ok_or("missing workflow dispatch classifier")?;
-            let payload = wire_json(payload)?;
+            let payload = crate::observer_io::wire_json(payload)?;
             let target = format!("repos/{}/{endpoint}", self.repo);
             let mut attempt = 1;
             loop {
@@ -580,7 +578,7 @@ pub(crate) mod runtime {
             if stdout.starts_with(b"HTTP/2.0 ") {
                 stdout.drain(6..8);
             }
-            return parse(stdout);
+            return crate::catalog_transport::runtime::parse(stdout);
         }
         Ok(Response {
             status: if success {
@@ -707,11 +705,11 @@ pub(crate) mod runtime {
         attempt: u8,
         now: u64,
     ) -> Result<Value> {
-        let observation = json!({
+        let observation = serde_json::json!({
             "success": output.status.success(), "attempt": attempt, "now": now,
             "stdout": String::from_utf8_lossy(&output.stdout), "stderr": stderr,
         });
-        let data = wire_json(&observation)?;
+        let data = crate::observer_io::wire_json(&observation)?;
         let mut command = Command::new(&classifier.binary);
         command
             .arg("classify-workflow-dispatch")
@@ -749,6 +747,7 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use serde_json::json;
         use std::{cell::RefCell, collections::VecDeque, os::unix::process::ExitStatusExt, rc::Rc};
 
         fn output(code: i32, stdout: impl AsRef<[u8]>, stderr: &str) -> Process {
@@ -827,12 +826,8 @@ pub(crate) mod runtime {
             assert_eq!(api.page(endpoint)?, (json!(2), true));
             assert_eq!(api.conditional(endpoint)?, json!(1));
             assert_eq!(api.conditional(endpoint)?, json!(3));
-            assert!(
-                api.conditional(endpoint)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("HTTP 304")
-            );
+            let error = api.conditional(endpoint).unwrap_err();
+            assert!(error.to_string().contains("HTTP 304"));
             assert!(waits.borrow().is_empty());
             Ok(())
         }

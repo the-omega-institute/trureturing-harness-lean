@@ -290,11 +290,8 @@ pub(crate) mod runtime {
                 );
                 assert_eq!(pair("--data-binary", json), payload.is_some());
                 assert!(args.iter().all(|arg| !arg.contains(TOKEN)));
-                assert!(
-                    !args
-                        .iter()
-                        .any(|arg| matches!(*arg, "--retry" | "-L" | "--location"))
-                );
+                let forbidden = ["--retry", "-L", "--location"];
+                assert!(args.iter().all(|arg| !forbidden.contains(arg)));
                 let mut input = Vec::new();
                 authorize(&mut input, TOKEN).unwrap();
                 assert_eq!(input, b"Authorization: Bearer fixture-secret\n");

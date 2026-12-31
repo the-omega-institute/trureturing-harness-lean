@@ -108,7 +108,7 @@ fn destination<K: Ord>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::{merge, run, Groups, Request, Units};
+pub(crate) use runtime::{merge, run, validate, Groups, Request, Units};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -202,7 +202,12 @@ mod runtime {
         Ok(available(present, id))
     }
 
-    fn validate(key: &str, row: &Value, mathlib: &str, inputs: &[(&str, &str)]) -> Result<()> {
+    pub(crate) fn validate(
+        key: &str,
+        row: &Value,
+        mathlib: &str,
+        inputs: &[(&str, &str)],
+    ) -> Result<()> {
         let bad = "Report unit catalog has an invalid compiler receipt or report input";
         if !inputs.iter().all(|(name, _)| inputs::report_name(name)) {
             return Err(bad.into());

@@ -6,16 +6,19 @@ use super::{
     transport::Http,
 };
 use crate::{
-    catalog::SCHEMA,
+    catalog::{Units, SCHEMA},
     operation_budget,
     policy::{report_digest, report_hex},
 };
-use serde::Deserialize;
+use serde::{
+    de::{MapAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    env, fs,
+    env, fmt, fs,
     io::{self, Write},
     process::Command,
     thread,
@@ -23,6 +26,33 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+// A baseline may have come from memory or from a sorted cache file. Keep
+// exactly the encountered row order when several live units cover a name.
+pub(super) struct Ordered(pub(super) Units);
+
+impl<'de> Deserialize<'de> for Ordered {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Rows;
+        impl<'de> Visitor<'de> for Rows {
+            type Value = Ordered;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a Report unit map")
+            }
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Ordered, M::Error> {
+                let mut rows = Vec::new();
+                while let Some(pair) = map.next_entry()? {
+                    rows.push(pair);
+                }
+                Ok(Ordered(rows))
+            }
+        }
+        d.deserialize_map(Rows)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]

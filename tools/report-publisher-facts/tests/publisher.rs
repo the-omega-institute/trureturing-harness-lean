@@ -166,6 +166,7 @@ mod cases {
             "report-cache",
             "report-cache-batch",
             "report-read-catalog",
+            "report-resolve-catalog",
             "report-publish-catalog",
             "report-compiler-inventory",
             "report-merge-catalog",
@@ -311,6 +312,18 @@ mod cases {
         assert_eq!(update.status.code(), Some(1));
         assert!(update.stdout.is_empty());
         assert!(String::from_utf8_lossy(&update.stderr).contains("protected report publisher"));
+        for request in [
+            json!({"mathlib":rev,"source":"not-a-commit","wanted":[],"targets":{}}),
+            json!({"mathlib":rev,"wanted":[],"targets":{},"endpoint":"unused"}),
+        ] {
+            let result = invoke(
+                install,
+                "report-resolve-catalog",
+                request.to_string().as_bytes(),
+            );
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+        }
         let empty = catalog(json!({"mode":"history","mathlib":rev,"sources":[]}));
         assert!(empty.status.success() && empty.stdout.is_empty());
         for request in [

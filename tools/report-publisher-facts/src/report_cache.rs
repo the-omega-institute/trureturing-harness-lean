@@ -7,8 +7,12 @@ mod batch;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use batch::run as batch;
 mod blob;
+mod catalog_checkout;
 mod catalog_policy;
 mod catalog_reader;
+mod catalog_resolver;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use catalog_resolver::run as resolve;
 mod catalog_update;
 mod catalog_writer;
 #[cfg(not(verus_keep_ghost))]

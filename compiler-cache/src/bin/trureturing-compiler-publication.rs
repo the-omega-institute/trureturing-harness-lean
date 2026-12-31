@@ -52,6 +52,10 @@ mod utility_snapshot;
 #[path = "../utility_workspace.rs"]
 mod utility_workspace;
 
+#[path = "../compiler_children.rs"]
+mod compiler_children;
+#[path = "../compiler_controller.rs"]
+mod compiler_controller;
 #[path = "../compiler_dispatch.rs"]
 mod compiler_dispatch;
 #[path = "../compiler_jobs.rs"]
@@ -66,6 +70,10 @@ mod compiler_pin;
 mod compiler_ready;
 #[path = "../compiler_receipts.rs"]
 mod compiler_receipts;
+#[path = "../compiler_status.rs"]
+mod compiler_status;
+#[path = "../compiler_transport.rs"]
+mod compiler_transport;
 #[path = "../inspector_batch.rs"]
 mod inspector_batch;
 #[path = "../inspector_child.rs"]
@@ -544,6 +552,9 @@ fn main() -> ExitCode {
             &args[1],
             args[0] == "check-compiler-batch",
         );
+    }
+    if matches!(args.as_slice(), [cmd] if cmd == "coordinate-compiler") {
+        return compiler_controller::runtime::run();
     }
     if matches!(args.as_slice(), [cmd] if cmd == "prepare-compiler-resume") {
         return compiler_pending::runtime::prepare_command();

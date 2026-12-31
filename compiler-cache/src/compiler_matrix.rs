@@ -72,7 +72,7 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    type Group = (u64, String, Vec<Value>, BTreeMap<String, Value>);
+    pub(crate) type Group = (u64, String, Vec<Value>, BTreeMap<String, Value>);
 
     fn validate_values(phase: &str, values: &[Value]) -> Result<()> {
         let mut seen = BTreeSet::new();
@@ -116,29 +116,28 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn compose(input: &OsStr, output: &OsStr) -> Result<Value> {
-        let groups: Vec<Group> = serde_json::from_slice(&fs::read(input)?)?;
+    pub(crate) fn compose(groups: &[Group], output: &OsStr) -> Result<Value> {
         let mut jobs = Vec::new();
         let mut batches = BTreeMap::new();
-        let mut shared = BTreeMap::<String, Value>::new();
+        let mut shared = BTreeMap::<&str, &Value>::new();
         for (id, phase, values, receipts) in groups {
-            if !valid_job(id, phase == "units", phase == "shards")
+            if !valid_job(*id, phase == "units", phase == "shards")
                 || batches.contains_key(&id.to_string())
             {
                 return Err("invalid compiler matrix batch numbers or phase".into());
             }
-            validate_values(&phase, &values)?;
+            validate_values(phase, values)?;
             let mut keys = Vec::new();
             for (key, row) in receipts {
                 if !lowercase_hex(key.as_bytes(), 64) || !row.is_object() {
                     return Err("invalid matrix prerequisite receipts".into());
                 }
-                let previous = shared.get(&key);
-                if !compatible_receipt(previous.is_some(), previous == Some(&row)) {
+                let previous = shared.get(key.as_str()).copied();
+                if !compatible_receipt(previous.is_some(), previous == Some(row)) {
                     return Err(format!("conflicting compiler receipts for {key}").into());
                 }
-                keys.push(key.clone());
-                shared.entry(key).or_insert(row);
+                keys.push(key);
+                shared.entry(key.as_str()).or_insert(row);
             }
             jobs.push(json!({"batch":id,"phase":phase}));
             batches.insert(
@@ -157,7 +156,12 @@ pub(crate) mod runtime {
     }
 
     pub fn build(input: &OsStr, output: &OsStr) -> ExitCode {
-        print_result(compose(input, output))
+        print_result((|| {
+            compose(
+                &serde_json::from_slice::<Vec<Group>>(&fs::read(input)?)?,
+                output,
+            )
+        })())
     }
 
     fn select(plan: &OsStr, bundle: &OsStr, receipts: &OsStr) -> Result<Value> {

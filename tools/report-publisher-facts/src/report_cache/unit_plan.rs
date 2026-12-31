@@ -1,4 +1,5 @@
 //! Plan Report unit writes and map upload receipts back to the original slots.
+use crate::inspector_rows::equal_bytes;
 use std::collections::BTreeSet;
 #[cfg(verus_keep_ghost)]
 use vstd::{laws_cmp::obeys_cmp, prelude::*};
@@ -17,6 +18,45 @@ verus! {
             if ids.contains(slots[i].1) { prior.push(slots[i].0) } else { prior }
         }
     }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub(super) open spec fn last_match(
+        rows: Seq<(Vec<u8>, bool)>, names: Seq<u8>, i: int,
+    ) -> bool {
+        0 <= i < rows.len() && rows[i].0@ == names
+            && (forall|j: int| i < j < rows.len() ==> (#[trigger] rows[j]).0@ != names)
+    }
+}
+
+/// A facts key, even null, disqualifies the winning row and all earlier copies.
+#[cfg_attr(verus_keep_ghost, verus_spec(slot => ensures
+    match slot {
+        Some(i) => last_match(rows@, names@, i as int) && !rows@[i as int].1,
+        None => (forall|j: int| 0 <= j < rows.len() ==> (#[trigger] rows@[j]).0@ != names@)
+            || (exists|j: int| #[trigger] last_match(rows@, names@, j) && rows@[j].1),
+    },
+))]
+pub(super) fn mirror_slot(rows: &[(Vec<u8>, bool)], names: &[u8]) -> Option<usize> {
+    let mut end = rows.len();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            end <= rows.len(),
+            forall|j: int| end <= j < rows.len() ==> (#[trigger] rows@[j]).0@ != names@,
+        decreases end,
+    ))]
+    while end > 0 {
+        let i = end - 1;
+        let row = &rows[i];
+        if equal_bytes(row.0.as_slice(), names) {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(last_match(rows@, names@, i as int)); }
+            return if row.1 { None } else { Some(i) };
+        }
+        end = i;
+    }
+    None
 }
 
 // One confirmed archive can satisfy multiple slots in the same batch.

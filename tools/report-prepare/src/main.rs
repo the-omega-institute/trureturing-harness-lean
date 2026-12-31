@@ -29,6 +29,8 @@ mod report_tests;
 mod rows;
 mod scope;
 mod stage;
+#[path = "../../shared/unique_json.rs"]
+mod unique_json;
 mod writer;
 #[cfg(verus_keep_ghost)]
 #[path = "../tests/writer.rs"]

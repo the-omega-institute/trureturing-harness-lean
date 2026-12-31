@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/report-prepare.yml'
       - 'tools/report-prepare/**'
+      - 'tools/shared/unique_json.rs'
       - '.config/mise/conf.d/**'
       - 'tools/compiled-judge-runtime/src/inspector_json.rs'
       - 'tools/compiled-judge-runtime/src/inspector_rows.rs'
@@ -15,6 +16,7 @@ on:
     paths:
       - '.github/workflows/report-prepare.yml'
       - 'tools/report-prepare/**'
+      - 'tools/shared/unique_json.rs'
       - '.config/mise/conf.d/**'
       - 'tools/compiled-judge-runtime/src/inspector_json.rs'
       - 'tools/compiled-judge-runtime/src/inspector_rows.rs'

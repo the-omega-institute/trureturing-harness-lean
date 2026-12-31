@@ -3803,7 +3803,10 @@ mod compiler_loop {
 
     pub(super) fn mock(name: &str, args: &[&str], case: &str) {
         let root = PathBuf::from(env::var_os("RUNNER_TEMP").unwrap());
-        let profile = root.join("release-workflow/Meta/publisher-dispatch");
+        let profile = root
+            .join("release-workflow/Meta/publisher-dispatch")
+            .canonicalize()
+            .unwrap();
         let matrix = case != "single";
         if name == "mise" {
             assert_eq!(
@@ -3942,6 +3945,10 @@ mod compiler_loop {
         ] {
             let d = fixture("compiler-loop");
             symlink(env::current_exe().unwrap(), d.0.join("chrono-ci")).unwrap();
+            if case == "single" {
+                fs::create_dir(d.0.join("controller")).unwrap();
+                symlink("controller", d.0.join("release-workflow")).unwrap();
+            }
             fs::create_dir_all(d.0.join("release-workflow/Meta/publisher-dispatch")).unwrap();
             d.file("release-workflow/Meta/publisher-dispatch/mise.toml", "");
             fs::create_dir(d.0.join("compiler-resume")).unwrap();

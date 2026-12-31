@@ -7,6 +7,10 @@ mod batch;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use batch::run as batch;
 mod blob;
+mod catalog_policy;
+mod catalog_reader;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use catalog_reader::run as catalogs;
 mod inventory;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use inventory::run as inventory;

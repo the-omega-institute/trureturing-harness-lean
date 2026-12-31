@@ -30,6 +30,14 @@ struct State {
 #[derive(Default)]
 pub(super) struct Service(Mutex<State>);
 impl Service {
+    pub(super) fn seed_catalog(&self, id: &str, source: &str, data: Vec<u8>) {
+        let key = format!(
+            "lean-report-catalog-v1-{id}-{}-{}-{source}",
+            digest(&data),
+            data.len()
+        );
+        assert!(self.0.lock().unwrap().entries.insert(key, data).is_none());
+    }
     fn fault(&self, mode: &'static str) {
         let mut state = self.0.lock().unwrap();
         state.mode = mode;

@@ -7,6 +7,8 @@ mod deployment;
 mod dispatch;
 #[path = "publisher/handoff.rs"]
 mod handoff;
+#[path = "publisher/poll.rs"]
+mod poll;
 #[path = "publisher/units.rs"]
 mod units;
 #[cfg(verus_keep_ghost)]
@@ -220,6 +222,7 @@ mod cases {
             "report-workers",
             "report-assignment-name",
             "report-dispatch-batch",
+            "report-poll-workers",
             "report-plan-job",
             "report-plan-source",
             "report-session",
@@ -579,8 +582,9 @@ mod cases {
             (
                 "coordinate",
                 format!("report-unit-row report-lanes report-owner-lanes {facts} report-dispatch \
-                         report-workers report-assignment-name report-dispatch-batch report-phase report-plan-job report-plan-source report-session \
-                         report-writer report-plan-artifact report-prepare-wave report-merge-catalog report-select-units"),
+                         report-workers report-assignment-name report-dispatch-batch report-poll-workers \
+                         report-phase report-plan-job report-plan-source report-session report-writer report-plan-artifact \
+                         report-prepare-wave report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, true], [true, true]),
                 false,
@@ -2203,6 +2207,9 @@ mod cases {
             "gh" if env::var_os(super::dispatch::MOCK).is_some() => {
                 return super::dispatch::gh(&args[1..]);
             }
+            "gh" | "compiler-publication" if env::var_os(super::poll::MOCK).is_some() => {
+                return super::poll::mock(tool, &args[1..]);
+            }
             "gh" => return super::deployment::gh(&args[1..]),
             "lean" => return mock_lean(&args[1..]),
             "git" => return mock_git(&args[1..]),
@@ -2218,6 +2225,7 @@ mod cases {
         super::deployment::check(root, &install.join(NAME));
         super::dispatch::check(root, &install);
         super::handoff::check(root, &install);
+        super::poll::check(root, &install);
         inherited_facts(&install);
         prepare_wave(&install);
         for name in ["lean", "git"] {

@@ -66,6 +66,7 @@ mod package;
 #[allow(dead_code)]
 #[path = "../../compiled-judge-runtime/src/policy.rs"]
 mod policy;
+mod poll;
 #[path = "../../compiled-judge-runtime/src/prebuilt.rs"]
 mod prebuilt;
 #[allow(dead_code, unused_imports)]
@@ -132,6 +133,7 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::inventory),
         ),
         (b"report-dispatch-batch", Entry::Run(handoff::run)),
+        (b"report-poll-workers", Entry::Run(poll::run)),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),

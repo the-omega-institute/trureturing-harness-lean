@@ -1,10 +1,10 @@
 name: Frozen Lean dependency refresh
 on:
   pull_request:
-    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', 'tools/shared/unique_json.rs', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', 'tools/shared/unique_json.rs', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:

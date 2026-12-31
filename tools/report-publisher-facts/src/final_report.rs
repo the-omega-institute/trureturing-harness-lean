@@ -121,6 +121,29 @@ pub(crate) fn all_match(count: usize, matches: impl Fn(usize) -> bool) -> bool {
     true
 }
 
+// Validate the fetched prefix in order. Its first error wins over a
+// subsequent transfer error, except that cancellation must reach the worker.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    match transfer {
+        Err(error) if cancelled => result == Err::<(), E>(error),
+        _ => match prefix {
+            Err(error) => result == Err::<(), E>(error),
+            Ok(()) => result == transfer,
+        },
+    },
+))]
+fn finish_prefix<E>(
+    prefix: Result<(), E>,
+    transfer: Result<(), E>,
+    cancelled: bool,
+) -> Result<(), E> {
+    if cancelled && transfer.is_err() {
+        return transfer;
+    }
+    prefix?;
+    transfer
+}
+
 // The 1 GiB budget limits prefetch only. Single or oversized groups are
 // still read in full, in the same order, with no following group in flight.
 #[cfg(verus_keep_ghost)]
@@ -1177,8 +1200,7 @@ mod native {
         Ok(file)
     }
 
-    // A later download failure cannot mask an earlier validation failure.
-    // Drain only the successfully downloaded prefix before returning it.
+    // Never install beyond the first failed transfer or validation.
     fn in_order<G, T>(
         groups: Vec<G>,
         prefetch: bool,
@@ -1197,10 +1219,11 @@ mod native {
                 }
             }
         }
-        for piece in pending {
-            install(piece)?;
-        }
-        result
+        let cancelled = result
+            .as_ref()
+            .is_err_and(|error| interrupted(error.as_ref()));
+        let prefix = pending.into_iter().try_for_each(install);
+        super::finish_prefix(prefix, result, cancelled)
     }
 
     struct Lane<R> {
@@ -1408,6 +1431,32 @@ mod native {
                         }
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn cancelled_transfer_is_not_a_history_miss_when_the_prefix_also_fails() {
+            for (first, later) in [
+                (io::ErrorKind::InvalidData, io::ErrorKind::Interrupted),
+                (io::ErrorKind::Interrupted, io::ErrorKind::UnexpectedEof),
+            ] {
+                let mut attempts = Vec::new();
+                let error = in_order(
+                    vec![1, 2, 3, 4],
+                    true,
+                    |i| match i {
+                        1 | 2 => Ok(i),
+                        3 => Err(io::Error::from(later).into()),
+                        _ => panic!("read beyond the failed transfer"),
+                    },
+                    |i| {
+                        attempts.push(i);
+                        Err(io::Error::from(first).into())
+                    },
+                )
+                .unwrap_err();
+                assert!(interrupted(error.as_ref()));
+                assert_eq!(attempts, [1]);
             }
         }
 

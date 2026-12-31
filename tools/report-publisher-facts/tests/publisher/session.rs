@@ -137,6 +137,29 @@ pub(super) fn mock(tool: &str, args: &[String]) {
             assert_eq!(args, ["auth", "token", "--hostname", "github.com"]);
             String::new()
         }
+        ("git", "-c") => {
+            assert_eq!(
+                args,
+                [
+                    "-c",
+                    "protocol.version=2",
+                    "ls-remote",
+                    "--tags",
+                    &format!("https://github.com/{REPO}.git"),
+                    "refs/tags/lean-modules-*"
+                ]
+            );
+            let fault = dir.join("history-error");
+            if let Ok(message) = fs::read_to_string(&fault) {
+                fs::remove_file(fault).unwrap();
+                eprintln!("{message}");
+                std::process::exit(128);
+            }
+            format!(
+                "{}\trefs/tags/lean-modules-{SOURCE}-report\n",
+                "f".repeat(40)
+            )
+        }
         ("git", "rev-parse") => {
             assert_eq!(env::current_dir().unwrap(), checkout);
             assert_eq!(env::var("GIT_NO_LAZY_FETCH").unwrap(), "1");
@@ -339,9 +362,11 @@ pub(super) fn installed(install: &Path) {
             .stderr(Stdio::piped());
         command
     };
-    let listing = |input: Value, protected: bool| {
+    let query_session = |entry: &str, input: Value, protected: bool, operation: &str| {
         prepare("");
-        let mut child = command_for("report-cache-listing")
+        let mut child = command_for(entry)
+            .env("INPUT_OPERATION", operation)
+            .env("GH_TOKEN", "offline-fixture")
             .env("GITHUB_REF_PROTECTED", protected.to_string())
             .spawn()
             .unwrap();
@@ -351,6 +376,10 @@ pub(super) fn installed(install: &Path) {
             assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
             assert!(!output.status.success(), "{output:?}");
         }
+        output
+    };
+    let listing = |input, protected| {
+        let output = query_session("report-cache-listing", input, protected, "backfill");
         assert!(fs::read(&calls).unwrap().is_empty());
         output
     };
@@ -375,6 +404,93 @@ pub(super) fn installed(install: &Path) {
     );
     query["ref"] = json!("other");
     reject(listing(query, true), "unknown field");
+    let evidence =
+        |query, protected, op| query_session("report-wave-evidence", query, protected, op);
+    let mut data = json!({"source":SOURCE,"mathlib":MATHLIB,"keys":{(MODULE):INPUT},"physical":{},"deadline_ns":0});
+    reject(
+        evidence(data.clone(), false, "coordinate"),
+        "protected coordinator",
+    );
+    reject(
+        evidence(data.clone(), true, "backfill"),
+        "protected coordinator",
+    );
+    reject(
+        evidence(data.clone(), true, "coordinate"),
+        "deadline exhausted",
+    );
+    data["deadline_ns"] = json!(u64::MAX);
+    data["source"] = json!(MATHLIB);
+    reject(
+        evidence(data.clone(), true, "coordinate"),
+        "invalid Report wave source",
+    );
+    data["source"] = json!(SOURCE);
+    data["extra"] = json!(true);
+    reject(evidence(data.clone(), true, "coordinate"), "unknown field");
+    assert!(fs::read(&calls).unwrap().is_empty());
+    data.as_object_mut().unwrap().remove("extra");
+    reject(
+        evidence(data.clone(), true, "coordinate"),
+        "module tag differs from its claimed source",
+    );
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "-c\n");
+    // The same process must deliver the retry signal and reach the tag
+    // check on the following request. A mismatched tag is terminal.
+    for (diagnostic, signal) in [
+        (
+            "fatal: unable to access 'private-url': The requested URL returned error: 503",
+            Some("HTTP 503"),
+        ),
+        (
+            "fatal: unable to access 'private-url': The requested URL returned error: 429",
+            Some("HTTP 429"),
+        ),
+        (
+            "fatal: unable to access 'private-url': Recv failure: Connection reset by peer",
+            Some("GitHub connection interrupted"),
+        ),
+        (
+            "fatal: unable to access 'private-url': The requested URL returned error: 403",
+            None,
+        ),
+        ("fatal: The requested URL returned error: 5030", None),
+        ("fatal: private-url HTTP 503", Some("HTTP 503")),
+        ("remote: secondary rate limit", Some("secondary rate limit")),
+        ("fatal: HTTP 403 denied", None),
+    ] {
+        prepare("");
+        fs::write(dir.join("history-error"), diagnostic).unwrap();
+        let mut child = command_for("report-wave-evidence")
+            .env("INPUT_OPERATION", "coordinate")
+            .env("GH_TOKEN", "offline-fixture")
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        writeln!(input, "{data}").unwrap();
+        if let Some(message) = signal {
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("{}\n", json!(["read-error", message])));
+            writeln!(input, "{data}").unwrap();
+        }
+        drop(input);
+        let status = child.wait_with_output().unwrap();
+        assert!(!status.status.success());
+        let mut extra = String::new();
+        output.read_to_string(&mut extra).unwrap();
+        assert!(extra.is_empty());
+        let diagnostic = String::from_utf8(status.stderr).unwrap();
+        assert!(!diagnostic.contains("private-url"));
+        let (failure, trace) = if signal.is_some() {
+            ("module tag differs from its claimed source", "-c\n-c\n")
+        } else {
+            ("module history Git command failed", "-c\n")
+        };
+        assert!(diagnostic.contains(failure), "{diagnostic}");
+        assert_eq!(fs::read_to_string(&calls).unwrap(), trace);
+    }
     let command = || command_for(COMMAND);
     let run = |reply: &str, vars: &[(&str, &str)], trace: &str| {
         prepare(reply);

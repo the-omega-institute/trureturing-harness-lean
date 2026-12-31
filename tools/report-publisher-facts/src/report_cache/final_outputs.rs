@@ -278,20 +278,26 @@ mod native {
             let dir = build.join("lean-inspector/modules");
             fs::create_dir_all(&dir)?;
             let mut outputs = Outputs::default();
+            // A concurrent test can inherit the locked descriptor until exec.
+            // Release the fixture lock explicitly before testing reacquisition.
+            let guard = lock(root)?;
             for name in ["A", "B"] {
                 for path in report_shard::report_outputs(name) {
                     fs::write(build.join(path), name)?;
                 }
-                outputs.reports(&lock(root)?, std::iter::once(&name.to_owned()))?;
+                outputs.reports(&guard, std::iter::once(&name.to_owned()))?;
             }
             fs::write(build.join("A.olean"), b"known")?;
             fs::write(build.join("B.olean"), b"unrelated")?;
-            outputs.capture(&lock(root)?, ["A.olean".into()])?;
+            outputs.capture(&guard, ["A.olean".into()])?;
             assert!(!outputs.evict(root, 1u128 << 32)?);
             assert_eq!(outputs.0.len(), 7);
-            let guard = lock(root)?;
-            assert!(outputs.evict(root, 1).is_err());
-            drop(guard);
+            let error = outputs.evict(root, 1).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            guard.unlock()?;
             fs::remove_file(dir.join("B.zip.trace"))?;
             assert!(outputs.evict(root, (1u128 << 32) - 1)?);
             assert!(outputs.0.is_empty());
@@ -311,7 +317,9 @@ mod native {
             fs::hard_link(build.join("a"), build.join("b"))?;
             fs::hard_link(build.join("b"), build.join("keep"))?;
             let mut outputs = Outputs::default();
-            outputs.capture(&lock(root)?, ["a".into(), "b".into()])?;
+            let guard = lock(root)?;
+            outputs.capture(&guard, ["a".into(), "b".into()])?;
+            guard.unlock()?;
             assert!(outputs.evict(root, 0)?);
             assert_eq!(build.read_dir()?.count(), 1);
             assert_eq!(fs::read(build.join("keep"))?, b"same");
@@ -330,7 +338,9 @@ mod native {
                 fs::write(&first, b"old")?;
                 fs::write(&file, b"old")?;
                 let mut outputs = Outputs::default();
-                outputs.capture(&lock(root)?, ["a".into(), "sub/z".into()])?;
+                let guard = lock(root)?;
+                outputs.capture(&guard, ["a".into(), "sub/z".into()])?;
+                guard.unlock()?;
                 match fault {
                     "overwrite" => {
                         fs::write(&file, b"new")?;

@@ -2,18 +2,26 @@
 #![cfg(not(verus_keep_ghost))]
 
 use super::cases::NAME;
+use rustix::{
+    io::Errno,
+    process::{kill_process, test_kill_process, test_kill_process_group, Pid, Signal},
+};
 use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::fs::symlink,
+    os::unix::{fs::symlink, process::ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    time::UNIX_EPOCH,
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 pub(super) const MOCK: &str = "REPORT_SESSION_TEST_FIXTURE";
 const RATE_LIMIT: &str = "REPORT_SESSION_TEST_RATE_LIMIT";
+const BLOCK_QUOTA: &str = "REPORT_SESSION_TEST_BLOCK_QUOTA";
+const BLOCK_FOLLOW: &str = "REPORT_SESSION_TEST_BLOCK_FOLLOW";
+const FIXTURE_POLL: Duration = Duration::from_millis(10);
 const COMMAND: &str = "report-compiler-session";
 const REPO: &str = "the-omega-institute/trureturing";
 const SOURCE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -26,6 +34,7 @@ const REPORT: &str = "3333333333333333333333333333333333333333333333333333333333
 const HOST: &str = "TRURETURING_CACHE_RUNTIME_HOST";
 const FILES: &str = "TRURETURING_CACHE_RUNTIME_FILES";
 const FOLLOW: &str = "follow-compiler-plan\n";
+const QUOTA: &str = "gh api rate_limit --jq .resources.core\n";
 const CHECKOUT: &str = "follow-compiler-plan\nrev-parse\nstatus\n";
 const FULL: &str =
     "follow-compiler-plan\nrev-parse\nstatus\ncompiler-source-keys\ncheckout-report-targets\n";
@@ -58,6 +67,19 @@ fn inventory() -> Value {
 pub(super) fn mock(tool: &str, args: &[String]) {
     let dir = PathBuf::from(env::var_os(MOCK).unwrap());
     let operation = args.first().expect("missing session tool operation");
+    if args == ["quota-helper"] {
+        // No inherited output pipes. The lock distinguishes a running helper
+        // from a zombie whose reaping belongs to the system.
+        let probe = PathBuf::from(env::var_os(BLOCK_QUOTA).unwrap());
+        let lock = fs::File::create(probe.join("lock")).unwrap();
+        lock.try_lock().unwrap();
+        fs::write(probe.join("ready"), []).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while probe.exists() && Instant::now() < deadline {
+            thread::sleep(FIXTURE_POLL);
+        }
+        return;
+    }
     let mut calls = fs::OpenOptions::new()
         .append(true)
         .open(dir.join("calls"))
@@ -81,11 +103,33 @@ pub(super) fn mock(tool: &str, args: &[String]) {
                 std::process::exit(1);
             }
             fs::write(dir.join("request"), request).unwrap();
+            if let Some(probe) = env::var_os(BLOCK_FOLLOW) {
+                block_request(Path::new(&probe));
+            }
             fs::read_to_string(dir.join("reply")).unwrap()
         }
         ("gh", "api") => {
             assert_eq!(args, ["api", "rate_limit", "--jq", ".resources.core"]);
             assert!(env::var_os(RATE_LIMIT).is_some());
+            if let Some(probe) = env::var_os(BLOCK_QUOTA) {
+                let probe = PathBuf::from(probe);
+                let mut helper = Command::new(env::current_exe().unwrap())
+                    .arg("quota-helper")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                wait_for("missing quota helper", || {
+                    probe.join("ready").exists().then_some(())
+                });
+                record_pid(&probe);
+                // A successful leader deliberately leaves its helper to the publisher.
+                if !probe.join("complete").exists() {
+                    helper.wait().unwrap();
+                    std::process::exit(1);
+                }
+            }
             // An expired reset on exhausted quota selects the one-second backoff.
             r#"{"remaining":0,"reset":1}"#.into()
         }
@@ -150,6 +194,81 @@ fn tick(input: &mut impl Write, output: &mut impl BufRead) -> Value {
         .expect("missing session response line");
     assert!(!json.iter().any(u8::is_ascii_whitespace), "{line:?}");
     serde_json::from_slice(json).unwrap()
+}
+
+struct ReapPublisher<'a>(&'a mut Child);
+
+impl Drop for ReapPublisher<'_> {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn wait_for<T>(timeout: &str, mut observe: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(value) = observe() {
+            return value;
+        }
+        thread::sleep(FIXTURE_POLL);
+    }
+    panic!("{timeout}");
+}
+
+fn record_pid(dir: &Path) {
+    fs::write(dir.join("pid.tmp"), std::process::id().to_string()).unwrap();
+    fs::rename(dir.join("pid.tmp"), dir.join("pid")).unwrap();
+}
+
+// Hold the command at the first request until the parent stops the group.
+// Bound the wait even if the publisher fails to clean up on regression.
+pub(super) fn block_request(dir: &Path) -> ! {
+    record_pid(dir);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while dir.exists() && Instant::now() < deadline {
+        thread::sleep(FIXTURE_POLL);
+    }
+    std::process::exit(1);
+}
+
+pub(super) fn cancel_request(mut child: Child, dir: &Path, signal: Signal) -> Output {
+    let ready = dir.join("pid");
+    {
+        let guard = ReapPublisher(&mut child);
+        let publisher = &mut *guard.0;
+        let request = wait_for("request did not start", || {
+            assert_eq!(
+                publisher.try_wait().unwrap(),
+                None,
+                "publisher exited before request"
+            );
+            match fs::read_to_string(&ready) {
+                Ok(pid) => Some(Pid::from_raw(pid.parse().unwrap()).unwrap()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => panic!("could not read request pid: {error}"),
+            }
+        });
+        assert_eq!(test_kill_process_group(request), Ok(()));
+        kill_process(Pid::from_child(publisher), signal).unwrap();
+        let status = wait_for("publisher did not stop during request", || {
+            publisher.try_wait().unwrap()
+        });
+        assert_eq!(status.signal(), Some(signal.as_raw()), "{status:?}");
+        assert_eq!(test_kill_process(request), Err(Errno::SRCH));
+    }
+    fs::remove_file(ready).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.stdout.is_empty(), "{output:?}");
+    output
+}
+
+fn stopped_helper(probe: &Path) {
+    assert!(probe.join("ready").exists());
+    let lock = fs::File::open(probe.join("lock")).unwrap();
+    wait_for("live helper after quota response", || lock.try_lock().ok());
 }
 
 pub(super) fn installed(install: &Path) {
@@ -307,6 +426,22 @@ pub(super) fn installed(install: &Path) {
     }
     assert_eq!(fs::read_dir(staged.parent().unwrap()).unwrap().count(), 1);
 
+    {
+        prepare(&accepted);
+        let probe = tempfile::tempdir_in(&dir).unwrap();
+        let mut child = command()
+            .env("PARENT_RUN", "71")
+            .env(BLOCK_FOLLOW, probe.path())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"null\n").unwrap();
+        cancel_request(child, probe.path(), Signal::TERM);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), FOLLOW);
+        assert_eq!(request(), json!({"preferred_run":71,"session":null}));
+        assert_eq!(fs::read(&staged).unwrap(), b"previous plan\n");
+    }
+
+    // Retry the interrupted follow against the same staged plan.
     prepare(&accepted);
     let mut child = command().env("PARENT_RUN", "71").spawn().unwrap();
     let mut input = child.stdin.take().unwrap();
@@ -349,12 +484,38 @@ pub(super) fn installed(install: &Path) {
     assert_eq!(fs::metadata(&staged).unwrap().modified().unwrap(), modified);
 
     fs::write(&staged, b"previous plan\n").unwrap();
+    for signal in [Signal::TERM, Signal::INT] {
+        prepare(&accepted);
+        let probe = tempfile::tempdir_in(&dir).unwrap();
+        let mut child = command()
+            .env("PARENT_RUN", "71")
+            .env(RATE_LIMIT, "1")
+            .env(BLOCK_QUOTA, probe.path())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"null\n").unwrap();
+        cancel_request(child, probe.path(), signal);
+        stopped_helper(probe.path());
+        assert_eq!(
+            fs::read_to_string(&calls).unwrap(),
+            format!("{FOLLOW}{QUOTA}")
+        );
+        assert_eq!(fs::read(&staged).unwrap(), b"previous plan\n");
+        fs::remove_file(dir.join("request-before-rate-limit")).unwrap();
+    }
+    let probe = tempfile::tempdir_in(&dir).unwrap();
+    fs::write(probe.path().join("complete"), []).unwrap();
     let recovered = run(
         &accepted,
-        &[("PARENT_RUN", "71"), (RATE_LIMIT, "1")],
-        &format!("{FOLLOW}gh api rate_limit --jq .resources.core\n{FULL}"),
+        &[
+            ("PARENT_RUN", "71"),
+            (RATE_LIMIT, "1"),
+            (BLOCK_QUOTA, probe.path().to_str().unwrap()),
+        ],
+        &format!("{FOLLOW}{QUOTA}{FULL}"),
     );
     assert!(recovered.status.success(), "{recovered:?}");
+    stopped_helper(probe.path());
     assert_eq!(
         recovered.stderr,
         b"GitHub rate limit during Report observation. Resuming in 1s.\n",

@@ -43,6 +43,7 @@ enum Post {
     Accepted(u64),
     Rejected,
     Lost,
+    Block,
 }
 
 impl Post {
@@ -50,6 +51,7 @@ impl Post {
         match self {
             Self::Accepted(id) => (0, format!(r#"{ACCEPTED}{{"workflow_run_id":{id}}}"#), ""),
             Self::Rejected => (1, REJECTED.into(), "invalid inputs"),
+            Self::Block => unreachable!(),
             Self::Lost => (1, LOST.into(), "unexpected end of JSON input"),
         }
     }
@@ -162,6 +164,9 @@ pub(super) fn mock(tool: &str, args: &[String]) {
             record(json!({"token": var("GH_TOKEN"), "payload": payload}));
             if post {
                 let reply = posts.get(exchange).copied().unwrap_or(Post::Rejected);
+                if reply == Post::Block {
+                    super::session::block_request(&dir);
+                }
                 let (code, stdout, stderr) = reply.response();
                 print!("{stdout}");
                 io::stdout().flush().unwrap();
@@ -232,8 +237,8 @@ fn exercise(
     let mut stdin = tempfile::tempfile_in(&scratch).unwrap();
     stdin.write_all(request.as_bytes()).unwrap();
     stdin.rewind().unwrap();
-    let output = Command::new(install.join(NAME))
-        .arg("report-dispatch-batch")
+    let mut cmd = Command::new(install.join(NAME));
+    cmd.arg("report-dispatch-batch")
         .current_dir(&dir)
         .env_clear()
         .env("PATH", dir.parent().unwrap().join("bin"))
@@ -257,9 +262,18 @@ fn exercise(
         .env("PHASE", "current")
         .env("SOURCE", SOURCE)
         .envs(overrides.iter().copied())
-        .stdin(stdin)
-        .output()
-        .unwrap();
+        .stdin(stdin);
+    let output = if posts.first() == Some(&Post::Block) {
+        use std::process::Stdio;
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        super::session::cancel_request(child, &dir, rustix::process::Signal::TERM)
+    } else {
+        cmd.output().unwrap()
+    };
     assert_eq!(fs::read_to_string(job_output).unwrap(), "previous=value\n");
     let calls = recorded_calls(&dir);
     let file = runner.join("report-progress").join(PLAN);
@@ -377,6 +391,9 @@ impl Run {
                     "source": SOURCE, "compiler_run": "42", "compiler_attempt": "6",
                 },
             }}]));
+            if *post == Post::Block {
+                break;
+            }
             let observation = &mut self.calls[expected.len()][2]["observation"];
             assert!(observation["now"].as_u64().is_some_and(|now| now > 0));
             observation["now"] = Value::Null;
@@ -450,6 +467,9 @@ pub(super) fn check(root: &Path, install: &Path) {
     let invalid = input.replace(SOURCE, &uppercase);
     run("uppercase-source", &[("SOURCE", &uppercase)], &invalid, &[]).denied();
     run("trailing-json", &[], &format!("{input}\n{{}}"), &[]).denied();
+
+    let blocked = run("cancel-post", &[], &input, &[Post::Block]);
+    blocked.dispatched("current", &[5], PLAN_BYTES, &[Post::Block], 0);
 
     let posts = [Post::Accepted(91), Post::Accepted(92)];
     let accepted = run("accepted", &[], &input, &posts);

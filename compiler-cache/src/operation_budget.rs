@@ -22,27 +22,65 @@ pub fn output_until(
 #[cfg(not(verus_keep_ghost))]
 pub fn capture(
     command: &mut std::process::Command,
+    stop: impl FnMut(std::time::Instant, bool) -> bool,
+) -> std::io::Result<(std::process::Output, bool)> {
+    capture_inner(command, None, stop)
+}
+
+// A compiler observer can own a separate GitHub process group. On cancellation
+// let the observer finish that group before reaping the observer itself.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn compiler_output(
+    command: &mut std::process::Command,
+    request: &[u8],
+) -> std::io::Result<std::process::Output> {
+    capture_inner(command, Some(request), |_, _| false).map(|(output, _)| output)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (compiler && !completed),
+))]
+fn notify_observer(compiler: bool, completed: bool) -> bool {
+    compiler && !completed
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn capture_inner(
+    command: &mut std::process::Command,
+    compiler_request: Option<&[u8]>,
     mut stop: impl FnMut(std::time::Instant, bool) -> bool,
 ) -> std::io::Result<(std::process::Output, bool)> {
+    use crate::child_group;
     use rustix::fs::OFlags;
-    use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
-    use std::io::{ErrorKind, Read};
+    use std::io::{ErrorKind, Read, Write};
     use std::os::unix::process::CommandExt;
     use std::process::{Output, Stdio};
     use std::time::{Duration, Instant};
 
+    let mask = child_group::InterruptMask::block()?;
+    mask.check()?;
+    mask.restore_in_child(command);
+    let mut request = compiler_request.unwrap_or_default();
     let mut child = command
         .process_group(0)
-        .stdin(Stdio::null())
+        .stdin(if request.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let start = Instant::now();
-    let pid = Pid::from_child(&child);
-    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let mut sent = Ok(());
+    let mut cancellation = None;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let result: std::io::Result<_> = (|| {
+        let mut input = child.stdin.take();
+        if let Some(pipe) = &input {
+            rustix::fs::fcntl_setfl(pipe, OFlags::NONBLOCK)?;
+        }
         let mut out = child.stdout.take().expect("piped stdout");
         let mut err = child.stderr.take().expect("piped stderr");
         rustix::fs::fcntl_setfl(&out, OFlags::NONBLOCK)?;
@@ -60,35 +98,70 @@ pub fn capture(
             Ok(false)
         };
         loop {
-            let sizes = (stdout.len(), stderr.len());
+            if let Some(signal) = mask.pending()? {
+                cancellation = Some(signal);
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let sizes = (stdout.len(), stderr.len(), request.len());
+            if let Some(pipe) = &mut input {
+                match pipe.write(request) {
+                    Ok(0) => sent = Err(ErrorKind::WriteZero.into()),
+                    Ok(n) => request = &request[n..],
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                    Err(e) => sent = Err(e),
+                }
+                if request.is_empty() || sent.is_err() {
+                    input = None;
+                }
+            }
             let out_done = read(&mut out, &mut stdout)?;
             let err_done = read(&mut err, &mut stderr)?;
             // Observe exit without freeing the group ID. A stop concurrent
             // with both EOFs must still clean up helpers that closed stdio.
-            let complete = out_done
-                && err_done
-                && match rustix::process::waitid(WaitId::Pid(pid), options) {
-                    Ok(status) => status.is_some(),
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(e) => return Err(e.into()),
-                };
+            let complete = out_done && err_done && child_group::group_exited(&child)?;
             if stop(start, complete) {
                 return Ok(true);
             }
             if complete {
                 return Ok(false);
             }
-            if sizes == (stdout.len(), stderr.len()) {
+            if sizes == (stdout.len(), stderr.len(), request.len()) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
     })();
-    if !matches!(result, Ok(false)) {
-        let _ = rustix::process::kill_process_group(pid, Signal::KILL);
-        let _ = child.kill();
+    // ECHILD means the group leader is no longer ours to signal.
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Err(error),
+        _ => {}
     }
-    let status = child.wait()?;
+    if notify_observer(compiler_request.is_some(), matches!(result, Ok(false))) {
+        use rustix::process::{Pid, Signal};
+        let pid = Pid::from_child(&child);
+        // The observer can inherit an ignored TERM while INT is enabled.
+        // Resume a stopped observer so it can reap its private request group.
+        let signal = cancellation.unwrap_or(Signal::TERM);
+        let _ = rustix::process::kill_process_group(pid, signal);
+        let _ = rustix::process::kill_process_group(pid, Signal::CONT);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match child_group::group_exited(&child) {
+                Ok(false) => std::thread::sleep(Duration::from_millis(1)),
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Err(e),
+                _ => break,
+            }
+        }
+    }
+    let status = child_group::finish_group(&mut child)?;
     let stopped = result?;
+    mask.check()?;
+    if status.success() {
+        sent?;
+        if !request.is_empty() {
+            return Err(ErrorKind::WriteZero.into());
+        }
+    }
     Ok((
         Output {
             status,

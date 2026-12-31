@@ -6,10 +6,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     error::Error,
-    io::{self, Write},
+    io,
     os::unix::process::ExitStatusExt,
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -26,7 +26,13 @@ pub(crate) fn read(
     preferred: Option<u64>,
     session: Option<&Value>,
 ) -> Result<Value> {
-    read_with(compiler, source, preferred, session, execute)
+    read_with(
+        compiler,
+        source,
+        preferred,
+        session,
+        crate::operation_budget::compiler_output,
+    )
 }
 
 fn read_with(
@@ -52,25 +58,6 @@ fn read_with(
         Ok(Value::Null)
     })?;
     Ok(serde_json::from_slice(&stdout)?)
-}
-
-fn execute(command: &mut Command, request: &[u8]) -> io::Result<Output> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // Only the selected run, attempt, artifact id and digest go to stdin.
-    let sent = child
-        .stdin
-        .take()
-        .expect("piped compiler request")
-        .write_all(request);
-    let result = child.wait_with_output()?;
-    if result.status.success() {
-        sent?;
-    }
-    Ok(result)
 }
 
 fn checked_stdout(source: &str, output: Output) -> Result<Vec<u8>> {

@@ -414,6 +414,7 @@ mod native {
         version: String,
         shards: BTreeMap<String, Value>,
         inherited: BTreeMap<String, Value>,
+        scheduled: Names,
         assigned: Vec<(String, Keys)>,
     }
 
@@ -468,9 +469,9 @@ mod native {
                 }
             }
             let mut assigned = Vec::new();
-            let mut seen = BTreeSet::new();
+            let mut scheduled = Names::new();
             for name in lanes.iter().flatten() {
-                if !groups.contains_key(name) || !seen.insert(name) {
+                if !groups.contains_key(name) || !scheduled.insert(name.clone()) {
                     return Err("invalid Report lane assignment".into());
                 }
             }
@@ -485,6 +486,7 @@ mod native {
                 version,
                 shards,
                 inherited: serde_json::from_value(value["inherited"].take())?,
+                scheduled,
                 assigned,
             })
         }
@@ -506,10 +508,21 @@ mod native {
                 missing.insert(name.as_str(), (asset, fingerprint));
             }
             let found = partials(remote, &self.version, &missing)?;
+            // The planner assigns every unconfirmed group. A truncated
+            // assignment must not turn a missing sibling into success.
+            let mut outstanding = BTreeSet::new();
+            for (name, digest) in found {
+                if digest.is_none() {
+                    if !self.scheduled.contains(name) {
+                        return Err(format!("unassigned pending Report group: {name}").into());
+                    }
+                    outstanding.insert(name);
+                }
+            }
             let done: Vec<_> = self
                 .assigned
                 .iter()
-                .map(|(name, _)| !matches!(found.get(name.as_str()), Some(None)))
+                .map(|(name, _)| !outstanding.contains(name.as_str()))
                 .collect();
             let mut assigned = self.assigned;
             Ok(super::pending(&done)
@@ -1258,6 +1271,15 @@ mod native {
                 Lane::open(remote, start).err().unwrap().to_string(),
                 "conflicting partials for module shard: Y"
             );
+        }
+
+        #[test]
+        fn an_unassigned_group_must_be_complete_even_outside_this_lane() {
+            let (mut start, remote) = assigned();
+            start.plan["lanes"] = json!([["Z"]]);
+            start.plan["inherited"]["Z"] = start.plan["shards"]["Z"].clone();
+            let err = Lane::open(remote, start).err().unwrap();
+            assert_eq!(err.to_string(), "unassigned pending Report group: Y");
         }
 
         #[test]

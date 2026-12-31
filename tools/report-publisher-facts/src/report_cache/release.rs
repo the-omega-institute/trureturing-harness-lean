@@ -138,13 +138,17 @@ impl Asset<'_> {
         let mut hash = Sha256::new();
         let mut signed = None;
         for attempt in 0..5 {
-            let mut use_api = false;
+            let mut fallback = false;
             let mut refresh = String::new();
             let failed = loop {
                 if Instant::now() >= deadline {
                     return Err(Failure::invalid(DEADLINE));
                 }
                 let cdn = signed.is_some();
+                // Only a whole-file read can check the catalog digest. Bind
+                // every header request to its original asset ID, even after
+                // a retry or redirect refresh. Names can be reused.
+                let use_api = header || fallback;
                 let endpoint = if use_api { &api } else { &public };
                 // The Report publisher refreshes every unsigned redirect
                 // request. Never rewrite the CDN's signed query.
@@ -188,7 +192,7 @@ impl Asset<'_> {
                         file.flush()?;
                         return Ok(());
                     }
-                    Action::Api => use_api = true,
+                    Action::Api => fallback = true,
                     Action::Redirect => {
                         let response = reply?;
                         signed = Some(
@@ -205,7 +209,7 @@ impl Asset<'_> {
                     }
                     Action::Refresh => {
                         signed = None;
-                        use_api = false;
+                        fallback = false;
                         refresh = format!("?retry={:032x}", fastrand::u128(..));
                     }
                     Action::Retry => break Failure::http(status),
@@ -314,6 +318,64 @@ mod tests {
             .status(code)
             .body(Body::builder().data(data))
             .unwrap()
+    }
+
+    #[test]
+    fn probes_bind_the_catalog_id_on_initial_read_and_after_expiry() {
+        let sha = "a".repeat(64);
+        let a = Asset {
+            size: 99,
+            ..asset(&sha)
+        };
+        let mut calls = 0;
+        let cdn = "https://release-assets.githubusercontent.com/selected";
+        let bytes = a
+            .header(
+                Instant::now() + Duration::from_secs(20),
+                |req| {
+                    calls += 1;
+                    assert_eq!(req.range.as_deref(), Some("bytes=0-74"));
+                    if matches!(calls, 1 | 3) {
+                        assert!(req.api);
+                        assert_eq!(
+                            req.url.split('?').next().unwrap(),
+                            format!("https://api.github.com/repos/{REPO}/releases/assets/123")
+                        );
+                        assert_eq!(req.refresh, calls == 3);
+                        return Ok(Response::builder()
+                            .status(302)
+                            .header("location", cdn)
+                            .body(Body::builder().data(""))
+                            .unwrap());
+                    }
+                    assert!(!req.api && !req.refresh);
+                    assert_eq!(req.url, cdn);
+                    match calls {
+                        2 => Err(Failure::http(618)),
+                        4 => Ok(Response::builder()
+                            .status(206)
+                            .header("content-range", "bytes 0-74/99")
+                            .body(Body::builder().data(vec![7u8; 75]))
+                            .unwrap()),
+                        _ => panic!("unexpected GET"),
+                    }
+                },
+                |_| panic!("unexpected retry"),
+            )
+            .unwrap();
+        assert_eq!(bytes, [7; 75]);
+        assert_eq!(calls, 4);
+        let removed = a
+            .header(
+                Instant::now() + Duration::from_secs(20),
+                |req| {
+                    assert!(req.api);
+                    Err(Failure::http(404))
+                },
+                |_| panic!("unexpected retry"),
+            )
+            .unwrap_err();
+        assert_eq!(removed.status, Some(404));
     }
 
     #[test]

@@ -189,14 +189,31 @@ fn retry_transport(denied: bool, transient: bool, interrupted: bool) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 fn stream_reset(text: &str) -> bool {
-    // Git may report HTTP 200 before a curl error in the response stream.
+    let unsigned_decimal = |field: &str| {
+        field.bytes().all(|byte| byte.is_ascii_digit()) && field.parse::<u32>().is_ok()
+    };
     text.lines()
-        .filter_map(|line| line.strip_prefix("error: rpc failed; "))
-        .map(|rpc| rpc.strip_prefix("http 200 ").unwrap_or(rpc))
-        .filter_map(|rpc| rpc.strip_prefix("curl 92 http/2 stream "))
+        .filter_map(|line| {
+            if let Some(rpc) = line.strip_prefix("error: rpc failed; ") {
+                // Git may report HTTP 200 before a curl error in the response stream.
+                return rpc
+                    .strip_prefix("http 200 ")
+                    .unwrap_or(rpc)
+                    .strip_prefix("curl 92 ");
+            }
+            // The initial ls-remote GET reports curl's detail without an RPC error code.
+            let (path, suffix) = line
+                .strip_prefix("fatal: unable to access 'https://github.com/")?
+                .split_once('\'')?;
+            if path.is_empty() || path.contains(char::is_whitespace) {
+                return None;
+            }
+            suffix.strip_prefix(": ")
+        })
+        .filter_map(|message| message.strip_prefix("http/2 stream "))
         .filter_map(|stream| stream.split_once(' '))
         .any(|(id, detail)| {
-            if id.parse::<u32>().is_err() {
+            if !unsigned_decimal(id) {
                 return false;
             }
             if detail == "was reset" {
@@ -206,10 +223,8 @@ fn stream_reset(text: &str) -> bool {
                 .strip_prefix("was not closed cleanly: ")
                 .and_then(|error| error.split_once(" (err "))
                 .is_some_and(|(reason, code)| {
-                    !reason.is_empty()
-                        && code
-                            .strip_suffix(')')
-                            .is_some_and(|code| code.parse::<u32>().is_ok())
+                    !reason.trim().is_empty()
+                        && code.strip_suffix(')').is_some_and(unsigned_decimal)
                 })
         })
 }
@@ -314,12 +329,16 @@ mod tests {
 
     const HISTORY_RESET: &str = "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: INTERNAL_ERROR (err 2)\n\
                                 fatal: expected flush after ref listing\n";
+    const LS_REMOTE_RESET: &str = "fatal: unable to access 'https://github.com/owner/repo.git/': HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)\n";
 
     #[test]
     fn history_stream_reset_uses_the_existing_read_retry_budget() {
         for diagnostic in [
             HISTORY_RESET,
+            LS_REMOTE_RESET,
+            "fatal: unable to access 'https://github.com/owner/repo.git/': HTTP/2 stream 3 was reset\r\n",
             "error: RPC failed; HTTP 200 curl 92 HTTP/2 stream 3 was not closed cleanly: CANCEL (err 8)\r\n",
+            "error: RPC failed; curl 92 HTTP/2 stream 0 was not closed cleanly: CANCEL (err 8)",
             "error: RPC failed; curl 92 HTTP/2 stream 19 was reset\n",
         ] {
             let signal = read_signal(diagnostic.as_bytes());
@@ -344,12 +363,13 @@ mod tests {
     }
 
     #[test]
-    fn history_stream_reset_respects_http_errors_and_requires_a_git_rpc_diagnostic() {
+    fn history_stream_reset_respects_http_errors_and_requires_a_git_diagnostic() {
         for diagnostic in [
             "error: RPC failed; curl 92 Stream error in the HTTP/2 framing layer",
             "error: RPC failed; curl 18 HTTP/2 stream 5 was not closed cleanly: INTERNAL_ERROR (err 2)",
             "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly",
             "error: RPC failed; curl 92 HTTP/2 stream invalid was reset",
+            "error: RPC failed; curl 92 HTTP/2 stream +5 was reset",
             "remote: error: RPC failed; curl 92 HTTP/2 stream 5 was reset",
             "error: RPC failed; curl 92\nremote: HTTP/2 stream 5 was reset",
             "fatal: Authentication failed for 'https://github.com/example/repo.git/'",
@@ -358,12 +378,14 @@ mod tests {
         ] {
             assert_eq!(read_signal(diagnostic.as_bytes()), None, "{diagnostic}");
         }
-        for status in [401, 403] {
-            let denied =
-                format!("{HISTORY_RESET}fatal: The requested URL returned error: {status}");
-            assert_eq!(read_signal(denied.as_bytes()), None);
-            let closed = format!("{denied}\nfatal: the remote end hung up unexpectedly");
-            assert_eq!(read_signal(closed.as_bytes()), None);
+        for diagnostic in [HISTORY_RESET, LS_REMOTE_RESET] {
+            for status in [401, 403] {
+                let denied =
+                    format!("{diagnostic}fatal: The requested URL returned error: {status}");
+                assert_eq!(read_signal(denied.as_bytes()), None);
+                let closed = format!("{denied}\nfatal: the remote end hung up unexpectedly");
+                assert_eq!(read_signal(closed.as_bytes()), None);
+            }
         }
         for (status, signal, decision) in [
             (429, "HTTP 429", json!("quota")),
@@ -374,6 +396,22 @@ mod tests {
             );
             assert_eq!(read_signal(diagnostic.as_bytes()), Some(signal));
             assert_eq!(response(&json!(["read", signal, "", 0])), Some(decision));
+        }
+    }
+
+    #[test]
+    fn ls_remote_requires_a_complete_local_diagnostic() {
+        let injected = format!("remote: {LS_REMOTE_RESET}");
+        for diagnostic in [
+            injected.as_str(),
+            "HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2)",
+            "fatal: unable to access 'https://other.example/owner/repo.git/': HTTP/2 stream 1 was reset",
+            "fatal: unable to access 'https://github.com/owner/repo.git/: HTTP/2 stream 1 was reset",
+            "fatal: unable to access 'https://github.com/owner/repo.git/': HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR (err 2",
+            "fatal: unable to access 'https://github.com/owner/repo.git/': HTTP/2 stream +1 was reset",
+            "fatal: unable to access 'https://github.com/owner/repo.git/': HTTP/2 stream 4294967296 was reset",
+        ] {
+            assert_eq!(read_signal(diagnostic.as_bytes()), None, "{diagnostic}");
         }
     }
 }

@@ -1,7 +1,10 @@
-//! Read the pinned checkout for missing catalog siblings or a complete final lane.
+//! Read the pinned checkout for catalog siblings, one lane, or the full Report plan.
 #![cfg(not(verus_keep_ghost))]
 use super::{batch::canonical, catalog_policy::starts_object};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{
+    de::{DeserializeOwned, IgnoredAny},
+    Deserialize, Serialize,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,9 +26,10 @@ struct Reply {
 }
 
 #[derive(Deserialize)]
-struct Compiler<M> {
+struct Compiler<M, E> {
     targets: Rows,
     modules: Option<M>,
+    external: Option<E>,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +45,14 @@ pub(crate) struct Projection {
     pub(crate) reported: BTreeMap<String, String>,
     pub(crate) utilities: BTreeMap<String, Value>,
 }
+
+enum Scope<'a> {
+    Full,
+    Assigned(&'a [String]),
+    Siblings(&'a [String]),
+}
+
+pub(super) type External = BTreeMap<String, Vec<String>>;
 
 #[derive(Serialize)]
 struct Checkout<'a> {
@@ -62,8 +74,13 @@ fn checkout(
     missing: &[String],
     run: impl FnMut(&mut Command) -> io::Result<Output>,
 ) -> Result<Keys> {
-    let (_, reply) =
-        query::<serde::de::IgnoredAny, Reply>(reader, root, manifest, Some(missing), run)?;
+    let (_, reply, _) = query::<IgnoredAny, Reply, IgnoredAny>(
+        reader,
+        root,
+        manifest,
+        Scope::Siblings(missing),
+        run,
+    )?;
     let rows = reply.targets;
     // The caller intersects the full projection with the recorded catalog.
     rows.into_iter()
@@ -80,24 +97,59 @@ fn checkout(
 
 // Only the selected worker package supplies the ignored Inspector manifest.
 // The separately pinned planner owns both commands, including on re-entry.
-pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
+fn installed() -> Result<(Option<PathBuf>, PathBuf)> {
     let worker = env::var_os("TRURETURING_REPORT_WORKER_RUNTIME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_file())
         .ok_or("missing installed Report worker")?;
     let manifest = worker.canonicalize()?.with_file_name("runtime-files.txt");
     let reader = env::var_os("TRURETURING_REPORT_TARGETS").map(PathBuf::from);
-    let (sources, projection) = query(reader.as_deref(), root, &manifest, None, Command::output)?;
+    Ok((reader, manifest))
+}
+
+pub(super) struct Assignment {
+    pub sources: Sources,
+    pub projection: Projection,
+    pub external: Option<External>,
+    pub manifest: PathBuf,
+}
+
+pub(super) fn assigned(root: &Path, names: &[String]) -> Result<Assignment> {
+    let (reader, manifest) = installed()?;
+    let (sources, projection, external) = query(
+        reader.as_deref(),
+        root,
+        &manifest,
+        Scope::Assigned(names),
+        Command::output,
+    )?;
+    Ok(Assignment {
+        sources: sources.ok_or("missing checkout modules")?,
+        projection,
+        external,
+        manifest,
+    })
+}
+
+pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
+    let (reader, manifest) = installed()?;
+    let (sources, projection, _) = query::<_, _, IgnoredAny>(
+        reader.as_deref(),
+        root,
+        &manifest,
+        Scope::Full,
+        Command::output,
+    )?;
     Ok((sources.ok_or("missing checkout modules")?, projection))
 }
 
-fn query<M: DeserializeOwned, R: DeserializeOwned>(
+fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
     reader: Option<&Path>,
     root: &Path,
     manifest: &Path,
-    missing: Option<&[String]>,
+    scope: Scope<'_>,
     mut run: impl FnMut(&mut Command) -> io::Result<Output>,
-) -> Result<(Option<M>, R)> {
+) -> Result<(Option<M>, R, Option<E>)> {
     let reader = reader
         .filter(|path| path.is_absolute())
         .ok_or("TRURETURING_REPORT_TARGETS must be an absolute path")?;
@@ -113,7 +165,11 @@ fn query<M: DeserializeOwned, R: DeserializeOwned>(
     };
 
     // The compiler needs the ignored Inspector sources from the hosted runtime.
-    let Compiler::<M> { targets, modules } = serde_json::from_slice(&read(
+    let Compiler::<M, E> {
+        targets,
+        modules,
+        external,
+    } = serde_json::from_slice(&read(
         Command::new(reader)
             .arg("compiler-source-keys")
             .env(HOST, root.canonicalize()?)
@@ -124,14 +180,18 @@ fn query<M: DeserializeOwned, R: DeserializeOwned>(
                     .replace('\r', "\n"),
             ),
     )?)?;
-    if missing.is_none() && modules.is_none() {
+    let siblings = matches!(scope, Scope::Siblings(_));
+    if !siblings && modules.is_none() {
         return Err("missing checkout modules".into());
     }
-    let requested = missing.map(|names| {
-        let mut ordered: Vec<_> = names.iter().map(String::as_str).collect();
-        ordered.sort_unstable();
-        ordered
-    });
+    let requested = match scope {
+        Scope::Full => None,
+        Scope::Assigned(names) | Scope::Siblings(names) => {
+            let mut ordered: Vec<_> = names.iter().map(String::as_str).collect();
+            ordered.sort_unstable();
+            Some(ordered)
+        }
+    };
     let directory = tempfile::tempdir()?;
     let request = std::path::absolute(directory.path())?.join("checkout.json");
     fs::write(
@@ -139,9 +199,10 @@ fn query<M: DeserializeOwned, R: DeserializeOwned>(
         canonical(Checkout {
             scope_roots: requested
                 .as_ref()
+                .filter(|_| siblings)
                 .map(|names| names.iter().copied().collect()),
             requested,
-            restore_only: missing.is_some(),
+            restore_only: siblings,
             targets,
         })?,
     )?;
@@ -153,7 +214,7 @@ fn query<M: DeserializeOwned, R: DeserializeOwned>(
             .env_remove(FILES),
     )?;
 
-    Ok((modules, serde_json::from_slice(&rows)?))
+    Ok((modules, serde_json::from_slice(&rows)?, external))
 }
 
 #[cfg(test)]
@@ -190,11 +251,11 @@ mod tests {
         for fail in [0, 1, 2] {
             let mut calls = 0;
             let mut request = PathBuf::new();
-            let result = query::<Sources, Projection>(
+            let result = query::<Sources, Projection, IgnoredAny>(
                 Some(Path::new(READER)),
                 root,
                 &manifest,
-                None,
+                Scope::Full,
                 |cmd| {
                     calls += 1;
                     assert_eq!(cmd.get_program(), OsStr::new(READER));
@@ -233,7 +294,7 @@ mod tests {
                 assert!(!request.parent().unwrap().exists());
             }
             if fail == 0 {
-                let (sources, projection) = result?;
+                let (sources, projection, _) = result?;
                 assert_eq!(sources.unwrap()["A"].source, "src/A.lean");
                 assert_eq!(
                     projection.utilities[&projection.reported["A"]]["claimModule"],
@@ -242,6 +303,51 @@ mod tests {
             } else {
                 assert!(result.is_err());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assigned_projection_keeps_external_imports_and_never_requests_a_supplement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest = dir.path().join("runtime-files.txt");
+        fs::write(&manifest, "Inspector.lean\\n")?;
+        let names = ["B".into(), "A".into()];
+        let (_, _, external) = query::<Sources, Projection, External>(
+            Some(Path::new(READER)),
+            dir.path(),
+            &manifest,
+            Scope::Assigned(&names),
+            |cmd| {
+                if let Some(request) = cmd.get_args().nth(1) {
+                    assert_eq!(
+                        fs::read_to_string(request)?.trim_end(),
+                        r#"{"requested":["A","B"],"restore_only":false,"scope_roots":null,"targets":{}}"#
+                    );
+                    return Ok(reply(0, REPORT));
+                }
+                Ok(reply(
+                    0,
+                    r#"{"modules":{},"targets":{},"external":{"A":["Archive.M"]}}"#,
+                ))
+            },
+        )?;
+        assert_eq!(external.unwrap()["A"], ["Archive.M"]);
+        for scope in [Scope::Assigned(&names), Scope::Siblings(&names)] {
+            let result = query::<Sources, Projection, External>(
+                Some(Path::new(READER)),
+                dir.path(),
+                &manifest,
+                scope,
+                |_| {
+                    let mut output = reply(0, COMPILER);
+                    output.status = ExitStatus::from_raw(libc::SIGKILL);
+                    Ok(output)
+                },
+            );
+            let error = result.err().expect("killed planner returned a projection");
+            assert!(error.to_string().contains("checkout reader failed"));
+            assert!(!error.is::<io::Error>());
         }
         Ok(())
     }

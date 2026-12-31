@@ -201,6 +201,14 @@ mod native {
     }
 
     pub fn read(reader: &mut Option<Reader>, request: Value) -> Result<Value> {
+        read_with_mask(reader, request, None)
+    }
+
+    pub(crate) fn read_with_mask(
+        reader: &mut Option<Reader>,
+        request: Value,
+        mask: Option<&InstallMask>,
+    ) -> Result<Value> {
         let (root, stage, live, expected, local, invalid): (
             PathBuf,
             PathBuf,
@@ -211,7 +219,7 @@ mod native {
         ) = serde_json::from_value(request)?;
         let hashes: Vec<_> = expected.into_iter().collect();
         Ok(json!(read_ordered(
-            reader, root, &stage, &live, &hashes, local, invalid, None
+            reader, root, &stage, &live, &hashes, local, invalid, mask
         )?))
     }
 

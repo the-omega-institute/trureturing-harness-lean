@@ -1,0 +1,779 @@
+//! Prepare the assigned Report inputs once, before the first publication attempt.
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(verus_keep_ghost)]
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
+
+// Keep the pinned planner's distinction between external and internal
+// imports. Only the external set reaches this test.
+#[cfg_attr(verus_keep_ghost, verus_spec(keep => ensures
+    keep == (name.len() >= 7 && name@[0] == 65 && name@[1] == 114 &&
+        name@[2] == 99 && name@[3] == 104 && name@[4] == 105 &&
+        name@[5] == 118 && name@[6] == 101 &&
+        (name.len() == 7 || name@[7] == 46)),
+))]
+fn archive(name: &[u8]) -> bool {
+    name.len() >= 7
+        && name[0] == 65
+        && name[1] == 114
+        && name[2] == 99
+        && name[3] == 104
+        && name[4] == 105
+        && name[5] == 118
+        && name[6] == 101
+        && (name.len() == 7 || name[7] == 46)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn closed<K>(graph: Map<K,Vec<K>>, scope: Set<K>) -> bool {
+        forall|n:K| #[trigger] scope.contains(n) && graph.dom().contains(n)
+            ==> graph[n]@.to_set().subset_of(scope)
+    }
+}
+
+// A successful walk is the least dependency-closed set containing all
+// direct Report inputs. The planner may report the same input many times.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires obeys_cmp::<K>(), graph@.dom().finite(),
+    ensures
+        result.is_none() ==> !(exists|s:Set<K>| roots@.to_set().subset_of(s) &&
+            #[trigger] closed(graph@,s) && s.subset_of(graph@.dom())),
+        result is Some ==> {
+        let set = result.unwrap();
+        &&& roots@.to_set().subset_of(set@)
+        &&& set@.subset_of(graph@.dom())
+        &&& closed(graph@,set@)
+        &&& forall|s:Set<K>| roots@.to_set().subset_of(s) && #[trigger] closed(graph@,s) ==> set@.subset_of(s)
+    },
+))]
+fn closure<K: Ord + Copy>(graph: &BTreeMap<K, Vec<K>>, roots: Vec<K>) -> Option<BTreeSet<K>> {
+    let mut stack = roots;
+    let mut seen = BTreeSet::<K>::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            graph@.dom().finite(), obeys_cmp::<K>(),
+            seen@.finite(), seen@.subset_of(graph@.dom()),
+            roots@.to_set().subset_of(seen@ + stack@.to_set()),
+            forall|n:K| #[trigger] seen@.contains(n) ==> graph@[n]@.to_set().subset_of(seen@ + stack@.to_set()),
+            forall|s:Set<K>| roots@.to_set().subset_of(s) && #[trigger] closed(graph@,s) ==> (seen@ + stack@.to_set()).subset_of(s),
+        decreases graph@.dom().difference(seen@).len(), stack.len(),
+    ))]
+    while !stack.is_empty() {
+        let name = take(&mut stack)?;
+        if !seen.contains(&name) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|s:Set<K>| roots@.to_set().subset_of(s) && #[trigger] closed(graph@,s) &&
+                    s.subset_of(graph@.dom()) implies graph@.dom().contains(name) by {
+                    assert(s.contains(name));
+                }
+            }
+            let deps = graph.get(&name)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                graph@.dom().lemma_set_insert_diff_decreases(seen@, name);
+                assert forall|s:Set<K>| roots@.to_set().subset_of(s) && #[trigger] closed(graph@,s)
+                    implies deps@.to_set().subset_of(s) by {
+                    assert(s.contains(name));
+                }
+            }
+            seen.insert(name);
+            extend(&mut stack, deps);
+        }
+    }
+    Some(seen)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(name =>
+    ensures name.is_some() == (old(s).len()>0),
+        name is Some ==> old(s)@.to_set() == s@.to_set().insert(name.unwrap()) && s.len() < old(s).len(),
+))]
+fn take<K: Copy>(s: &mut Vec<K>) -> Option<K> {
+    let item = s.pop()?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(old(s)@ =~= s@.push(item));
+        s@.lemma_push_to_set_commute(item);
+    }
+    Some(item)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures s@.to_set() == old(s)@.to_set() + deps@.to_set(),
+))]
+fn extend<K: Copy>(s: &mut Vec<K>, deps: &[K]) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= deps.len(),
+            old(s)@.to_set().subset_of(s@.to_set()),
+            s@.to_set().subset_of(old(s)@.to_set() + deps@.to_set()),
+            forall|j:int| 0 <= j < i ==> s@.to_set().contains(#[trigger] deps@[j]),
+        decreases deps.len() - i,
+    ))]
+    while i < deps.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { s@.lemma_push_to_set_commute(deps@[i as int]); }
+        s.push(deps[i]);
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|x:K| deps@.to_set().contains(x) implies s@.to_set().contains(x) by {
+            assert(deps@.contains(x));
+        }
+        assert(s@.to_set() =~= old(s)@.to_set()+deps@.to_set());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::prepare;
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use super::{archive, closure, BTreeMap, BTreeSet};
+    use crate::report_cache::{
+        batch::{self, Attempt, Batch},
+        catalog_checkout::{self, Assignment, External, Projection, Sources},
+        catalog_resolver, request,
+        unit_install::{Cancelled, Installer},
+        unit_restore,
+    };
+    use crate::{final_report, inputs, policy};
+    use serde_json::{json, Value};
+    use std::{
+        env,
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    type Names = BTreeSet<String>;
+    type Modules = BTreeMap<String, (String, Value)>;
+
+    fn members(plan: &Value, lane: usize) -> Result<Vec<String>> {
+        let mut names = Names::new();
+        for group in plan["lanes"][lane]
+            .as_array()
+            .ok_or("missing Report assignment")?
+        {
+            let group = group.as_str().ok_or("invalid Report assignment")?;
+            for name in plan["shards"][group]["members"]
+                .as_array()
+                .ok_or("missing Report members")?
+            {
+                names.insert(name.as_str().ok_or("invalid Report member")?.to_owned());
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn imports(row: &Value) -> Result<Vec<&str>> {
+        row.as_array()
+            .ok_or("missing Report imports")?
+            .iter()
+            .map(|name| name.as_str().ok_or_else(|| "invalid Report import".into()))
+            .collect()
+    }
+
+    // #631 has already asked Lean for the external imports of each module.
+    // Read the closure of report_inputs, including utility and registry roots.
+    fn archives<'a>(
+        names: &[String],
+        projection: &Projection,
+        external: Option<&'a External>,
+    ) -> Result<BTreeSet<&'a str>> {
+        let mut roots = Vec::new();
+        for name in names {
+            let row = projection
+                .targets
+                .get(name)
+                .ok_or("missing Report target")?;
+            roots.extend(imports(
+                row.get("report_inputs").ok_or("missing Report inputs")?,
+            )?);
+        }
+        let mut archives = BTreeSet::new();
+        if roots.is_empty() {
+            return Ok(archives);
+        }
+        let external = external.ok_or("missing external imports from the pinned Report planner")?;
+        let mut graph = BTreeMap::new();
+        for (name, row) in &projection.targets {
+            graph.insert(
+                name.as_str(),
+                imports(row.get("deps").ok_or("missing compiler imports")?)?,
+            );
+        }
+        let scope = closure(&graph, roots).ok_or("unknown Report input")?;
+        for name in scope {
+            for module in external
+                .get(name)
+                .ok_or("incomplete external imports from the pinned Report planner")?
+            {
+                if archive(module.as_bytes()) {
+                    archives.insert(module.as_str());
+                }
+            }
+        }
+        Ok(archives)
+    }
+
+    fn prepare_archives(
+        root: &Path,
+        names: &[String],
+        projection: &Projection,
+        external: Option<&External>,
+        run: impl FnOnce(&mut Command) -> std::io::Result<std::process::ExitStatus>,
+    ) -> Result<()> {
+        if !root.join(".lake/packages/mathlib/Archive").is_dir() {
+            return Ok(());
+        }
+        let selected = archives(names, projection, external)?;
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let mut child = Command::new("lake");
+        child
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(std::io::stderr()))
+            .args(["-d", "tools/lean-inspector-reg", "--no-cache", "build"])
+            .args(
+                selected
+                    .iter()
+                    .map(|name| format!("@mathlib/+{name}:leanArts")),
+            );
+        let status = run(&mut child)?;
+        if !status.success() {
+            return Err(format!("preparing pinned Mathlib Report inputs failed: {status}").into());
+        }
+        Ok(())
+    }
+
+    fn local_key<'a>(projection: &'a Projection, name: &str) -> Option<&'a str> {
+        projection.targets.get(name)?.get("key")?.as_str()
+    }
+
+    fn matches(plan: &Value, names: &[String], projection: &Projection) -> bool {
+        final_report::all_match(names.len(), |i| {
+            let name = &names[i];
+            plan["targets"][name]["key"].as_str().is_some_and(|key| {
+                policy::report_digest(key.as_bytes()) && local_key(projection, name) == Some(key)
+            })
+        })
+    }
+
+    fn bindings(
+        names: &[String],
+        mut sources: Sources,
+        projection: &Projection,
+    ) -> Result<Modules> {
+        names
+            .iter()
+            .map(|name| {
+                let source = sources.remove(name).ok_or("missing Report source")?.source;
+                let path = projection
+                    .reported
+                    .get(name)
+                    .ok_or("unregistered Report target")?;
+                let utility = projection
+                    .utilities
+                    .get(path)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                Ok((name.clone(), (source, utility)))
+            })
+            .collect()
+    }
+
+    // The same archive and Lake checks apply to units and legacy singletons.
+    // Never request the old single-member key for a verified unit hit.
+    fn facets(
+        root: &Path,
+        mathlib: &str,
+        names: &[String],
+        projection: &Projection,
+        modules: &Modules,
+        mut hits: Names,
+        attempt: &mut Attempt<'_>,
+    ) -> Result<Names> {
+        let done: Vec<_> = names.iter().map(|name| hits.contains(name)).collect();
+        let mut keys = BTreeMap::new();
+        for i in final_report::pending(&done) {
+            let name = &names[i];
+            let key = local_key(projection, name).ok_or("missing Report key")?;
+            if keys.insert(key, name).is_some() {
+                return Err("duplicate Report key".into());
+            }
+        }
+        if keys.is_empty() {
+            return Ok(hits);
+        }
+        // The installer restores a pending signal after the directory drops.
+        let mut installer = Installer::final_lane(root, modules);
+        let dir = tempfile::tempdir()?;
+        let receipts = Batch::facets(dir.path(), keys.keys().copied().collect(), attempt)?;
+        for (key, receipt) in receipts
+            .as_object()
+            .ok_or("invalid Report facet receipts")?
+        {
+            let name = keys
+                .get(key.as_str())
+                .ok_or("unexpected Report facet receipt")?;
+            let result = (|| -> Result<Names> {
+                let fingerprint = inputs::shard_fingerprint(json!([mathlib, [[name, key]]]))?;
+                let unit = json!({"members":[name],"fingerprint":fingerprint});
+                installer.install(
+                    &dir.path().join(format!("{key}.tar.gz")),
+                    &unit,
+                    receipt,
+                    &Names::from([(*name).clone()]),
+                )
+            })();
+            match result {
+                Ok(installed) => hits.extend(installed),
+                Err(error) if error.is::<Cancelled>() => return Err(error),
+                Err(error) => eprintln!("Early report Actions Cache input {key}: {error}"),
+            }
+        }
+        Ok(hits)
+    }
+
+    fn restore(
+        root: &Path,
+        plan: &Value,
+        names: &[String],
+        modules: Modules,
+        projection: Projection,
+        manifest: &Path,
+        attempt: &mut Attempt<'_>,
+        environment: &impl Fn(&str) -> String,
+    ) -> Result<Names> {
+        let mathlib = plan["mathlib"].as_str().ok_or("missing Report Mathlib")?;
+        let source = plan["source"].as_str().ok_or("missing Report source")?;
+        let request = catalog_resolver::Request {
+            mathlib: mathlib.into(),
+            source: Some(source.into()),
+            wanted: names.iter().cloned().collect(),
+            targets: projection
+                .targets
+                .keys()
+                .map(|n| (n.clone(), local_key(&projection, n).map(str::to_owned)))
+                .collect(),
+            runtime_files: None,
+        };
+        let catalog = catalog_resolver::resolve(request, attempt, environment, |missing, _| {
+            catalog_checkout::supplement(root, manifest, missing)
+        })?;
+        let (hits, modules) =
+            unit_restore::restore_lane(root, catalog, modules, attempt, environment)?;
+        facets(root, mathlib, names, &projection, &modules, hits, attempt)
+    }
+
+    fn assigned(
+        root: &Path,
+        plan: &Value,
+        names: &[String],
+        checkout: Assignment,
+        environment: &impl Fn(&str) -> String,
+        run: impl FnOnce(&mut Command) -> std::io::Result<std::process::ExitStatus>,
+        attempt: &mut Attempt<'_>,
+    ) -> Result<Option<Names>> {
+        let Assignment {
+            sources,
+            projection,
+            external,
+            manifest,
+        } = checkout;
+        if !matches(plan, names, &projection) {
+            return Err("final report cache inputs differ from the pinned checkout".into());
+        }
+        prepare_archives(root, names, &projection, external.as_ref(), run)?;
+        drop(external);
+        if environment("LEAN_MODULE_ACTIONS_CACHE") != "1" {
+            return Ok(None);
+        }
+        let modules = bindings(names, sources, &projection)?;
+        restore(
+            root,
+            plan,
+            names,
+            modules,
+            projection,
+            &manifest,
+            attempt,
+            environment,
+        )
+        .map(Some)
+    }
+
+    // Standalone archive reads have no authority to run Lake builds. The
+    // worker owns the installation lock and the original protected plan.
+    pub(crate) fn prepare(root: &Path, plan: &Value, lane: usize) -> Result<bool> {
+        let environment = |key: &str| env::var(key).unwrap_or_default();
+        prepare_with(plan, lane, &environment, |names| {
+            let checkout = catalog_checkout::assigned(root, names)?;
+            if let Some(hits) = assigned(
+                root,
+                plan,
+                names,
+                checkout,
+                &environment,
+                Command::status,
+                &mut batch::invoke,
+            )? {
+                eprintln!(
+                    "Final report lane {lane}: restored {}/{} reports from CI Cache.",
+                    hits.len(),
+                    names.len()
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn prepare_with(
+        plan: &Value,
+        lane: usize,
+        environment: &impl Fn(&str) -> String,
+        read: impl FnOnce(&[String]) -> Result<()>,
+    ) -> Result<bool> {
+        if !request::publisher(environment, &environment("GITHUB_EVENT_NAME")) {
+            return Ok(false);
+        }
+        let names = members(plan, lane)?;
+        if names.is_empty() {
+            return Ok(false);
+        }
+        if let Err(error) = read(&names) {
+            if error.is::<Cancelled>()
+                || error.is::<crate::report_cache::catalog_reader::InvalidMapping>()
+                || error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+            {
+                return Err(error);
+            }
+            eprintln!("Existing report cache entries unavailable: {error}");
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::report_cache::{
+            batch::Outcome,
+            catalog_reader::identity,
+            service_tests::{environment, Service, SOURCE},
+        };
+        use std::{fs, os::unix::process::ExitStatusExt, process::ExitStatus};
+        const MATHLIB: &str = "56a005855ea17e0b0958f73ec801ae140b0a1679";
+
+        fn projection() -> Projection {
+            serde_json::from_value(json!({
+                "targets":{
+                    "A":{"key":"1".repeat(64),"report_inputs":["A","Claim"],"deps":[]},
+                    "B":{"key":"2".repeat(64),"report_inputs":["B"],"deps":[]},
+                    "Claim":{"deps":["D","A"]},"D":{"deps":["Claim"]},
+                    "Elsewhere":{"deps":[]}
+                },
+                "reported":{"A":"alias","B":"B.lean"},
+                "utilities":{"alias":{"claimModule":"Claim"}}
+            }))
+            .unwrap()
+        }
+        fn plan() -> Value {
+            json!({
+                "source":SOURCE,"mathlib":MATHLIB,"lanes":[["All","Saved"],[],["Other"]],
+                "shards":{"All":{"members":["B"]},"Saved":{"members":["A"]},"Other":{"members":["Elsewhere"]}},
+                "inherited":{"Saved":{}},"targets":{"A":{"key":"1".repeat(64)},"B":{"key":"2".repeat(64)}}
+            })
+        }
+
+        #[test]
+        fn inherited_members_and_transitive_utility_imports_precede_any_cache_read() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let lane = members(&plan(), 0)?;
+            assert_eq!(lane, ["A", "B"]);
+            assert!(members(&plan(), 1)?.is_empty());
+            let mut rows = projection();
+            assert!(matches(&plan(), &lane, &rows));
+            let sources = serde_json::from_value(
+                json!({"A":{"source":"foo/A.lean"},"B":{"source":"B.lean"}}),
+            )?;
+            let modules = bindings(&lane, sources, &rows)?;
+            assert_eq!(modules["A"].1["claimModule"], "Claim");
+            assert!(modules["B"].1.is_null());
+            let mut external: External = serde_json::from_value(json!({
+                "A":["Mathlib.Init","Archived","ArchiveExtra.M"], "B":["Archive.Z"],
+                "Claim":["Archive.Z"],"D":["Archive","Archive.A"],"Elsewhere":["Archive.Out"]
+            }))?;
+            prepare_archives(root, &lane, &rows, None, |_| panic!())?;
+            fs::create_dir_all(root.join(".lake/packages/mathlib/Archive"))?;
+            assert!(archives(&lane, &rows, None).is_err());
+            for code in [0, 23, 0] {
+                let mut calls = 0;
+                let result = prepare_archives(root, &lane, &rows, Some(&external), |cmd| {
+                    calls += 1;
+                    assert_eq!(cmd.get_current_dir(), Some(root));
+                    assert_eq!(cmd.get_program(), "lake");
+                    assert_eq!(
+                        cmd.get_args().collect::<Vec<_>>(),
+                        [
+                            "-d",
+                            "tools/lean-inspector-reg",
+                            "--no-cache",
+                            "build",
+                            "@mathlib/+Archive:leanArts",
+                            "@mathlib/+Archive.A:leanArts",
+                            "@mathlib/+Archive.Z:leanArts"
+                        ]
+                    );
+                    Ok(ExitStatus::from_raw(code << 8))
+                });
+                assert_eq!(calls, 1);
+                assert_eq!(result.is_ok(), code == 0);
+            }
+            // A failed child is a recoverable read error. The worker's
+            // own cancellation takes the installer's rollback path.
+            assert!(prepare_with(&plan(), 0, &environment, |names| {
+                prepare_archives(root, names, &rows, Some(&external), |_| {
+                    Ok(ExitStatus::from_raw(libc::SIGKILL))
+                })
+            })?);
+            external.remove("D");
+            assert!(archives(&lane, &rows, Some(&external)).is_err());
+            rows.targets
+                .get_mut("A")
+                .unwrap()
+                .insert("report_inputs".into(), json!(["A"]));
+            prepare_archives(root, &lane[..1], &rows, Some(&external), |_| panic!())?;
+            rows.targets
+                .get_mut("A")
+                .unwrap()
+                .insert("deps".into(), json!(["Missing"]));
+            assert!(archives(&lane, &rows, Some(&external)).is_err());
+            rows.targets
+                .get_mut("A")
+                .unwrap()
+                .insert("key".into(), Value::Null);
+            assert!(!matches(&plan(), &lane, &rows));
+            Ok(())
+        }
+
+        #[test]
+        fn disabled_cache_still_prepares_archives_after_checking_all_lane_keys() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            fs::create_dir_all(root.path().join(".lake/packages/mathlib/Archive"))?;
+            let mut plan = plan();
+            let mut calls = 0;
+            for valid in [true, false] {
+                if !valid {
+                    plan["targets"]["B"]["key"] = json!("0".repeat(64));
+                }
+                let checkout = Assignment {
+                    sources: Sources::new(),
+                    projection: projection(),
+                    external: Some(serde_json::from_value(json!({
+                        "A":[],"B":[],"Claim":[],"D":["Archive.A"]
+                    }))?),
+                    manifest: root.path().join("unused"),
+                };
+                let checked = prepare_with(&plan, 0, &environment, |names| {
+                    let result = assigned(
+                        root.path(),
+                        &plan,
+                        names,
+                        checkout,
+                        &environment,
+                        |cmd| {
+                            calls += 1;
+                            assert_eq!(
+                                cmd.get_args().last().unwrap(),
+                                "@mathlib/+Archive.A:leanArts"
+                            );
+                            Ok(ExitStatus::from_raw(0))
+                        },
+                        &mut |_, _| panic!("disabled cache"),
+                    );
+                    assert_eq!(result.is_ok(), valid);
+                    assert!(result?.is_none());
+                    Ok(())
+                })?;
+                assert!(checked);
+                assert_eq!(calls, 1);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn unit_hits_exclude_only_verified_names_from_the_legacy_checkpoint() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let names = members(&plan(), 0)?;
+            let hits = Names::from(["A".into()]);
+            let mut calls = 0;
+            let found = facets(
+                root.path(),
+                MATHLIB,
+                &names,
+                &projection(),
+                &Modules::new(),
+                hits.clone(),
+                &mut |args, seconds| {
+                    calls += 1;
+                    assert_eq!(seconds, 120);
+                    assert_eq!(args[0], "get");
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&fs::read(&args[1])?)?,
+                        json!(["2".repeat(64)])
+                    );
+                    fs::write(Path::new(&args[2]).join("hits.json"), "{}")?;
+                    Ok(Outcome::Interrupted)
+                },
+            )?;
+            assert_eq!(calls, 1);
+            assert_eq!(found, hits);
+            facets(
+                root.path(),
+                MATHLIB,
+                &names,
+                &projection(),
+                &Modules::new(),
+                names.iter().cloned().collect(),
+                &mut |_, _| panic!(),
+            )?;
+            assert!(facets(
+                root.path(),
+                MATHLIB,
+                &names,
+                &projection(),
+                &Modules::new(),
+                hits,
+                &mut |_, _| Ok(Outcome::Timeout)
+            )
+            .is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn pinned_catalog_then_unit_then_facets_and_no_fallback_after_bad_catalog() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let names = members(&plan(), 0)?;
+            let compiler = "b".repeat(64);
+            let row = inputs::unit_row(json!([
+                compiler,
+                ["a".repeat(64), "c".repeat(64), 12],
+                MATHLIB,
+                [["A", "1".repeat(64)]],
+                null
+            ]))?;
+            let id = identity(MATHLIB, Some(SOURCE));
+            for bad in [false, true, false] {
+                let service = Service::default();
+                let body = json!({"schema":crate::catalog::SCHEMA,"mathlib":MATHLIB,"source":if bad {MATHLIB} else {SOURCE},
+                    "keys":{"A":"1".repeat(64)},"units":{(compiler.clone()):row}});
+                service.seed_catalog(&id, SOURCE, serde_json::to_vec(&body)?);
+                let mut calls = Vec::new();
+                let result = restore(
+                    root.path(),
+                    &plan(),
+                    &names,
+                    Modules::new(),
+                    projection(),
+                    root.path(),
+                    &mut |args, seconds| {
+                        assert_eq!(seconds, 120);
+                        let ids: Value = serde_json::from_slice(&fs::read(&args[1])?)?;
+                        match args[0].as_str() {
+                            "get-catalog" => {
+                                assert_eq!(ids, json!([id]));
+                                assert_eq!(args[3], SOURCE)
+                            }
+                            "get-unit" => assert_eq!(ids, json!([row["id"]])),
+                            "get" => assert_eq!(ids, json!(["1".repeat(64), "2".repeat(64)])),
+                            _ => panic!("unexpected cache operation"),
+                        }
+                        calls.push(args[0].clone());
+                        request::dispatch(&service, args, environment)?;
+                        Ok(Outcome::Complete)
+                    },
+                    &environment,
+                );
+                if bad {
+                    assert!(result.is_err());
+                    assert_eq!(calls, ["get-catalog"]);
+                } else {
+                    assert!(result?.is_empty());
+                    assert_eq!(calls, ["get-catalog", "get-unit", "get"]);
+                }
+                assert!(!root.path().join(".lake").exists());
+            }
+            Ok(())
+        }
+        #[test]
+        fn only_recoverable_cache_failures_continue_to_the_full_checkout() -> Result<()> {
+            let plan = plan();
+            let root = tempfile::tempdir()?;
+            let denied = |_: &str| String::new();
+            assert!(!prepare_with(&plan, 0, &denied, |_| panic!())?);
+            assert!(!prepare_with(&plan, 1, &environment, |_| panic!())?);
+            assert!(
+                prepare_with(&plan, 0, &environment, |_| Err(std::io::Error::from(
+                    std::io::ErrorKind::Interrupted
+                )
+                .into()))
+                .is_err()
+            );
+            let catalog = |keys: Value, units: Value| {
+                json!({
+                    "schema":crate::catalog::SCHEMA,"mathlib":MATHLIB,"source":SOURCE,
+                    "keys":keys,"units":units
+                })
+            };
+            let mut absent = catalog(json!({}), json!([]));
+            absent.as_object_mut().unwrap().remove("keys");
+            for (body, proceed) in [
+                (b"[]".to_vec(), false),
+                (
+                    catalog(json!([]), json!({})).to_string().into_bytes(),
+                    false,
+                ),
+                (
+                    catalog(json!({}), Value::Null).to_string().into_bytes(),
+                    false,
+                ),
+                (absent.to_string().into_bytes(), true),
+                (b"[".to_vec(), true),
+            ] {
+                let service = Service::default();
+                service.seed_catalog(&identity(MATHLIB, Some(SOURCE)), SOURCE, body);
+                let mut calls = 0;
+                let result = prepare_with(&plan, 0, &environment, |names| {
+                    assert_eq!(names, ["A", "B"]);
+                    restore(
+                        root.path(),
+                        &plan,
+                        names,
+                        Modules::new(),
+                        projection(),
+                        root.path(),
+                        &mut |args, _| {
+                            calls += 1;
+                            assert_eq!(args[0], "get-catalog");
+                            request::dispatch(&service, args, environment)?;
+                            Ok(Outcome::Complete)
+                        },
+                        &environment,
+                    )
+                    .map(|_| ())
+                });
+                assert_eq!(calls, 1);
+                assert_eq!(result.is_ok_and(|again| again), proceed);
+            }
+            Ok(())
+        }
+    }
+}

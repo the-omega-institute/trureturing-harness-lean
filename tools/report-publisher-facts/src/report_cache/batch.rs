@@ -123,6 +123,22 @@ impl Batch {
         }
     }
 
+    // The legacy singleton family uses the same bounded read checkpoint.
+    // Keep the externally accepted report-cache-batch operations unchanged.
+    pub(super) fn facets(
+        directory: &Path,
+        keys: Vec<&str>,
+        attempt: &mut Attempt<'_>,
+    ) -> Result<Value> {
+        Self {
+            operation: "get".into(),
+            directory: directory.to_owned(),
+            entries: json!(keys),
+            source: None,
+        }
+        .download(attempt, false, false)
+    }
+
     fn download(self, attempt: &mut Attempt<'_>, strict: bool, catalog: bool) -> Result<Value> {
         let requested: BTreeSet<&str> = match &self.entries {
             Value::Array(ids) => ids
@@ -135,6 +151,7 @@ impl Batch {
         let request = self.directory.join("requested.json");
         let receipt = self.directory.join("hits.json");
         prepare(&request, &self.entries, &receipt)?;
+        let facet = self.operation == "get";
         let mut args = vec![
             self.operation,
             request.to_str().ok_or("Invalid Report batch path")?.into(),
@@ -160,7 +177,16 @@ impl Batch {
             .as_object()
             .filter(|map| map.keys().all(|key| requested.contains(key.as_str())))
             .ok_or("Unexpected Report cache receipt")?;
-        verified_bytes(if catalog { "catalog" } else { "unit" }, map);
+        verified_bytes(
+            if catalog {
+                "catalog"
+            } else if facet {
+                "legacy-facet"
+            } else {
+                "unit"
+            },
+            map,
+        );
         Ok(hits)
     }
 

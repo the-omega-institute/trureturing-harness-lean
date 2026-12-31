@@ -38,7 +38,7 @@ fn agree(expected: usize, count: usize, matches: impl Fn(usize) -> bool) -> bool
     ensures allowed ==> forall|i: usize| i < count ==> #[trigger] matches.ensures((i,), true),
         !allowed ==> exists|i: usize| i < count && #[trigger] matches.ensures((i,), false),
 ))]
-fn all_match(count: usize, matches: impl Fn(usize) -> bool) -> bool {
+pub(crate) fn all_match(count: usize, matches: impl Fn(usize) -> bool) -> bool {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= count,
@@ -95,7 +95,7 @@ fn prefetch(sizes: &[u64]) -> bool {
 // preserve the original assignment order, even after a repair and retry.
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn remaining(done: Seq<bool>, n: nat) -> Seq<usize>
+    pub(crate) open spec fn remaining(done: Seq<bool>, n: nat) -> Seq<usize>
         decreases n
     {
         if n == 0 { Seq::empty() }
@@ -111,7 +111,7 @@ verus! {
     forall|i: int| 0 <= i < indices.len() ==> (#[trigger] indices@[i]) < done.len() &&
         !done@[indices@[i] as int],
 ))]
-fn pending(done: &[bool]) -> Vec<usize> {
+pub(crate) fn pending(done: &[bool]) -> Vec<usize> {
     let mut indices: Vec<usize> = Vec::new();
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -425,7 +425,7 @@ mod native {
 
     type Queue = VecDeque<(String, Modules)>;
 
-    fn checkout(root: &Path, start: &Start) -> Result<(Sources, Projection)> {
+    fn publication(root: &Path, start: &Start) -> Result<()> {
         let plan = &start.plan;
         let lanes = plan["lanes"].as_array().ok_or("missing Report lanes")?;
         crate::archives::publication(json!([
@@ -435,6 +435,16 @@ mod native {
             plan["mathlib_version"],
             [start.lane, lanes.len()]
         ]))?;
+        Ok(())
+    }
+
+    fn checkout(root: &Path, start: &Start) -> Result<(Sources, Projection)> {
+        publication(root, start)?;
+        // Only the protected worker can prepare the assigned inputs. Its
+        // first complete checkout follows any changes made by Lake.
+        if crate::report_cache::lane_restore::prepare(root, &start.plan, start.lane)? {
+            publication(root, start)?;
+        }
         catalog_checkout::full(root)
     }
 

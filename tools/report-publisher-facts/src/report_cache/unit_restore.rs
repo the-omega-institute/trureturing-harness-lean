@@ -18,12 +18,13 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Names = BTreeSet<String>;
+type Modules = BTreeMap<String, (String, Value)>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
     units: Vec<(String, Value)>,
-    modules: BTreeMap<String, (String, Value)>,
+    modules: Modules,
     wanted: Names,
     addresses: Option<BTreeMap<String, Value>>,
     fact_keys: Option<BTreeMap<String, String>>,
@@ -122,11 +123,45 @@ impl Downloads {
                     Ok(_) => {
                         return Err("Report installation returned an unrequested member".into())
                     }
+                    Err(error) if error.is::<super::unit_install::Cancelled>() => {
+                        return Err(error)
+                    }
                     Err(error) => eprintln!("Report unit cache {id}: {error}"),
                 }
             }
         }
     }
+}
+
+pub(super) fn restore_lane(
+    root: &Path,
+    catalog: super::catalog_resolver::Resolved,
+    modules: Modules,
+    attempt: &mut batch::Attempt<'_>,
+    environment: &impl Fn(&str) -> String,
+) -> Result<(Names, Modules)> {
+    if catalog.matches.is_empty() || catalog.units.is_empty() {
+        return Ok((Names::new(), modules));
+    }
+    let request = Request {
+        units: catalog.units,
+        modules,
+        wanted: catalog.matches,
+        addresses: None,
+        fact_keys: None,
+        trusted_report_cache: false,
+        projection_receipts: false,
+    };
+    let mut installer = Installer::final_lane(root, &request.modules);
+    // Drop the downloads before the installer restores a pending signal.
+    let mut downloads = Downloads::new()?;
+    let hits = downloads.restore(
+        &request,
+        attempt,
+        environment,
+        |file, unit, receipt, names| installer.install(file, unit, receipt, names),
+    )?;
+    Ok((hits, request.modules))
 }
 
 pub(crate) fn run() -> Result<()> {

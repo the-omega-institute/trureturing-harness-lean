@@ -100,9 +100,24 @@ pub(super) struct Catalog {
     pub(super) body: Vec<u8>,
 }
 
+// A syntactically valid non-mapping fails the hosted worker's mapping
+// access outside the recoverable read errors. Keep this distinct from a
+// truncated payload without changing the public reader diagnostic.
+#[derive(Debug)]
+pub(super) struct InvalidMapping;
+impl fmt::Display for InvalidMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Invalid Report catalog payload")
+    }
+}
+impl std::error::Error for InvalidMapping {}
+
 impl Catalog {
     fn decode(mut body: Vec<u8>, mathlib: &str, source: Option<&str>, hit: &Value) -> Result<Self> {
         if !policy::starts_object(&body) {
+            if serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_ok() {
+                return Err(InvalidMapping.into());
+            }
             return Err("Invalid Report catalog payload".into());
         }
         let header: Header =

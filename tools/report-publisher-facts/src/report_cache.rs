@@ -24,6 +24,7 @@ pub(crate) use catalog_reader::run as catalogs;
 pub(crate) use catalog_writer::run as publish;
 mod compiler_input;
 mod inventory;
+pub(crate) mod lane_restore;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use inventory::run as inventory;
 mod read;

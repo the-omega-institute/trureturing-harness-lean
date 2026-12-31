@@ -883,7 +883,7 @@ mod native {
     // Only the selected child process installs this hook. Exercise the real
     // report-install path without racing an observer against filesystem writes.
     #[cfg(test)]
-    static AFTER_LINK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    pub(crate) static AFTER_LINK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
         std::sync::OnceLock::new();
 
     #[test]

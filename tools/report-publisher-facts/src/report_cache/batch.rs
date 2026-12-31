@@ -34,20 +34,23 @@ pub(super) enum Outcome {
     Timeout,
 }
 
-// Each invocation owns its HTTP workers. Wait for them to exit, including after
-// a timeout, before reading the checkpoint or reusing the request directory.
-pub(super) fn invoke(args: &[String], seconds: u64) -> Result<Outcome> {
+// Only the current publisher reads the private request. Managed reaps its
+// HTTP workers before the caller inspects any output or starts another read.
+pub(super) fn start(args: &[String]) -> io::Result<Managed> {
     let mut input = tempfile::tempfile()?;
-    serde_json::to_writer(&mut input, args)?;
+    serde_json::to_writer(&mut input, args).map_err(io::Error::other)?;
     input.rewind()?;
-    let job = Managed(
+    Ok(Managed(
         Command::new(env::current_exe()?)
             .arg("report-cache")
             .stdin(input)
             .stdout(Stdio::from(io::stderr()))
             .spawn()?,
-    );
-    Ok(match job.wait_for(seconds)? {
+    ))
+}
+
+pub(super) fn invoke(args: &[String], seconds: u64) -> Result<Outcome> {
+    Ok(match start(args)?.wait_for(seconds)? {
         None => Outcome::Timeout,
         Some(status) if status.success() => Outcome::Complete,
         Some(_) => Outcome::Interrupted,

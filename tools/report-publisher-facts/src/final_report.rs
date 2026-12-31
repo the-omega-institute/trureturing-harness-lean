@@ -1312,17 +1312,17 @@ mod native {
                 .map(|i| {
                     let name = &scope[i];
                     let row = &self.projection.targets[name];
-                    // Only absence permits fallback. An explicit null cannot match a key.
-                    let local = row
-                        .get("compiler_input")
-                        .or_else(|| row.get("key"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    use crate::report_pair::compiler_key;
+                    let local = compiler_key(
+                        row.get("compiler_input").map(Value::as_str),
+                        row.get("key").and_then(Value::as_str),
+                    )
+                    .map(str::to_owned);
                     let published = self.index.targets.get(name).and_then(|target| {
-                        let key = target
-                            .compiler_input
-                            .as_ref()
-                            .map_or(Some(&target.key), Option::as_ref)?;
+                        let key = compiler_key(
+                            target.compiler_input.as_ref().map(Option::as_ref),
+                            Some(&target.key),
+                        )?;
                         Some((key.clone(), target.shard.clone(), true))
                     });
                     (name.clone(), (local, published))
@@ -1350,8 +1350,8 @@ mod native {
             for (owner, members) in self.groups(&scope) {
                 // Never prefetch compiler shards or retry a conflict by unlinking.
                 // A later group may need other members of this very same shard.
-                let installed = self.install(root, &owner, members, remote, reader)?;
-                self.installed.extend(installed);
+                let installed = self.install(root, &owner, members, remote, reader);
+                super::acknowledge(&mut self.installed, installed)?;
             }
             if let Some(&i) = super::positions(&scope, &self.installed, false).first() {
                 return Err(format!("{}{}", crate::archives::REPAIR_PREFIX, scope[i]).into());
@@ -1366,7 +1366,7 @@ mod native {
             members: Vec<String>,
             remote: &mut impl Publications,
             reader: &mut Option<report_trace::Reader>,
-        ) -> Result<Names> {
+        ) -> Result<Vec<String>> {
             use crate::compiler_install::runtime::{check_space, field, RestoreRequest, Shard};
             let shard = self
                 .index
@@ -1472,7 +1472,7 @@ mod native {
             {
                 return Err("incomplete compiler installation result".into());
             }
-            Ok(installed.restored)
+            Ok(installed.restored.into_iter().collect())
         }
     }
 
@@ -2145,6 +2145,43 @@ mod native {
                 opened.err().unwrap().to_string(),
                 "missing compiler imports"
             );
+        }
+
+        #[test]
+        fn ambiguous_support_member_stops_before_fetch_and_does_not_advance() -> Result<()> {
+            let (start, mut remote) = assigned();
+            // Other is compiler-only, so Report pairing alone cannot reject it.
+            remote.compiler["targets"]["Other"] = json!({"key":"support","shard":"Z"});
+            for group in ["Y", "Z"] {
+                remote.compiler["shards"][group]["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("Other"));
+            }
+            let mut lane = Lane::open(
+                start,
+                |start| {
+                    let (sources, mut projection) = observed(start)?;
+                    projection.targets.insert(
+                        "Support".into(),
+                        serde_json::from_value(json!({"deps":[],"key":"aux"}))?,
+                    );
+                    Ok((sources, projection))
+                },
+                || Ok(remote),
+            )?;
+            let root = tempfile::tempdir()?;
+            let calls = lane.remote.calls.clone();
+            let result = lane.selected(root.path(), Selected { shard: "Z".into() }, &mut None);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "shard content differs from publication index"
+            );
+            assert!(lane.compiler.installed.is_empty());
+            assert_eq!(lane.queue.front().unwrap().0, "Z");
+            assert_eq!(lane.remote.calls, calls);
+            assert!(!root.path().join(".lake").exists());
+            Ok(())
         }
 
         #[test]

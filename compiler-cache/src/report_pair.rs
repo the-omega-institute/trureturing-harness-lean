@@ -18,6 +18,21 @@ fn same_compiler(
     compiler && version && equal_bytes(source, checkout) && equal_bytes(mathlib, revision)
 }
 
+// Both the checkout and the published index use this three-way rule.
+// An explicitly null input never permits the historical key fallback.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == match declared {
+        Some(input) => input,
+        None => key,
+    }
+))]
+pub(crate) fn compiler_key<T>(declared: Option<Option<T>>, key: Option<T>) -> Option<T> {
+    match declared {
+        Some(input) => input,
+        None => key,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (input@.len() > 0 && group@ == owner@ && match published {
         Some(Some(value)) => input@ == value@,
@@ -32,11 +47,8 @@ fn report_member(
     group: &[u8],
     owner: &[u8],
 ) -> bool {
-    // Only an absent compiler input permits the historical key fallback.
-    let expected = match published {
-        Some(Some(value)) => value,
-        Some(None) => return false,
-        None => key,
+    let Some(expected) = compiler_key(published, Some(key)) else {
+        return false;
     };
     !input.is_empty() && equal_bytes(input, expected) && equal_bytes(group, owner)
 }

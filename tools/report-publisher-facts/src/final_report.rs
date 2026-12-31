@@ -186,7 +186,7 @@ pub(crate) use native::run;
 mod native {
     use super::{restore, Failure};
     use crate::publication_policy::{addressed_tag, matches_plan};
-    use crate::report_cache::base::{partials, Checkpoints, Publications, Reader};
+    use crate::report_cache::base::{outstanding, Checkpoints, Publications, Reader};
     use crate::report_pair::runtime::{CompilerIndex, Groups, Target};
     use crate::{inputs, report_shard, report_source, report_trace};
     use serde::Deserialize;
@@ -492,7 +492,7 @@ mod native {
         }
 
         fn pending(self, remote: &mut impl Checkpoints) -> Result<Queue> {
-            let mut missing = BTreeMap::new();
+            let mut missing = Vec::new();
             for (name, group) in &self.shards {
                 if self
                     .inherited
@@ -505,24 +505,20 @@ mod native {
                 let fingerprint = group["fingerprint"]
                     .as_str()
                     .ok_or("missing Report fingerprint")?;
-                missing.insert(name.as_str(), (asset, fingerprint));
+                missing.push((name.as_str(), asset, fingerprint));
             }
-            let found = partials(remote, &self.version, &missing)?;
+            let pending_groups = outstanding(remote, &self.version, &missing)?;
             // The planner assigns every unconfirmed group. A truncated
             // assignment must not turn a missing sibling into success.
-            let mut outstanding = BTreeSet::new();
-            for (name, digest) in found {
-                if digest.is_none() {
-                    if !self.scheduled.contains(name) {
-                        return Err(format!("unassigned pending Report group: {name}").into());
-                    }
-                    outstanding.insert(name);
+            for &name in &pending_groups {
+                if !self.scheduled.contains(name) {
+                    return Err(format!("unassigned pending Report group: {name}").into());
                 }
             }
             let done: Vec<_> = self
                 .assigned
                 .iter()
-                .map(|(name, _)| !outstanding.contains(name.as_str()))
+                .map(|(name, _)| !pending_groups.contains(name.as_str()))
                 .collect();
             let mut assigned = self.assigned;
             Ok(super::pending(&done)

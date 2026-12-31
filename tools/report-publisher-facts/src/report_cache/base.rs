@@ -24,23 +24,81 @@ fn resolve<E>(hit: bool, release: impl FnOnce() -> Result<(), E>) -> Result<(), 
     release()
 }
 
-// A duplicate must agree with the *first* accepted digest. A conflict
-// aborts discovery before any further tag or group is read.
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    (*old(saved)) is None ==> ok && *saved == Some(digest),
-    (*old(saved)) is Some ==> *saved == *old(saved) &&
-        (ok == ((*old(saved))->Some_0@ == digest@)),
-))]
-fn remember(saved: &mut Option<Vec<u8>>, digest: Vec<u8>) -> bool {
-    match &*saved {
-        Some(first) => crate::publication_policy::equal_bytes(first, &digest),
-        None => {
-            *saved = Some(digest);
-            true
-        }
+enum ProbeError<E> {
+    Read(E),
+    Conflict,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn reconciled<E, F: Fn(usize) -> Result<Option<Vec<u8>>, E>>(
+        read: F, i: usize, prior: Option<Vec<u8>>, current: Option<Vec<u8>>,
+    ) -> bool {
+        (read.ensures((i,), Ok(None)) && current == prior)
+        || (exists|digest: Vec<u8>| #[trigger] read.ensures((i,), Ok(Some(digest)))
+            && match prior {
+                None => current == Some(digest),
+                Some(first) => current == prior && first@ == digest@,
+            })
     }
 }
 
+// One observation per missing group in this volume. Keep the first
+// digest across volumes. On failure the prefix is consistent and no
+// digest at or after the failing position has been committed.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|i: usize| i < old(seen).len() ==> #[trigger] read.requires((i,)),
+    ensures
+        seen.len() == old(seen).len(),
+        match result {
+            Ok(()) => forall|j: usize| j < seen.len() ==>
+                #[trigger] reconciled(read,j,old(seen)@[j as int],seen@[j as int]),
+            Err((i, reason)) => {
+                i < seen.len()
+                && (forall|j: usize| j < i ==>
+                    #[trigger] reconciled(read,j,old(seen)@[j as int],seen@[j as int]))
+                && (forall|j: int| i <= j < seen.len() ==>
+                    #[trigger] seen@[j] == old(seen)@[j])
+                && match reason {
+                    ProbeError::Read(e) => read.ensures((i,), Err(e)),
+                    ProbeError::Conflict => old(seen)@[i as int] is Some &&
+                        exists|digest: Vec<u8>| #[trigger] read.ensures((i,), Ok(Some(digest)))
+                            && (old(seen)@[i as int]->Some_0)@ != digest@,
+                }
+            }
+        },
+))]
+fn scan<E>(
+    seen: &mut Vec<Option<Vec<u8>>>,
+    read: impl Fn(usize) -> Result<Option<Vec<u8>>, E>,
+) -> Result<(), (usize, ProbeError<E>)> {
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= seen.len() == old(seen).len(),
+            forall|j: usize| j < seen.len() ==> #[trigger] read.requires((j,)),
+            forall|j: usize| j < i ==>
+                #[trigger] reconciled(read,j,old(seen)@[j as int],seen@[j as int]),
+            forall|j: int| i <= j < seen.len() ==> #[trigger] seen@[j] == old(seen)@[j],
+        decreases seen.len() - i,
+    ))]
+    while i < seen.len() {
+        match read(i) {
+            Err(e) => return Err((i, ProbeError::Read(e))),
+            Ok(None) => (),
+            Ok(Some(digest)) => match &seen[i] {
+                Some(first) => {
+                    if !crate::publication_policy::equal_bytes(first, &digest) {
+                        return Err((i, ProbeError::Conflict));
+                    }
+                }
+                None => seen[i] = Some(digest),
+            },
+        }
+        i += 1;
+    }
+    Ok(())
+}
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (2 <= part < 10000000),
 ))]
@@ -51,7 +109,7 @@ fn report_volume(part: u64) -> bool {
 #[cfg(all(test, not(verus_keep_ghost)))]
 pub(crate) use native::Catalog;
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{partials, Checkpoints, Publications, Reader};
+pub(crate) use native::{outstanding, Checkpoints, Publications, Reader};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -67,7 +125,7 @@ mod native {
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
     use std::{
-        collections::{BTreeMap, HashMap, HashSet},
+        collections::{BTreeSet, HashMap, HashSet},
         env, fs,
         io::{Read, Seek},
         process::Command,
@@ -202,36 +260,43 @@ mod native {
 
     // All missing groups remain candidates on every volume, including
     // groups found earlier and groups assigned to another lane.
-    pub(crate) fn partials<'a>(
+    pub(crate) fn outstanding<'a>(
         remote: &mut impl Checkpoints,
         version: &str,
-        missing: &BTreeMap<&'a str, (&str, &str)>,
-    ) -> Result<BTreeMap<&'a str, Option<Vec<u8>>>> {
+        missing: &[(&'a str, &str, &str)],
+    ) -> Result<BTreeSet<&'a str>> {
         version_source(version, true, false)?;
-        let mut found: BTreeMap<_, _> = missing.keys().map(|&group| (group, None)).collect();
-        if !missing.is_empty() {
-            for tag in candidates(version, remote.volumes(version)?)? {
-                let Some(catalog) = remote.fresh(&tag)? else {
-                    continue;
+        if missing.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut found = vec![None; missing.len()];
+        for tag in candidates(version, remote.volumes(version)?)? {
+            let Some(catalog) = remote.fresh(&tag)? else {
+                continue;
+            };
+            let read = |i: usize| -> Result<Option<Vec<u8>>> {
+                let (_, name, fingerprint) = missing[i];
+                let Some(row) = catalog.get(name) else {
+                    return Ok(None);
                 };
-                for (&group, &(name, fingerprint)) in missing {
-                    let Some(row) = catalog.get(name) else {
-                        continue;
-                    };
-                    if let Some(sha) = checkpoint(remote, &tag, name, row, fingerprint)? {
-                        if !super::remember(
-                            found.entry(group).or_default(),
-                            sha.as_bytes().to_vec(),
-                        ) {
-                            return Err(
-                                format!("conflicting partials for module shard: {group}").into()
-                            );
-                        }
-                    }
+                Ok(checkpoint(remote, &tag, name, row, fingerprint)?
+                    .map(|sha| sha.as_bytes().to_vec()))
+            };
+            match super::scan(&mut found, read) {
+                Ok(()) => (),
+                Err((_, super::ProbeError::Read(e))) => return Err(e),
+                Err((i, super::ProbeError::Conflict)) => {
+                    return Err(
+                        format!("conflicting partials for module shard: {}", missing[i].0).into(),
+                    );
                 }
             }
         }
-        Ok(found)
+        Ok(missing
+            .iter()
+            .zip(found)
+            .filter_map(|(row, digest)| digest.is_none().then_some(row.0))
+            .collect())
     }
 
     pub(crate) struct Reader {
@@ -623,13 +688,38 @@ mod native {
         }
 
         #[test]
+        fn failure_within_a_volume_keeps_the_accepted_prefix_and_stops_probing() {
+            use super::super::{scan, ProbeError};
+            for conflict in [true, false] {
+                let mut found = vec![None, Some(vec![2]), None];
+                let calls = std::cell::RefCell::new(Vec::new());
+                let result = scan(&mut found, |i| {
+                    calls.borrow_mut().push(i);
+                    match i {
+                        0 => Ok(Some(vec![1])),
+                        1 if conflict => Ok(Some(vec![3])),
+                        1 => Err("timed out"),
+                        _ => panic!("read after the first failure"),
+                    }
+                });
+                match result {
+                    Err((1, ProbeError::Conflict)) if conflict => (),
+                    Err((1, ProbeError::Read("timed out"))) if !conflict => (),
+                    _ => panic!("expected the original failure at index one"),
+                }
+                assert_eq!(found, [Some(vec![1]), Some(vec![2]), None]);
+                assert_eq!(calls.take(), [0, 1]);
+            }
+        }
+
+        #[test]
         fn completion_scans_sibling_volumes_until_the_first_conflict() {
             let version = format!("lean-modules-{}-report", "a".repeat(40));
             let fp = "c".repeat(64);
-            let wanted = BTreeMap::from([
-                ("A", ("A-report", fp.as_str())),
-                ("B", ("B-report", fp.as_str())),
-            ]);
+            let wanted = [
+                ("A", "A-report", fp.as_str()),
+                ("B", "B-report", fp.as_str()),
+            ];
             let row =
                 json!({"state":"uploaded","size":75,"digest":format!("sha256:{}", "d".repeat(64))});
             let mut remote = Mock {
@@ -637,19 +727,17 @@ mod native {
                 main: Some(row.clone()),
                 part: Some(row.clone()),
             };
-            assert!(partials(&mut remote, &version, &BTreeMap::new())
-                .unwrap()
-                .is_empty());
+            assert!(outstanding(&mut remote, &version, &[]).unwrap().is_empty());
             assert!(remote.calls.borrow().is_empty());
-            let found = partials(&mut remote, &version, &wanted).unwrap();
-            assert!(found["A"].is_none() && found["B"].is_some());
+            let pending = outstanding(&mut remote, &version, &wanted).unwrap();
+            assert_eq!(pending, BTreeSet::from(["A"]));
             assert_eq!(
                 remote.calls.take(),
                 ["refs", "main", "header", "2", "header", "9999999"]
             );
             remote.part.as_mut().unwrap()["digest"] = json!("e".repeat(64));
             assert_eq!(
-                partials(&mut remote, &version, &wanted)
+                outstanding(&mut remote, &version, &wanted)
                     .unwrap_err()
                     .to_string(),
                 "conflicting partials for module shard: B"
@@ -660,7 +748,7 @@ mod native {
             );
             remote.main.as_mut().unwrap()["probe"] = json!("error");
             assert_eq!(
-                partials(&mut remote, &version, &wanted)
+                outstanding(&mut remote, &version, &wanted)
                     .unwrap_err()
                     .to_string(),
                 "interrupted header"

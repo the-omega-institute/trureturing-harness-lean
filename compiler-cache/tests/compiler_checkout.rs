@@ -1631,13 +1631,14 @@ mod restore {
         "tools/lean-inspector/LeanInformationAudit/TemplateEnrollment.lean";
     pub(super) const DRIVER: &str = "trureturing-compiled-judge-runtime";
 
-    fn consumer(d: &Fixture, case: &str, op: &str) -> Command {
-        let mut cmd = command(d, op);
+    fn consumer(d: &Fixture, case: &str, op: &str, program: &str) -> Command {
+        let mut cmd = program_command(d, op, program);
         cmd.env("RESTORE_CASE", case);
         cmd
     }
 
     pub(super) fn release(case: &str, path: &str, tag: &str, companion: &str) {
+        append("release-reads", path);
         if path == format!("releases/tags/{tag}") {
             send("compiler-release");
         } else if path == format!("releases/tags/{companion}") {
@@ -1710,6 +1711,9 @@ mod restore {
     fn archive(case: &str) -> Vec<u8> {
         let mut manifest = json!({});
         for name in ["Leaf", "D5.Root", OTHER] {
+            if case == "pair-same" && name == "D5.Root" {
+                continue;
+            }
             let stem = name.replace('.', "/");
             let mut paths = vec![format!("lib/lean/{stem}.trace")];
             let mut files = vec![
@@ -1785,8 +1789,8 @@ mod restore {
         );
     }
 
-    fn releases(d: &Fixture, case: &str, paired: bool, tag: &str) {
-        let mut producer = consumer(d, case, "compiler-source-keys");
+    fn releases(d: &Fixture, case: &str, paired: bool, tag: &str, program: &str) {
+        let mut producer = consumer(d, case, "compiler-source-keys", program);
         let registry = matches!(case, "registered" | "hosted");
         if registry {
             hosted(d, &mut producer);
@@ -1794,10 +1798,12 @@ mod restore {
         let keys = key_output(&producer.output().unwrap());
         let mut targets = keys["targets"].clone();
         let mixed = case.starts_with("mixed");
+        let overlap = matches!(case, "pair-same" | "pair-overlap" | "pair-both");
+        let name = if overlap { "D5.Root" } else { OTHER };
         let mut report = Value::Null;
         if paired {
             d.file("scope",json!({"targets":targets,"requested":["D5.Root"],"scope_roots":["D5.Root"],"restore_only":true}).to_string());
-            let output = consumer(d, case, "checkout-report-targets")
+            let output = consumer(d, case, "checkout-report-targets", program)
                 .arg("scope")
                 .output()
                 .unwrap();
@@ -1811,7 +1817,8 @@ mod restore {
                         .contains(&json!("LeanInformationAudit.TemplateEnrollment"))
                 );
             }
-            report = scope["targets"][OTHER].clone();
+            report = scope["targets"][name].clone();
+            assert!(report["key"].is_string(), "{case} {name}");
             report["shard"] = json!("one");
             if mixed {
                 targets[OTHER] = report.clone();
@@ -1844,6 +1851,16 @@ mod restore {
         let mut index = json!({"schema":schema,"source":SOURCE,"version":tag,"mathlib":mathlib,
             "targets":targets,"shards":{"one":{"version":tag,"key":"one","asset":"one.tar.gz",
             "sha256":digest(&bytes),"bytes":bytes.len(),"members":[OTHER,"D5.Root","Leaf"]}}});
+        // Root's compiler key misses, so it is absent from the compiler
+        // assignments. Only Report pairing can detect this second owner.
+        if case == "pair-same" {
+            index["shards"]["one"]["members"] = json!([OTHER, "Leaf"]);
+            index["shards"]["two"] = json!({"key":"two","members":[name,name]});
+            index["targets"][name]["shard"] = json!("two");
+            report["shard"] = json!("two");
+        } else if overlap {
+            index["shards"]["two"] = json!({"key":"two","members":["D5.Root"]});
+        }
         if !mixed {
             index["kind"] = json!("compiler");
             index["shards"]["one"]["artifact_kind"] = json!("compiler");
@@ -1866,19 +1883,33 @@ mod restore {
             if case == "projection" {
                 report["key"] = json!("f".repeat(64));
             }
+            if overlap {
+                report["compiler_input"] = index["targets"][name]["key"].clone();
+            }
+            if matches!(case, "pair-input" | "pair-both") {
+                report["compiler_input"] = json!("wrong");
+            }
             let fingerprint = digest(
-                json!([[schema, "report"], mathlib, [[OTHER, report["key"]]]])
+                json!([[schema, "report"], mathlib, [[name, report["key"]]]])
                     .to_string()
                     .as_bytes(),
             );
             let companion = format!("{tag}-report");
-            let index = json!({"schema":schema,"kind":"report","version":companion,"compiler_version":tag,
-                "source":SOURCE,"mathlib":mathlib,"targets":{(OTHER):report},"shards":{"one":{
-                "key":"one-report","asset":"one-report","version":companion,"members":[OTHER],
+            let group = report["shard"].as_str().unwrap();
+            let asset_name = format!("{group}-report");
+            let mut index = json!({"schema":schema,"kind":"report","version":companion,"compiler_version":tag,
+                "source":SOURCE,"mathlib":mathlib,"targets":{(name):report},"shards":{(group):{
+                "key":asset_name,"asset":asset_name,"version":companion,"members":[name],
                 "fingerprint":fingerprint,"artifact_kind":"report","bytes":6,"sha256":digest(b"report")}}});
+            if case == "pair-version" {
+                index["compiler_version"] = json!(format!("lean-modules-{}", "e".repeat(40)));
+            }
+            if case == "pair-fingerprint" {
+                index["shards"]["one"]["fingerprint"] = json!("b".repeat(64));
+            }
             let assets = [
                 asset(d, 15, "index.json", index.to_string()),
-                asset(d, 16, "one-report", b"report"),
+                asset(d, 16, &asset_name, b"report"),
             ];
             d.file(
                 "report-release",
@@ -1905,13 +1936,14 @@ mod restore {
         d.file("workspace-runtime", "");
     }
 
-    fn published(case: &str) {
+    fn published(case: &str, program: &str) {
         let d = fixture(case);
         checkout::sources(&d);
         fs::create_dir_all(d.0.join("D5/S0/Foo")).unwrap();
         fs::rename(d.0.join("D5/Other.lean"), d.0.join(FILE)).unwrap();
         let registered = matches!(case, "registered" | "hosted");
-        let paired = case.starts_with("mixed")
+        let paired = case.starts_with("pair-")
+            || case.starts_with("mixed")
             || registered
             || matches!(case, "paired" | "projection" | "bad-source" | "bad-report");
         let expanded = paired || case == "report";
@@ -1931,7 +1963,7 @@ mod restore {
         if registered {
             registration(&d);
         }
-        releases(&d, case, paired, &tag);
+        releases(&d, case, paired, &tag, program);
         let lake = d.0.join(".lake");
         let lib = lake.join("build/lib/lean");
         if case == "unsafe" {
@@ -1943,7 +1975,7 @@ mod restore {
             fs::write(lib.join("Leaf.olean"), "keep").unwrap();
         }
         d.file("roots", "D5.Root\n");
-        let mut cmd = consumer(&d, case, "restore-published-compiler");
+        let mut cmd = consumer(&d, case, "restore-published-compiler", program);
         cmd.args([&tag, "roots"]);
         if case == "hosted" {
             hosted(&d, &mut cmd);
@@ -2016,6 +2048,33 @@ mod restore {
         }
         if paired {
             let calls = fs::read_to_string(lake.join("calls")).unwrap_or_default();
+            if case.starts_with("pair-") || case == "paired" {
+                let mut reads = format!(
+                    "releases/tags/{tag}\nreleases/assets/12\nreleases/tags/{tag}\nreleases/assets/14\nreleases/tags/{tag}-report\nreleases/assets/15\n"
+                );
+                if case == "paired" {
+                    reads.push_str(&format!("releases/tags/{tag}-report\nreleases/assets/16\n"));
+                }
+                assert_eq!(
+                    fs::read_to_string(d.0.join("release-reads")).unwrap(),
+                    reads,
+                    "{case}"
+                );
+                for file in ["D5/S0/Foo/Other.olean", "Leaf.olean"] {
+                    assert_eq!(fs::read(lib.join(file)).unwrap(), b"example", "{case}");
+                }
+                if let Some(reason) = pair_error(case) {
+                    assert_eq!(value["report_error"], reason);
+                    assert!(value.get("reports").is_none());
+                    assert!(calls.is_empty());
+                    assert_eq!(
+                        String::from_utf8(output.stderr).unwrap(),
+                        format!("Module report restore failed: {reason}\n")
+                    );
+                    return;
+                }
+                assert!(output.stderr.is_empty(), "{case} {output:?}");
+            }
             let expected = &[
                 "report-traces",
                 "report-source",
@@ -2058,6 +2117,33 @@ mod restore {
         }
     }
 
+    fn pair_error(case: &str) -> Option<&'static str> {
+        match case {
+            "pair-input" => Some("compiler publication differs from report target D5.S0.Foo.Other"),
+            "pair-same" | "pair-overlap" | "pair-both" => {
+                Some("ambiguous compiler shard membership")
+            }
+            "pair-version" | "pair-fingerprint" => {
+                Some("report publication differs from paired compiler release")
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn report_pair(program: &str) {
+        for case in [
+            "pair-input",
+            "pair-same",
+            "pair-overlap",
+            "pair-both",
+            "pair-version",
+            "pair-fingerprint",
+            "paired",
+        ] {
+            published(case, program);
+        }
+    }
+
     pub(super) fn exercise() {
         for case in [
             "mixed",
@@ -2065,7 +2151,6 @@ mod restore {
             "mixed-no-inputs",
             "mixed-paired",
             "mixed-missing",
-            "paired",
             "registered",
             "hosted",
             "exact",
@@ -2082,8 +2167,9 @@ mod restore {
             "bad-source",
             "bad-report",
         ] {
-            published(case);
+            published(case, PUBLISHER);
         }
+        report_pair(PUBLISHER);
     }
 }
 
@@ -3342,7 +3428,10 @@ fn main() {
                 let binary = Path::new(program);
                 assert!(binary.is_absolute() && binary.is_file());
                 plan_action(program);
-                println!("Installed module plan replay, cold planning and Report checkout passed");
+                restore::report_pair(program);
+                println!(
+                    "Installed module plan replay, cold planning, Report checkout and pairing passed"
+                );
                 return;
             }
             if let ["--report-companion", program] = args.as_slice() {
@@ -3398,7 +3487,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, 21 published restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, module plan action, shard batches, unit receipts and compiler workers passed",
+                "Module inventory, source keys, 27 published restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, module plan action, shard batches, unit receipts and compiler workers passed",
                 cases.len()
             );
         }

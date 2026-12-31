@@ -103,6 +103,12 @@ mod native {
     }
 
     impl Reader {
+        // Drop waits for this child. Do not let a cancelled exchange or
+        // installation leave it waiting on a pipe after its owner exits.
+        pub(crate) fn stop(&mut self) {
+            let _ = self.child.kill();
+        }
+
         fn start(root: PathBuf, mask: Option<&InstallMask>) -> Result<Self> {
             let package = std::env::current_exe()?.canonicalize()?;
             let script = package
@@ -248,8 +254,9 @@ mod native {
             _ => Reader::start(root, mask)?,
         };
         let values = stream.readings(request, mask).inspect_err(|_| {
-            // Drop waits for this child. Do not leave it blocked on a pipe.
-            let _ = stream.child.kill();
+            if mask.is_some() {
+                stream.stop();
+            }
         })?;
         *reader = Some(stream);
         let hashes: Vec<_> = expected.iter().map(|(_, h)| h.as_bytes()).collect();

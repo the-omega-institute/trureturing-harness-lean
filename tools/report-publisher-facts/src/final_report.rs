@@ -238,6 +238,25 @@ mod native {
             reader: &mut Option<report_trace::Reader>,
             open: impl FnOnce(A, &Descriptor) -> Result<fs::File>,
         ) -> Result<Value> {
+            // Keep the mask through staging cleanup and child reaping.
+            // Lake may already have replied when a later link is interrupted.
+            let mask = report_shard::InstallMask::block()?;
+            let result = self.install_masked(root, reader, open, &mask);
+            if mask.check().is_err() {
+                if let Some(mut stream) = reader.take() {
+                    stream.stop();
+                }
+            }
+            result
+        }
+
+        fn install_masked(
+            self,
+            root: &Path,
+            reader: &mut Option<report_trace::Reader>,
+            open: impl FnOnce(A, &Descriptor) -> Result<fs::File>,
+            mask: &report_shard::InstallMask,
+        ) -> Result<Value> {
             let Self {
                 archive,
                 descriptor: row,
@@ -250,9 +269,6 @@ mod native {
                 return Err("unsafe restore destination".into());
             }
             fs::create_dir_all(&lake)?;
-            // Declare the mask first so every exit removes the staging
-            // directory before restoring the caller's signal disposition.
-            let mask = report_shard::InstallMask::block()?;
             let temp = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in(&lake)?;
@@ -314,7 +330,7 @@ mod native {
                     &hashes,
                     local,
                     invalid,
-                    Some(&mask),
+                    Some(mask),
                 )
             };
             let install = |bad: Names| {
@@ -328,7 +344,7 @@ mod native {
                     &stage,
                     selected,
                     &bad,
-                    report_shard::Install::Final(&mask),
+                    report_shard::Install::Final(mask),
                 )
             };
             let installed = restore(order.len(), inspect, check, install).map_err(|e| match e {

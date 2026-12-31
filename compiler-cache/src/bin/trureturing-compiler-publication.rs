@@ -186,6 +186,8 @@ mod staged_asset;
 #[path = "../staged_compiler.rs"]
 mod staged_compiler;
 
+#[path = "../report_pair.rs"]
+mod report_pair;
 #[path = "../shard_plan.rs"]
 mod shard_plan;
 

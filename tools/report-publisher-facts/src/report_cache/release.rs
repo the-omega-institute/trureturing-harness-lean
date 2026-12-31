@@ -17,6 +17,23 @@ fn advance(cursor: u64, bytes: u64, size: u64) -> Option<u64> {
     }
 }
 
+// Even when the whole file has exactly 75 bytes the FNAME probe must
+// be an explicit range. A short file is never a checkpoint.
+#[cfg_attr(verus_keep_ghost, verus_spec(end => ensures
+    (end is Some) == (size > 0 && (!header || size >= 75)),
+    end is Some ==> 0 < end.unwrap() <= size,
+    end is Some ==> end.unwrap() == (if header { 75u64 } else { size }),
+))]
+fn limit(size: u64, header: bool) -> Option<u64> {
+    if size == 0 || (header && size < 75) {
+        None
+    } else if header {
+        Some(75)
+    } else {
+        Some(size)
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 use super::transport::{write_verified, Failure, Result};
 #[cfg(not(verus_keep_ghost))]
@@ -64,6 +81,25 @@ impl Asset<'_> {
         send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
         wait: impl FnMut(Duration),
     ) -> Result<()> {
+        self.validate()?;
+        write_verified(dest, |file| {
+            self.download(file, false, deadline, send, wait)
+        })
+    }
+
+    pub(super) fn header(
+        &self,
+        deadline: Instant,
+        send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
+        wait: impl FnMut(Duration),
+    ) -> Result<[u8; 75]> {
+        self.validate()?;
+        let mut bytes = [0; 75];
+        self.download(&mut bytes.as_mut_slice(), true, deadline, send, wait)?;
+        Ok(bytes)
+    }
+
+    fn validate(&self) -> Result<()> {
         let repo = self.repo;
         if !repo
             .split_once('/')
@@ -76,17 +112,20 @@ impl Asset<'_> {
         {
             return Err(Failure::invalid("invalid Release asset identity"));
         }
-        write_verified(dest, |file| self.download(file, deadline, send, wait))
+        Ok(())
     }
 
     fn download(
         &self,
         file: &mut impl Write,
+        header: bool,
         deadline: Instant,
         mut send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
         mut wait: impl FnMut(Duration),
     ) -> Result<()> {
         let repo = self.repo;
+        let end = limit(self.size, header)
+            .ok_or_else(|| Failure::invalid("invalid Release asset length"))?;
         let public = format!(
             "https://github.com/{repo}/releases/download/{}/{}",
             self.version, self.name
@@ -120,7 +159,7 @@ impl Asset<'_> {
                 let reply = send(Request {
                     url: &url,
                     api: !cdn && use_api,
-                    range: (cursor != 0).then(|| format!("bytes={cursor}-{}", self.size - 1)),
+                    range: (header || cursor != 0).then(|| format!("bytes={cursor}-{}", end - 1)),
                     refresh: !cdn && !refresh.is_empty(),
                 });
                 let status = match &reply {
@@ -133,14 +172,15 @@ impl Asset<'_> {
                 };
                 match route(status, !cdn && !use_api, cdn, !refresh.is_empty()) {
                     Action::Body => {
-                        let result = self.append(reply?, &mut cursor, &mut hash, file, deadline);
+                        let result =
+                            self.append(reply?, &mut cursor, &mut hash, file, deadline, header);
                         if let Err(f) = result {
-                            if f.interrupted && cursor < self.size {
+                            if f.interrupted && cursor < end {
                                 break f;
                             }
                             return Err(f);
                         }
-                        if format!("{:x}", hash.finalize()) != self.sha {
+                        if !header && format!("{:x}", hash.finalize()) != self.sha {
                             return Err(Failure::corrupt(
                                 "Release asset readback differs from metadata",
                             ));
@@ -196,24 +236,26 @@ impl Asset<'_> {
         hash: &mut Sha256,
         out: &mut impl Write,
         deadline: Instant,
+        header: bool,
     ) -> Result<()> {
-        let range =
-            (*cursor != 0).then(|| format!("bytes {}-{}/{}", *cursor, self.size - 1, self.size));
+        let end = limit(self.size, header)
+            .ok_or_else(|| Failure::invalid("invalid Release asset length"))?;
+        let ranged = header || *cursor != 0;
+        let range = ranged.then(|| format!("bytes {}-{}/{}", *cursor, end - 1, self.size));
         let headers = reply.headers();
         let matches = match (range, headers.get("content-range")) {
             (None, None) => true,
             (Some(expected), Some(actual)) => expected.as_bytes() == actual.as_bytes(),
             _ => false,
         };
-        if !valid_range(*cursor != 0, reply.status().as_u16(), matches) {
+        if !valid_range(ranged, reply.status().as_u16(), matches) {
             return Err(Failure::invalid("Release asset range mismatch"));
         }
         if let Some(length) = headers.get("content-length") {
             let s = length.as_bytes();
             if !(1..=18).contains(&s.len())
                 || !s.iter().all(u8::is_ascii_digit)
-                || length.to_str().ok().and_then(|s| s.parse::<u64>().ok())
-                    != Some(self.size - *cursor)
+                || length.to_str().ok().and_then(|s| s.parse::<u64>().ok()) != Some(end - *cursor)
             {
                 return Err(Failure::invalid("Release asset Content-Length mismatch"));
             }
@@ -226,13 +268,13 @@ impl Asset<'_> {
             }
             let n = reader.read(&mut buf).map_err(|_| Failure::interrupted())?;
             if n == 0 {
-                return if *cursor == self.size {
+                return if *cursor == end {
                     Ok(())
                 } else {
                     Err(Failure::interrupted())
                 };
             }
-            let next = advance(*cursor, n as u64, self.size)
+            let next = advance(*cursor, n as u64, end)
                 .ok_or_else(|| Failure::invalid("Release asset exceeded requested length"))?;
             // A partial local write can advance the file without advancing
             // the digest or request cursor. Only the input is resumable.
@@ -272,6 +314,85 @@ mod tests {
             .status(code)
             .body(Body::builder().data(data))
             .unwrap()
+    }
+
+    #[test]
+    fn header_requires_the_exact_range_even_when_the_asset_is_75_bytes() {
+        let sha = "a".repeat(64);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for (size, status, range, length, actual, ok) in [
+            (75, 206, "bytes 0-74/75", 75, 75, true),
+            (125, 206, "bytes 0-74/125", 75, 75, true),
+            (125, 200, "bytes 0-74/125", 75, 75, false),
+            (125, 206, "bytes 0-74/75", 75, 75, false),
+            (125, 206, "bytes 1-75/125", 75, 75, false),
+            (125, 206, "bytes 0-74/125", 74, 75, false),
+            (125, 206, "bytes 0-74/125", 75, 76, false),
+        ] {
+            let a = Asset {
+                size,
+                ..asset(&sha)
+            };
+            let result = a.header(
+                deadline,
+                |req| {
+                    assert_eq!(req.range.as_deref(), Some("bytes=0-74"));
+                    Ok(Response::builder()
+                        .status(status)
+                        .header("Content-Range", range)
+                        .header("Content-Length", length)
+                        .body(Body::builder().data(vec![1u8; actual]))
+                        .unwrap())
+                },
+                |_| panic!("unexpected retry"),
+            );
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            if ok {
+                assert_eq!(result.unwrap(), [1; 75]);
+            }
+        }
+        let short = Asset {
+            size: 74,
+            ..asset(&sha)
+        };
+        assert!(short.header(deadline, |_| panic!(), |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn interrupted_header_resumes_only_to_the_requested_end() {
+        let sha = "f".repeat(64);
+        let a = Asset {
+            size: 9999,
+            ..asset(&sha)
+        };
+        let mut calls = 0;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let bytes = a
+            .header(
+                deadline,
+                |req| {
+                    calls += 1;
+                    let (start, count) = match calls {
+                        1 => (0, 10),
+                        2 => (10, 65),
+                        _ => panic!("too many calls"),
+                    };
+                    assert_eq!(req.range, Some(format!("bytes={start}-74")));
+                    Ok(Response::builder()
+                        .status(206)
+                        .header("content-range", format!("bytes {start}-74/9999"))
+                        .body(Body::builder().data(vec![calls; count]))
+                        .unwrap())
+                },
+                |t| assert_eq!(t.as_secs(), 1),
+            )
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(&bytes[..10], &[1; 10]);
+        assert_eq!(&bytes[10..], &[2; 65]);
+        assert!(a
+            .header(Instant::now(), |_| panic!(), |_| panic!())
+            .is_err());
     }
 
     #[test]
@@ -367,6 +488,7 @@ mod tests {
                 &mut hash,
                 &mut out,
                 Instant::now() + Duration::from_secs(10),
+                false,
             )
             .unwrap_err();
         assert_eq!(out.0, b"1");

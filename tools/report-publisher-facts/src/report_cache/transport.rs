@@ -432,41 +432,61 @@ impl Http {
         asset.transfer(
             dest,
             deadline,
-            |req| {
-                release_response(
-                    "Module Release asset",
-                    req.url,
-                    req.api,
-                    || deadline.saturating_duration_since(Instant::now()),
-                    |url, timeout| {
-                        let mut get = self
-                            .agent
-                            .get(url)
-                            .config()
-                            .timeout_global(Some(timeout))
-                            .build();
-                        if req.api {
-                            if !authorize(
-                                req.api,
-                                url.starts_with("https://api.github.com/"),
-                                credential.len() > 7,
-                            ) {
-                                return Err(Failure::invalid("invalid Release API request"));
-                            }
-                            get = get
-                                .header("Authorization", credential)
-                                .header("Accept", "application/octet-stream");
-                        }
-                        if req.refresh {
-                            get = get.header("Cache-Control", "no-cache");
-                        }
-                        if let Some(range) = &req.range {
-                            get = get.header("Range", range);
-                        }
-                        get.call().map_err(|_| Failure::interrupted())
-                    },
-                    thread::sleep,
-                )
+            |req| self.asset_request(req, deadline, credential),
+            thread::sleep,
+        )
+    }
+
+    pub(super) fn release_header(
+        &self,
+        asset: &Asset<'_>,
+        deadline: Instant,
+        credential: &str,
+    ) -> Result<[u8; 75]> {
+        asset.header(
+            deadline,
+            |req| self.asset_request(req, deadline, credential),
+            thread::sleep,
+        )
+    }
+
+    fn asset_request(
+        &self,
+        req: super::release::Request<'_>,
+        deadline: Instant,
+        credential: &str,
+    ) -> Result<Response<Body>> {
+        release_response(
+            "Module Release asset",
+            req.url,
+            req.api,
+            || deadline.saturating_duration_since(Instant::now()),
+            |url, timeout| {
+                let mut get = self
+                    .agent
+                    .get(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build();
+                if req.api {
+                    if !authorize(
+                        req.api,
+                        url.starts_with("https://api.github.com/"),
+                        credential.len() > 7,
+                    ) {
+                        return Err(Failure::invalid("invalid Release API request"));
+                    }
+                    get = get
+                        .header("Authorization", credential)
+                        .header("Accept", "application/octet-stream");
+                }
+                if req.refresh {
+                    get = get.header("Cache-Control", "no-cache");
+                }
+                if let Some(range) = &req.range {
+                    get = get.header("Range", range);
+                }
+                get.call().map_err(|_| Failure::interrupted())
             },
             thread::sleep,
         )

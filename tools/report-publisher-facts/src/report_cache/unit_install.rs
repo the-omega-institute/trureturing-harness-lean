@@ -1,0 +1,396 @@
+//! Install selected members of an authenticated Report cache unit.
+#![cfg(not(verus_keep_ghost))]
+use crate::{report_shard, report_source, report_trace};
+use serde_json::{from_value, to_value, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Modules = BTreeMap<String, (String, Value)>;
+type Names = BTreeSet<String>;
+
+pub(super) struct Installer<'a> {
+    root: &'a Path,
+    modules: &'a Modules,
+    trusted: bool,
+    projections: bool,
+    reader: Option<report_trace::Reader>,
+}
+
+impl<'a> Installer<'a> {
+    pub(super) fn new(
+        root: &'a Path,
+        modules: &'a Modules,
+        trusted: bool,
+        projections: bool,
+    ) -> Self {
+        Self {
+            root,
+            modules,
+            trusted,
+            projections,
+            reader: None,
+        }
+    }
+
+    pub(super) fn install(
+        &mut self,
+        path: &Path,
+        unit: &Value,
+        receipt: &Value,
+        wanted: &Names,
+    ) -> Result<Names> {
+        self.install_with(path, unit, receipt, wanted, report_trace::read)
+    }
+
+    fn install_with(
+        &mut self,
+        path: &Path,
+        unit: &Value,
+        receipt: &Value,
+        wanted: &Names,
+        read: impl FnOnce(&mut Option<report_trace::Reader>, Value) -> Result<Value>,
+    ) -> Result<Names> {
+        if !wanted.iter().all(|name| self.modules.contains_key(name)) {
+            return Err("requested report is outside the checkout".into());
+        }
+        let lake = self.root.join(".lake");
+        let destination = lake.join("build");
+        if !self.root.is_absolute() || lake.is_symlink() || destination.is_symlink() {
+            return Err("unsafe report destination".into());
+        }
+        fs::create_dir_all(&lake)?;
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&lake)?;
+        let stage = temporary.path().join("verified");
+
+        // Verify the entire indexed unit, extracting only the requested reports.
+        let request = to_value((
+            std::path::absolute(path)?,
+            &receipt["bytes"],
+            &receipt["sha256"],
+            &unit["fingerprint"],
+            &unit["members"],
+            wanted,
+            &stage,
+        ))?;
+        let shard = report_shard::verify(request, false).map_err(|_| "invalid report shard")?;
+        let inventory = shard["members"]
+            .as_object()
+            .filter(|groups| groups.keys().eq(wanted.iter()))
+            .ok_or("invalid report shard")?;
+
+        let request = to_value((&stage, &destination, wanted, self.trusted))?;
+        let plan =
+            report_trace::inspect(request).map_err(|_| "invalid Lake report trace or hash")?;
+        let [hashes, local, invalid]: [Value; 3] = from_value(plan)?;
+        let expected = hashes
+            .as_object()
+            .ok_or("invalid Lake report trace or hash")?;
+        if !self.trusted && !expected.keys().eq(wanted.iter()) {
+            return Err("incomplete Lake report trace plan".into());
+        }
+        for name in expected.keys() {
+            let (source, utility) = self
+                .modules
+                .get(name)
+                .ok_or("requested report is outside the checkout")?;
+            let archive = stage
+                .join("lean-inspector/modules")
+                .join(format!("{name}.zip"));
+            let binding = to_value((self.root, archive, name, source, utility))?;
+            if !report_source::verify(binding).unwrap_or(false) {
+                return Err(
+                    "report differs from its current source, obligation or production origin"
+                        .into(),
+                );
+            }
+        }
+
+        // Trusted units can still require readings for conflicting local traces.
+        let request = to_value((self.root, &stage, &destination, hashes, local, invalid))?;
+        let bad = read(&mut self.reader, request)
+            .ok()
+            .filter(Value::is_array)
+            .ok_or("artifact differs from its Lake trace")?;
+        let request = to_value((&destination, &stage, inventory, bad))?;
+        let restored: Names = report_shard::conflicts(request, true)
+            .ok()
+            .and_then(|names| from_value(names).ok())
+            .filter(|names: &Names| names.is_subset(wanted))
+            .ok_or("invalid report installation")?;
+
+        // Proofs cover the selection even when a local conflict excluded a member.
+        if self.projections {
+            let proofs = shard["proofs"].as_object().ok_or("invalid report shard")?;
+            if !proofs.is_empty() {
+                let evidence = to_value((&stage, &destination, Names::new(), proofs))?;
+                if report_shard::project(evidence).ok() != Some(Value::Bool(true)) {
+                    return Err("cannot stage report projection evidence".into());
+                }
+            }
+        }
+        temporary.close()?;
+        Ok(restored)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, GzBuilder};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::{Cursor, Write},
+        os::unix::fs::symlink,
+        path::PathBuf,
+    };
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    const HASH: &str = "0123456789abcdef";
+    const MODULES: &str = ".lake/build/lean-inspector/modules";
+    const PROOFS: &str = ".lake/build/lean-inspector/report-candidates";
+
+    fn source_zip() -> Result<Vec<u8>> {
+        let raw = crate::inspector_rows::canonical_bytes(
+            &mut json!({
+                "schema":"stratalint-raw-lean-report-v4",
+                "modules":[{"module":"A","imports":[],"declarations":[],"source_path":"A.lean",
+                    "source_sha256":format!("sha256:{:x}", Sha256::digest(b"source"))}]
+            }),
+            &[],
+        )?;
+        let origin = json!({
+            "module":"A","report_sha256": format!("{:x}", Sha256::digest(&raw)),
+            "producer_sources_sha256":"a".repeat(64),"inspector_executable_sha256":"b".repeat(64),
+            "input_projection":{"module":"A","schema":"stratalint-judge-input-projection-v1","inputs":[]}
+        });
+        let materials = ZipWriter::new(Cursor::new(Vec::new()))
+            .finish()?
+            .into_inner();
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (suffix, body) in [
+            ("", raw),
+            (".materials.zip", materials),
+            (".provenance.json", serde_json::to_vec(&origin)?),
+        ] {
+            zip.start_file(
+                format!("raw-lean-report.json{suffix}"),
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )?;
+            zip.write_all(&body)?;
+        }
+        Ok(zip.finish()?.into_inner())
+    }
+
+    fn shard(root: &Path, archive: &[u8], omit_last: bool) -> Result<(PathBuf, Value, Value)> {
+        let fingerprint = "f".repeat(64);
+        let gzip = GzBuilder::new()
+            .filename(fingerprint.as_bytes())
+            .write(Vec::new(), Compression::fast());
+        let mut tar = tar::Builder::new(gzip);
+        let mut append = |path: &str, bytes: &[u8]| -> Result<()> {
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o644);
+            header.set_size(bytes.len() as u64);
+            tar.append_data(&mut header, path, bytes)?;
+            Ok(())
+        };
+        let paths = |name: &str| {
+            ["", ".hash", ".trace"].map(|s| format!("lean-inspector/modules/{name}.zip{s}"))
+        };
+        let manifest = json!({
+            "A":{"build":".","report":true,"paths":paths("A"),"classification":{"kind":"first"}},
+            "B":{"build":".","report":true,"paths":paths("B"),"classification":{"kind":"second"}}
+        });
+        append("shard-members.json", &serde_json::to_vec(&manifest)?)?;
+        let trace = serde_json::to_vec(&json!({"depHash":HASH,"outputs":format!("{HASH}.zip")}))?;
+        for name in ["A", "B"] {
+            let [zip, hash, file] = paths(name);
+            append(&zip, archive)?;
+            append(&hash, HASH.as_bytes())?;
+            if name != "B" || !omit_last {
+                append(&file, &trace)?;
+            }
+        }
+        let bytes = tar.into_inner()?.finish()?;
+        let unit = json!({"id":"1".repeat(64),"members":["A","B"],"fingerprint":fingerprint});
+        let receipt = json!({"bytes":bytes.len(),"sha256":format!("{:x}", Sha256::digest(&bytes))});
+        let path = root.join("unit.tar.gz");
+        fs::write(&path, bytes)?;
+        Ok((path, unit, receipt))
+    }
+
+    fn unexpected_read(_: &mut Option<report_trace::Reader>, _: Value) -> Result<Value> {
+        panic!("unexpected Lake hash request")
+    }
+
+    fn check_cleanup(root: &Path, installed: bool) -> Result<()> {
+        let entries = fs::read_dir(root.join(".lake"))?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let build = installed.then(|| root.join(".lake/build"));
+        assert_eq!(entries, build.into_iter().collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn untrusted_source_precedes_hashes_and_failed_reads_leave_no_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let zip = source_zip()?;
+        let (path, unit, receipt) = shard(root, &zip, false)?;
+        let wanted = Names::from(["A".into()]);
+        let modules = Modules::from([("A".into(), ("A.lean".into(), Value::Null))]);
+        let mut installer = Installer::new(root, &modules, false, false);
+        fs::write(root.join("A.lean"), "changed")?;
+        let error = installer
+            .install_with(&path, &unit, &receipt, &wanted, unexpected_read)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "report differs from its current source, obligation or production origin"
+        );
+        check_cleanup(root, false)?;
+
+        fs::write(root.join("A.lean"), "source")?;
+        let claim = json!({"resultModule":"A","modulePath":"A.lean"});
+        let bound = Modules::from([("A".into(), ("A.lean".into(), claim))]);
+        let mismatch = Installer::new(root, &bound, false, false)
+            .install_with(&path, &unit, &receipt, &wanted, unexpected_read)
+            .unwrap_err();
+        assert_eq!(mismatch.to_string(), error.to_string());
+        check_cleanup(root, false)?;
+
+        for fail in [true, false] {
+            let result = installer.install_with(&path, &unit, &receipt, &wanted, |_, request| {
+                let stage = PathBuf::from(request[1].as_str().unwrap());
+                let private = stage.parent().unwrap();
+                assert_eq!(private.parent(), Some(root.join(".lake").as_path()));
+                assert_eq!(fs::metadata(private)?.permissions().mode() & 0o077, 0);
+                assert_eq!(
+                    request,
+                    json!([root,stage,root.join(".lake/build"),{"A":HASH},[],[]])
+                );
+                assert_eq!(fs::read(stage.join("lean-inspector/modules/A.zip"))?, zip);
+                assert!(!stage.join("lean-inspector/modules/B.zip").exists());
+                if fail {
+                    return Err("failed hash exchange".into());
+                }
+                Ok(json!([]))
+            });
+            if fail {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "artifact differs from its Lake trace"
+                );
+            } else {
+                assert_eq!(result?, wanted);
+            }
+            check_cleanup(root, !fail)?;
+        }
+        assert_eq!(fs::read(root.join(MODULES).join("A.zip"))?, zip);
+        assert!(!root.join(PROOFS).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_restore_keeps_conflicts_and_projects_all_selected_proofs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let (path, unit, receipt) = shard(root, b"cached", false)?;
+        let wanted = Names::from(["A".into(), "B".into()]);
+        let modules = Modules::from([
+            ("A".into(), ("A.lean".into(), Value::Null)),
+            ("B".into(), ("B.lean".into(), Value::Null)),
+        ]);
+        let mut installer = Installer::new(root, &modules, true, true);
+        let live = root.join(MODULES);
+        fs::create_dir_all(&live)?;
+        fs::write(live.join("B.zip.trace"), "{}")?;
+        let read = |_: &mut Option<report_trace::Reader>, request: Value| -> Result<Value> {
+            assert_eq!(request[3], json!({}));
+            assert_eq!(request[4], json!(["B"]));
+            assert_eq!(request[5], json!(["B"]));
+            Ok(json!(["B"]))
+        };
+        // Evidence follows the file commit. A refused projection must not undo it.
+        symlink(root, root.join(PROOFS))?;
+        let error = installer
+            .install_with(&path, &unit, &receipt, &wanted, read)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cannot stage report projection evidence");
+        assert_eq!(fs::read(live.join("A.zip"))?, b"cached");
+        assert!(!root.join("A.classification.json").exists());
+        check_cleanup(root, true)?;
+
+        fs::remove_file(root.join(PROOFS))?;
+        let restored = installer.install_with(&path, &unit, &receipt, &wanted, read)?;
+        assert_eq!(restored, Names::from(["A".into()]));
+        assert_eq!(fs::read(live.join("B.zip.trace"))?, b"{}");
+        assert!(!live.join("B.zip").exists());
+        assert!(!live.join("B.zip.hash").exists());
+        for (name, kind) in [("A", "first"), ("B", "second")] {
+            let proof = root
+                .join(PROOFS)
+                .join(format!("{name}.classification.json"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(proof)?)?,
+                json!({"kind":kind})
+            );
+            assert!(!root.join(PROOFS).join(format!("{name}.zip")).exists());
+        }
+        check_cleanup(root, true)
+    }
+
+    #[test]
+    fn reject_missing_modules_unsafe_destinations_and_incomplete_units() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let (path, unit, receipt) = shard(root, b"cached", false)?;
+        let wanted = Names::from(["A".into()]);
+        let modules = Modules::from([("A".into(), ("A.lean".into(), Value::Null))]);
+        let mut installer = Installer::new(root, &modules, true, false);
+        let mut reject = |unit: &Value, names: &Names| {
+            installer
+                .install_with(&path, unit, &receipt, names, unexpected_read)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            reject(&unit, &Names::from(["B".into()])),
+            "requested report is outside the checkout"
+        );
+        let lake = root.join(".lake");
+        assert!(!lake.exists());
+        for link in [&lake, &lake.join("build")] {
+            symlink(root, link)?;
+            assert_eq!(reject(&unit, &wanted), "unsafe report destination");
+            fs::remove_file(link)?;
+            fs::create_dir_all(&lake)?;
+        }
+        assert_eq!(reject(&unit, &Names::new()), "invalid report shard");
+        let mut wrong = unit.clone();
+        wrong["fingerprint"] = json!("e".repeat(64));
+        assert_eq!(reject(&wrong, &wanted), "invalid report shard");
+        let mut bad = receipt.clone();
+        bad["sha256"] = json!("0".repeat(64));
+        let error = installer
+            .install_with(&path, &unit, &bad, &wanted, unexpected_read)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "invalid report shard");
+        // A is complete, but the indexed companion lacks its final file.
+        let (path, unit, receipt) = shard(root, b"cached", true)?;
+        let error = installer
+            .install_with(&path, &unit, &receipt, &wanted, unexpected_read)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "invalid report shard");
+        check_cleanup(root, false)
+    }
+}

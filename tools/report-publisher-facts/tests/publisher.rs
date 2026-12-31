@@ -167,6 +167,7 @@ mod cases {
             "report-cache-batch",
             "report-read-catalog",
             "report-resolve-catalog",
+            "report-restore-units",
             "report-publish-catalog",
             "report-compiler-inventory",
             "report-merge-catalog",
@@ -324,6 +325,23 @@ mod cases {
             assert_eq!(result.status.code(), Some(1));
             assert!(result.stdout.is_empty());
         }
+        let empty_request = json!({"units":[],"wanted":[],"modules":{}});
+        let two = format!("{empty_request}\n{empty_request}\n");
+        assert_eq!(
+            lines(install, "report-restore-units", two.as_bytes()),
+            [json!([]), json!([])]
+        );
+        let key = "a".repeat(64);
+        let assigned = json!({"units":[["slot",{"id":key,"members":["A"]}]],
+            "wanted":["A"],"modules":{},"addresses":{(key.clone()):"assigned"}});
+        let deny = invoke(
+            install,
+            "report-restore-units",
+            assigned.to_string().as_bytes(),
+        );
+        assert_eq!(deny.status.code(), Some(1));
+        assert!(deny.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&deny.stderr).contains("protected report publisher"));
         let empty = catalog(json!({"mode":"history","mathlib":rev,"sources":[]}));
         assert!(empty.status.success() && empty.stdout.is_empty());
         for request in [

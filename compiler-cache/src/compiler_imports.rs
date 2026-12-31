@@ -19,20 +19,10 @@ fn needs_lake(mismatch: bool, native: bool, same_edges: bool, incomplete: bool) 
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
+    use crate::publication_bytes::{LAKE_NIL as NIL, lake_input_hash as fold};
     use serde::Deserialize;
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
-
-    const NIL: u64 = 0x6bb;
-
-    // Lake.Hash.nil and lean_uint64_mix_hash, preserving import order.
-    fn fold(parts: impl IntoIterator<Item = u64>) -> u64 {
-        const M: u64 = 0xc6a4a7935bd1e995;
-        parts.into_iter().fold(NIL, |h, item| {
-            let k = item.wrapping_mul(M);
-            (h ^ k ^ (k >> 47) ^ M).wrapping_mul(M)
-        })
-    }
 
     #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
     #[serde(try_from = "String")]

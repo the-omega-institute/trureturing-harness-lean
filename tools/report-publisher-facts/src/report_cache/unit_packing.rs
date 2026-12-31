@@ -42,7 +42,7 @@ pub(super) fn pack(program: &Path, input: &Value) -> Result<Value> {
     })
 }
 
-fn pack_with(
+pub(super) fn pack_with(
     program: &Path,
     input: &Value,
     run: impl FnOnce(&mut Command, File, &File, &File) -> io::Result<ExitStatus>,

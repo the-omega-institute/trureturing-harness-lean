@@ -13,6 +13,8 @@ mod handoff;
 mod owner_layout;
 #[path = "publisher/poll.rs"]
 mod poll;
+#[path = "publisher/session.rs"]
+mod session;
 #[path = "publisher/units.rs"]
 mod units;
 #[cfg(verus_keep_ghost)]
@@ -229,6 +231,7 @@ mod cases {
             "report-checkout",
             "report-owner-layout",
             "report-poll-workers",
+            "report-compiler-session",
             "report-plan-job",
             "report-plan-source",
             "report-session",
@@ -588,7 +591,7 @@ mod cases {
             (
                 "coordinate",
                 format!("report-unit-row report-lanes report-owner-layout report-checkout report-owner-lanes {facts} report-dispatch \
-                         report-workers report-assignment-name report-dispatch-batch report-poll-workers \
+                         report-workers report-assignment-name report-dispatch-batch report-poll-workers report-compiler-session \
                          report-phase report-plan-job report-plan-source report-session report-writer report-plan-artifact \
                          report-prepare-wave report-merge-catalog report-select-units"),
                 "report-paired-shard",
@@ -2204,6 +2207,9 @@ mod cases {
     pub fn run() {
         let args: Vec<_> = env::args().collect();
         let tool = Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
+        if env::var_os(super::session::MOCK).is_some() {
+            return super::session::mock(tool, &args[1..]);
+        }
         match tool {
             "node" | "mise" | "chrono-ci" => return super::handoff::mock(tool, &args[1..]),
             "gh" if env::var_os(super::handoff::MOCK).is_some() => {
@@ -2232,6 +2238,7 @@ mod cases {
         super::dispatch::check(root, &install);
         super::handoff::check(root, &install);
         super::checkout::installed(&install);
+        super::session::installed(&install);
         super::owner_layout::installed(&install);
         super::poll::check(root, &install);
         inherited_facts(&install);

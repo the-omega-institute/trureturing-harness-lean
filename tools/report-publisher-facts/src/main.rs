@@ -25,6 +25,7 @@ mod child_group;
 mod compiler_install;
 #[path = "../../../compiler-cache/src/compiler_paths.rs"]
 mod compiler_paths;
+mod compiler_session;
 #[allow(dead_code)]
 #[path = "../../../compiler-cache/src/compiler_transport.rs"]
 mod compiler_transport;
@@ -59,6 +60,8 @@ mod observation;
 mod observer_io;
 mod owner_layout;
 mod report_submit;
+mod session_control;
+mod session_reader;
 mod stage;
 // The compiler also uses the subprocess helpers in this shared budget module.
 #[allow(dead_code)]
@@ -138,6 +141,7 @@ fn main() -> std::process::ExitCode {
         ),
         (b"report-dispatch-batch", Entry::Run(handoff::run)),
         (b"report-checkout", Entry::Run(checkout_request::run)),
+        (b"report-compiler-session", Entry::Run(session_control::run)),
         (b"report-owner-layout", Entry::Run(owner_layout::run)),
         (b"report-poll-workers", Entry::Run(poll::run)),
         (b"report-prepare-wave", Entry::Run(wave::run)),

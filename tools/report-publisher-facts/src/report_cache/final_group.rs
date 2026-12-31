@@ -620,6 +620,26 @@ mod native {
         #[test]
         fn final_group_generates_only_missing_reports_and_always_packs_the_whole_group(
         ) -> Result<()> {
+            // A concurrent fork can retain a copy of the directory lock until
+            // exec. Check immediate reacquisition in a process with no other tests.
+            const ISOLATED: &str = "REPORT_FINAL_GROUP_LOCK_TEST";
+            const CHECKED: &str = "checked final group checkout handoff";
+            if env::var_os(ISOLATED).is_none() {
+                let thread = std::thread::current();
+                let test = thread.name().ok_or("missing test name")?;
+                let result = std::process::Command::new(env::current_exe()?)
+                    .args(["--exact", test, "--nocapture"])
+                    .env(ISOLATED, "1")
+                    .output()?;
+                assert!(result.status.success(), "{result:?}");
+                assert!(
+                    std::str::from_utf8(&result.stdout)?
+                        .lines()
+                        .any(|line| line.ends_with(CHECKED)),
+                    "{result:?}"
+                );
+                return Ok(());
+            }
             let names = vec!["A".to_owned(), "B".to_owned()];
             let fp = "b".repeat(64);
             let planned = json!({"key":KEY,"asset":KEY,"artifact_kind":"report","members":names,"fingerprint":fp});
@@ -829,6 +849,7 @@ mod native {
                 assert!(members_path.into_inner().is_none_or(|path| !path.exists()));
                 assert!(!worker.output.exists() || fs::read_dir(&worker.output)?.count() == 0);
             }
+            println!("{CHECKED}");
             Ok(())
         }
 

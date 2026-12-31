@@ -2,13 +2,13 @@
 #![cfg(not(verus_keep_ghost))]
 use crate::{archives, checkout, owner_layout::select_rows, policy::report_hex};
 use serde::Deserialize;
-use serde_json::{json, value::RawValue};
+use serde_json::{json, value::RawValue, Value};
 use std::io::{self, Read, Write};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SOURCE: &str = "report checkout differs from its pinned source";
 const PLAN: &str = "compiler plan differs from the report checkout";
-const INPUTS: &str = "compiler target inputs differ from the report checkout";
+pub(crate) const INPUTS: &str = "compiler target inputs differ from the report checkout";
 
 #[derive(Deserialize)]
 struct Header {
@@ -26,6 +26,15 @@ fn plan(root: &RawValue, source: &RawValue, header: &RawValue) -> Result<()> {
         return Err(SOURCE.into());
     }
     let row: Header = serde_json::from_str(header.get()).map_err(|_| PLAN)?;
+    let root: String = serde_json::from_str(root.get()).map_err(|_| PLAN)?;
+    verify(&root, &expected, row)
+}
+
+pub(crate) fn verify_plan(root: &str, source: &str, plan: &Value) -> Result<()> {
+    verify(root, source, Header::deserialize(plan).map_err(|_| PLAN)?)
+}
+
+fn verify(root: &str, expected: &str, row: Header) -> Result<()> {
     // Release plans can predate compiler DAGs. The artifact reader checks the DAG separately.
     if !archives::compiler_header(
         expected.as_bytes(),
@@ -36,7 +45,6 @@ fn plan(root: &RawValue, source: &RawValue, header: &RawValue) -> Result<()> {
     ) {
         return Err(PLAN.into());
     }
-    let root: String = serde_json::from_str(root.get()).map_err(|_| PLAN)?;
     archives::publication(json!([
         root,
         expected,

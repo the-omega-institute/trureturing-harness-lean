@@ -15,6 +15,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Files = BTreeMap<PathBuf, Option<[u8; 32]>>;
 type Rows = BTreeMap<String, BTreeMap<String, Value>>;
 type Keys = BTreeMap<String, Option<String>>;
 
@@ -50,7 +51,7 @@ pub(crate) struct Projection {
     pub(crate) utilities: BTreeMap<String, Value>,
     // Derived from this checkout only. Never accept file bindings from the wire.
     #[serde(skip)]
-    files: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    files: Files,
 }
 
 fn digest(root: &Path, path: &Path) -> Result<Option<[u8; 32]>> {
@@ -171,8 +172,8 @@ pub(super) fn assigned(root: &Path, names: &[String]) -> Result<Assignment> {
 fn bindings(
     root: &Path,
     manifest: &str,
-    registered: Option<&Binding>,
-) -> Result<BTreeMap<PathBuf, Option<[u8; 32]>>> {
+    resolve: impl FnOnce() -> Result<Binding>,
+) -> Result<(Files, Option<Binding>)> {
     let pin = Path::new("Meta/tools-release.json");
     let mut paths = BTreeSet::from([
         pin.to_owned(),
@@ -190,10 +191,6 @@ fn bindings(
         paths.insert(path);
     }
     const CONFIG: [&str; 3] = ["lakefile.toml", "lakefile.lean", "lake-manifest.json"];
-    if let Some(binding) = registered {
-        paths.extend(binding.sources.iter().cloned());
-        paths.extend(CONFIG.map(|file| binding.config_dir.join(file)));
-    }
     for dir in [
         "tools/lean-inspector",
         "tools/lean-inspector-interface",
@@ -210,10 +207,27 @@ fn bindings(
             paths.insert(name.to_owned());
         }
     }
-    paths
+    // Resolve only after the original pin, archive and hosted paths pass.
+    // Path-based inventory can write a projection even on a rejected job.
+    let mut files = paths
         .into_iter()
         .map(|path| Ok((path.clone(), digest(root, &path)?)))
-        .collect()
+        .collect::<Result<Files>>()?;
+    let profile = Path::new(PROFILE);
+    if files[profile].is_none() {
+        return Ok((files, None));
+    }
+    let binding = resolve()?;
+    if files[profile] != digest(root, profile)? {
+        return Err("Reg interface selection changed during inventory".into());
+    }
+    let config = CONFIG.map(|file| binding.config_dir.join(file));
+    for path in binding.sources.iter().chain(&config) {
+        if !files.contains_key(path) {
+            files.insert(path.clone(), digest(root, path)?);
+        }
+    }
+    Ok((files, Some(binding)))
 }
 
 // Read the registration once per full checkout. Only the pinned planner
@@ -258,14 +272,7 @@ fn check_registration(binding: &Binding, sources: &Sources) -> Result<()> {
 pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
     let (reader, manifest) = installed()?;
     let listed = fs::read_to_string(&manifest)?;
-    let profile = digest(root, Path::new(PROFILE))?;
-    let registration = profile
-        .map(|_| registered(root, reader.as_deref()))
-        .transpose()?;
-    let files = bindings(root, &listed, registration.as_ref())?;
-    if files[Path::new(PROFILE)] != profile {
-        return Err("Reg interface selection changed during inventory".into());
-    }
+    let (files, registration) = bindings(root, &listed, || registered(root, reader.as_deref()))?;
     let (sources, mut projection, _) = query::<Sources, Projection, IgnoredAny>(
         reader.as_deref(),
         root,
@@ -410,7 +417,7 @@ mod tests {
         fs::create_dir_all(source.parent().unwrap())?;
         fs::write(&source, "old")?;
         let mut projection: Projection = serde_json::from_str(REPORT)?;
-        projection.files = bindings(&root, name, None)?;
+        projection.files = bindings(&root, name, || panic!("unexpected inventory"))?.0;
         projection.recheck(&root)?;
         fs::write(&source, "new")?;
         assert!(projection.recheck(&root).is_err());
@@ -418,6 +425,31 @@ mod tests {
         projection.recheck(&root)?;
         fs::write(root.join("tools/lean-inspector/lakefile.lean"), "changed")?;
         assert!(projection.recheck(&root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_hosted_inputs_never_start_interface_inventory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        fs::create_dir_all(root.join(PROFILE).parent().unwrap())?;
+        fs::write(root.join(PROFILE), "registered")?;
+        fs::create_dir(root.join("Meta"))?;
+        let pin = root.join("Meta/tools-release.json");
+        let inspect = || {
+            bindings(&root, "tools/lean-inspector/U.lean", || {
+                panic!("unexpected inventory")
+            })
+        };
+        for invalid in ["{", r#"{"sha256":"bad"}"#] {
+            fs::write(&pin, invalid)?;
+            assert!(inspect().is_err());
+        }
+        fs::remove_file(pin)?;
+        let source = root.join("tools/lean-inspector/U.lean");
+        fs::create_dir_all(source.parent().unwrap())?;
+        std::os::unix::fs::symlink(root.join(PROFILE), source)?;
+        assert!(inspect().is_err());
         Ok(())
     }
 
@@ -438,7 +470,11 @@ mod tests {
             "build": "lean-inspector/reg-interface", "sources": [src]
         }))?;
         let mut projection: Projection = serde_json::from_str(REPORT)?;
-        projection.files = bindings(&root, "tools/lean-inspector/U.lean", Some(&binding))?;
+        fs::create_dir_all(root.join(PROFILE).parent().unwrap())?;
+        fs::write(root.join(PROFILE), "registered")?;
+        let (files, selected) = bindings(&root, "tools/lean-inspector/U.lean", || Ok(binding))?;
+        let binding = selected.unwrap();
+        projection.files = files;
         for path in [src, config, manifest, fallback] {
             let file = root.join(path);
             let prior = fs::read(&file).ok();

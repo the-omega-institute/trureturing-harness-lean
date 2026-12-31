@@ -2,6 +2,15 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// Report workers address overflow Releases by lane and matrix width.
+// Empty assignments are valid, but an empty or oversized matrix is not.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (lane < count && count <= 256),
+))]
+fn report_lane(lane: usize, count: usize) -> bool {
+    lane < count && count <= 256
+}
+
 // A specified Report version always wins. A combined compiler is its
 // own history, even if it also carries a previous publication pointer.
 enum Origin<T> {
@@ -308,6 +317,7 @@ mod native {
     use crate::publication_policy::{addressed_tag, matches_plan};
     use crate::report_cache::base::{outstanding, Checkpoints, Publications, Reader};
     use crate::report_cache::catalog_checkout::{self, Projection, Sources};
+    use crate::report_cache::lane_restore::{Facets, Imports};
     use crate::report_pair::runtime::{CompilerIndex, Groups, Target};
     use crate::{inputs, report_shard, report_source, report_trace};
     use serde::Deserialize;
@@ -1276,7 +1286,7 @@ mod native {
         sources: Sources,
         projection: Projection,
         identity: Value,
-        imports: crate::report_cache::lane_restore::Imports,
+        imports: Imports,
         ambiguous: Names,
         installed: Names,
     }
@@ -1286,7 +1296,7 @@ mod native {
             index: CompilerIndex,
             (sources, projection): (Sources, Projection),
             identity: Value,
-            imports: crate::report_cache::lane_restore::Imports,
+            imports: Imports,
         ) -> Self {
             let mut seen = BTreeSet::new();
             let mut ambiguous = Names::new();
@@ -1338,15 +1348,11 @@ mod native {
             reports: &Names,
             remote: &mut impl Publications,
             reader: &mut Option<report_trace::Reader>,
-        ) -> Result<()> {
-            let missing: Vec<_> = super::positions(names, reports, false)
-                .into_iter()
-                .map(|i| names[i].clone())
-                .collect();
-            if missing.is_empty() {
-                return Ok(());
-            }
-            let scope = self.imports.scope(&self.projection, &missing)?;
+        ) -> Result<Option<Facets<'_>>> {
+            let Some(facets) = Facets::pending(names, reports, &self.projection)? else {
+                return Ok(None);
+            };
+            let scope = self.imports.scope(&facets)?;
             for (owner, members) in self.groups(&scope) {
                 // Never prefetch compiler shards or retry a conflict by unlinking.
                 // A later group may need other members of this very same shard.
@@ -1356,7 +1362,7 @@ mod native {
             if let Some(&i) = super::positions(&scope, &self.installed, false).first() {
                 return Err(format!("{}{}", crate::archives::REPAIR_PREFIX, scope[i]).into());
             }
-            Ok(())
+            Ok(Some(facets))
         }
 
         fn install(
@@ -1498,16 +1504,15 @@ mod native {
                 || !value["version"]
                     .as_str()
                     .is_some_and(|s| addressed_tag(s.as_bytes(), plan.source.as_bytes(), true))
-                || value["lanes"]
+                || !value["lanes"]
                     .as_array()
-                    .and_then(|a| a.get(start.lane))
-                    .is_none()
+                    .is_some_and(|lanes| super::report_lane(start.lane, lanes.len()))
             {
                 return Err("invalid source-only Report plan or lane".into());
             }
             let checkout = read(&start)?;
             let bindings = checked_modules(&start, &checkout)?;
-            let imports = crate::report_cache::lane_restore::Imports::new(&checkout.1)?;
+            let imports = Imports::new(&checkout.1)?;
             let identity = json!([value["source"], value["mathlib"], value["mathlib_version"]]);
             let mut remote = connect()?;
             let current = plan.current(&mut remote)?;
@@ -1522,12 +1527,14 @@ mod native {
             })
         }
 
-        fn selected(
+        // Preparing a group does not commit it. A worker still needs to
+        // pack the entire group even when the facet request is absent.
+        fn prepare_group(
             &mut self,
             root: &Path,
             request: Selected,
             reader: &mut Option<report_trace::Reader>,
-        ) -> Result<Names> {
+        ) -> Result<(Names, Option<Facets<'_>>)> {
             let (name, modules) = self.queue.front().ok_or("no pending Report group")?;
             if name != &request.shard {
                 return Err("Report request differs from next pending group".into());
@@ -1540,8 +1547,21 @@ mod native {
                 reader,
             )?;
             let names: Vec<_> = modules.keys().cloned().collect();
-            self.compiler
+            let facets = self
+                .compiler
                 .restore(root, &names, &result, &mut self.remote, reader)?;
+            Ok((result, facets))
+        }
+
+        // This protocol acknowledges restoration only. It must never invoke
+        // the generator, save a Release or authorize a cache write.
+        fn selected(
+            &mut self,
+            root: &Path,
+            request: Selected,
+            reader: &mut Option<report_trace::Reader>,
+        ) -> Result<Names> {
+            let (result, _) = self.prepare_group(root, request, reader)?;
             self.queue.pop_front();
             Ok(result)
         }
@@ -2219,7 +2239,9 @@ mod native {
             let c = &mut lane.compiler;
             let names = vec!["A".to_owned(), "B".to_owned()];
             let all = names.iter().cloned().collect();
-            c.restore(root.path(), &names, &all, &mut lane.remote, &mut None)?;
+            assert!(c
+                .restore(root.path(), &names, &all, &mut lane.remote, &mut None)?
+                .is_none());
             assert!(c.installed.is_empty());
             c.installed.insert("A".into());
             // B's Report hit cannot satisfy A's imports. The cycle closes at A.
@@ -2234,7 +2256,8 @@ mod native {
                 );
                 c.installed.insert(name.to_owned());
             }
-            c.restore(root.path(), &names, &hit, &mut lane.remote, &mut None)?;
+            let request = c.restore(root.path(), &names, &hit, &mut lane.remote, &mut None)?;
+            assert_eq!(serde_json::to_value(request)?, json!([["A"], ["A"]]));
             assert!(c.groups(&names) == vec![("Y".into(), vec!["B".into()])]);
             let row = c.projection.targets.get_mut("B").unwrap();
             row.insert("key".into(), json!("input"));
@@ -2275,6 +2298,13 @@ mod native {
             assert_eq!(active.queue[1].1["B"].2, Value::Null);
             let root = tempfile::tempdir().unwrap();
             let mut reader = None;
+            let (restored, pending) = active
+                .prepare_group(root.path(), Selected { shard: "Z".into() }, &mut reader)
+                .unwrap();
+            assert!(restored.is_empty());
+            // A report without direct compiler inputs still needs generation.
+            assert_eq!(json!(pending), json!([["A"], []]));
+            assert_eq!(active.queue.front().unwrap().0, "Z");
             let mut select = |shard: &str| {
                 active.selected(
                     root.path(),
@@ -2354,6 +2384,27 @@ mod native {
 
         #[test]
         fn invalid_source_layout_or_assignment_cannot_skip_groups() {
+            // The old Remote rejects an invalid matrix before any preparation,
+            // even when every group in this particular lane is already saved.
+            for (count, lane) in [(0, 0), (256, 256), (257, 0), (257, 256)] {
+                let (mut start, _) = assigned();
+                start.plan["lanes"] = Value::Array(vec![json!([]); count]);
+                start.lane = lane;
+                assert!(Lane::<Source>::open(
+                    start,
+                    |_| panic!("unexpected preparation"),
+                    || panic!("unexpected Release lookup")
+                )
+                .is_err());
+            }
+            let (mut start, remote) = assigned();
+            let mut lanes = vec![json!([]); 256];
+            lanes[0] = json!(["Z", "Y"]);
+            start.plan["lanes"] = Value::Array(lanes);
+            start.lane = 255;
+            let lane = Lane::open(start, observed, || Ok(remote)).unwrap();
+            assert!(lane.queue.is_empty());
+
             for field in [
                 "source_only",
                 "source",

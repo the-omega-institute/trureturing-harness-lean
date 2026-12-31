@@ -127,7 +127,7 @@ fn extend<K: Copy>(s: &mut Vec<K>, deps: &[K]) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{prepare, Imports};
+pub(crate) use native::{prepare, Facets, Imports};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -139,7 +139,7 @@ mod native {
         unit_install::{Cancelled, Installer},
         unit_restore,
     };
-    use crate::{final_report, inputs, policy};
+    use crate::{child::Managed, final_report, inputs, policy, report_shard::InstallMask};
     use serde_json::{json, Value};
     use std::{
         env,
@@ -195,6 +195,27 @@ mod native {
         Ok(roots)
     }
 
+    // The worker companion consumes [reports, direct inputs]. Keep the
+    // borrowed inputs tied to this checkout, never the compiler closure.
+    #[derive(Debug, serde::Serialize)]
+    pub(crate) struct Facets<'a>(Vec<String>, BTreeSet<&'a str>);
+
+    impl<'a> Facets<'a> {
+        pub(crate) fn pending(
+            names: &[String],
+            restored: &Names,
+            projection: &'a Projection,
+        ) -> Result<Option<Self>> {
+            let missing = final_report::positions(names, restored, false);
+            if missing.is_empty() {
+                return Ok(None);
+            }
+            let reports: Vec<_> = missing.into_iter().map(|i| names[i].clone()).collect();
+            let inputs = direct_inputs(reports.iter().map(String::as_str), projection)?;
+            Ok(Some(Self(reports, inputs)))
+        }
+    }
+
     fn dependencies(projection: &Projection) -> Result<BTreeMap<&str, Vec<&str>>> {
         let mut graph = BTreeMap::new();
         for (name, row) in &projection.targets {
@@ -241,14 +262,11 @@ mod native {
             })
         }
 
-        pub(crate) fn scope(
-            &self,
-            projection: &Projection,
-            missing: &[String],
-        ) -> Result<Vec<String>> {
-            let roots = direct_inputs(missing.iter().map(String::as_str), projection)?;
-            let ids = roots
-                .into_iter()
+        pub(crate) fn scope(&self, facets: &Facets<'_>) -> Result<Vec<String>> {
+            let ids = facets
+                .1
+                .iter()
+                .copied()
                 .map(|name| {
                     self.names
                         .binary_search_by(|n| n.as_str().cmp(name))
@@ -488,7 +506,11 @@ mod native {
                 names,
                 checkout,
                 &environment,
-                Command::status,
+                |cmd| {
+                    let mask = InstallMask::block()?;
+                    mask.restore_in_child(cmd);
+                    Managed::group_status(cmd, || mask.check())
+                },
                 &mut |args, seconds| batch::final_read(args, seconds, &mut pending),
             )? {
                 eprintln!(
@@ -640,28 +662,25 @@ mod native {
                 .get_mut("B")
                 .unwrap()
                 .insert("deps".into(), json!(["D"]));
-            let graph = dependencies(&rows)?;
-            let group = ["A", "B"];
-            let restored = BTreeSet::from(["A"]);
-            let pending = final_report::positions(&group, &restored, false);
-            assert_eq!(pending, [1]);
-            let roots = direct_inputs(pending.iter().map(|&i| group[i]), &rows)?;
-            assert_eq!(roots, BTreeSet::from(["B"]));
+            let graph = Imports::new(&rows)?;
+            let group = ["A", "B"].map(String::from);
+            let request = Facets::pending(&group, &Names::new(), &rows)?.unwrap();
+            assert_eq!(json!(request), json!([["A", "B"], ["A", "B", "Claim"]]));
+            let restored = Names::from(["A".into()]);
+            let request = Facets::pending(&group, &restored, &rows)?.unwrap();
+            assert_eq!(json!(request), json!([["B"], ["B"]]));
             // A was restored as a report, but B still imports its compiler input.
-            let scope: Vec<_> = closure(&graph, roots.into_iter().collect())
-                .unwrap()
-                .into_iter()
-                .collect();
+            let scope = graph.scope(&request)?;
             assert_eq!(scope, ["A", "B", "Claim", "D"]);
-            let mut installed = BTreeSet::from(["D", "Elsewhere"]);
+            let mut installed = Names::from(["D".into(), "Elsewhere".into()]);
             assert_eq!(
                 final_report::positions(&scope, &installed, false),
                 [0, 1, 2]
             );
-            installed.insert("A");
+            installed.insert("A".into());
             let remaining = final_report::positions(&scope, &installed, false);
             assert_eq!(scope[remaining[0]], "B");
-            installed.extend(["Claim", "B"]);
+            installed.extend(["Claim", "B"].map(String::from));
             assert!(final_report::positions(&scope, &installed, false).is_empty());
             installed.clear();
             assert_eq!(
@@ -669,10 +688,10 @@ mod native {
                 [0, 1, 2, 3]
             );
             assert_eq!(
-                final_report::positions(&["B", "A", "B"], &restored, true),
+                final_report::positions(&["B", "A", "B"].map(String::from), &restored, true),
                 [1]
             );
-            assert!(final_report::positions(&group, &BTreeSet::from(group), false).is_empty());
+            assert!(Facets::pending(&group, &Names::from(group.clone()), &rows)?.is_none());
             Ok(())
         }
 
@@ -828,7 +847,6 @@ mod native {
         #[test]
         fn cancellation_during_a_cache_read_reaps_the_child_before_removing_downloads() -> Result<()>
         {
-            use crate::child::Managed;
             const MODE: &str = "REPORT_FINAL_DOWNLOAD_TEST_MODE";
             const TEST: &str = "report_cache::lane_restore::native::tests::cancellation_during_a_cache_read_reaps_the_child_before_removing_downloads";
             let child = |mode| -> std::io::Result<Command> {
@@ -843,12 +861,46 @@ mod native {
                     std::thread::sleep(std::time::Duration::from_secs(8));
                     return Ok(());
                 }
-                Ok(mode @ ("int" | "term")) => {
-                    let signal = if mode == "int" {
+                Ok(mode @ ("int" | "term" | "archive-int" | "archive-term")) => {
+                    let signal = if mode.ends_with("int") {
                         libc::SIGINT
                     } else {
                         libc::SIGTERM
                     };
+                    if mode.starts_with("archive-") {
+                        let mask = InstallMask::block()?;
+                        let mut cmd = child("downloader")?;
+                        mask.restore_in_child(&mut cmd);
+                        let started = std::time::Instant::now();
+                        let calls = std::cell::Cell::new(0);
+                        let result = prepare_with(&plan(), 0, &environment, |_| {
+                            Managed::group_status(&mut cmd, || {
+                                // First check precedes spawn. Interrupt the
+                                // worker alone once its Lake double is live.
+                                if calls.replace(calls.get() + 1) == 1 {
+                                    // SAFETY: the masked thread in this isolated test.
+                                    assert_eq!(unsafe { libc::raise(signal) }, 0);
+                                }
+                                mask.check()
+                            })?;
+                            panic!("continued after worker cancellation");
+                        });
+                        let error = result.unwrap_err().downcast::<std::io::Error>().unwrap();
+                        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+                        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+                        // SAFETY: this isolated worker owns just the Lake double.
+                        assert_eq!(
+                            unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) },
+                            -1
+                        );
+                        assert_eq!(
+                            std::io::Error::last_os_error().raw_os_error(),
+                            Some(libc::ECHILD)
+                        );
+                        fs::write("reaped", [])?;
+                        drop(mask);
+                        panic!("lost cancellation");
+                    }
                     let mut pending = None;
                     let result = prepare_with(&plan(), 0, &environment, |names| {
                         facets(
@@ -901,7 +953,12 @@ mod native {
                     panic!("lost cancellation");
                 }
                 _ => {
-                    for (mode, signal) in [("term", libc::SIGTERM), ("int", libc::SIGINT)] {
+                    for (mode, signal) in [
+                        ("term", libc::SIGTERM),
+                        ("int", libc::SIGINT),
+                        ("archive-term", libc::SIGTERM),
+                        ("archive-int", libc::SIGINT),
+                    ] {
                         let dir = tempfile::tempdir()?;
                         let status = child(mode)?.current_dir(dir.path()).status()?;
                         assert_eq!(status.signal(), Some(signal));

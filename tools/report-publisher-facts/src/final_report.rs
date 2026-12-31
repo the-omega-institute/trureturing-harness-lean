@@ -1364,14 +1364,7 @@ mod native {
             for (owner, members) in self.groups(&scope) {
                 // Never prefetch compiler shards or retry a conflict by unlinking.
                 // A later group may need other members of this very same shard.
-                let installed = self.install(
-                    root,
-                    &root.join(".lake/build"),
-                    &owner,
-                    members,
-                    remote,
-                    reader,
-                );
+                let installed = self.install(root, None, &owner, members, remote, reader);
                 super::acknowledge(&mut self.installed, installed)?;
             }
             if let Some(&i) = super::positions(&scope, &self.installed, false).first() {
@@ -1383,7 +1376,7 @@ mod native {
         fn install(
             &mut self,
             root: &Path,
-            dest: &Path,
+            replacement: Option<(&fs::File, &Names)>,
             owner: &str,
             members: Vec<String>,
             remote: &mut impl Publications,
@@ -1436,12 +1429,16 @@ mod native {
                 lake_seeds: Names::new(),
             };
             let mask = report_shard::InstallMask::block()?;
+            // The same signal mask must cover staging, adoption and cleanup.
+            // In particular there must be no named clean tree during transfer.
             let scratch = tempfile::tempdir_in(&lake)?;
+            let live = lake.join("build");
+            let clean = scratch.path().join("incoming");
             let result = Shard {
                 row: &row,
                 modules: &Value::Object(modules),
                 request: &request,
-                dest,
+                dest: if replacement.is_some() { &clean } else { &live },
                 scratch: scratch.path(),
             }
             .install(
@@ -1472,20 +1469,48 @@ mod native {
                     Ok(())
                 },
             );
-            drop(scratch);
+            let result = result.and_then(|installed| {
+                mask.check()?;
+                if installed.skipped
+                    || installed.restored.len() + installed.conflicts.len() != request.members.len()
+                {
+                    return Err("incomplete compiler installation result".into());
+                }
+                if let Some((guard, pending)) = replacement {
+                    // An ineligible key remains pending even when every
+                    // requested archive entry was valid. Adopt nothing then.
+                    if installed.restored == *pending {
+                        let verified = self.verified.take().ok_or("missing staged compiler inventory")?;
+                        if !verified.keys().eq(pending.iter()) {
+                            return Err("incomplete staged compiler inventory".into());
+                        }
+                        drop(reader.take());
+                        Self::recheck(root, &mask, &self.identity, &self.projection)?;
+                        mask.check()?;
+                        let asset = field(&row, "asset")?;
+                        let sha = field(&row, "sha256")?;
+                        final_repair::adopt(
+                            guard, &live, &clean, &self.sources, &verified,
+                            || mask.check(),
+                            |name, displaced| {
+                                let detail = displaced.first().map(|p| format!(", including {p}")).unwrap_or_default();
+                                eprintln!("Installed verified compiler {name} from {asset} ({sha}) after replacing {} local paths{detail}.", displaced.len());
+                            },
+                        )?;
+                    }
+                }
+                Ok(installed.restored.into_iter().collect())
+            });
+            let cleanup = scratch.close();
             if let Err(error) = mask.check() {
                 if let Some(mut stream) = reader.take() {
                     stream.stop()
                 }
                 return Err(error.into());
             }
-            let installed = result?;
-            if installed.skipped
-                || installed.restored.len() + installed.conflicts.len() != request.members.len()
-            {
-                return Err("incomplete compiler installation result".into());
-            }
-            Ok(installed.restored.into_iter().collect())
+            let restored = result?;
+            cleanup?;
+            Ok(restored)
         }
     }
 
@@ -1544,7 +1569,7 @@ mod native {
             &mut self,
             missing: &str,
             root: &Path,
-            guard: &fs::File,
+            acquire: impl FnOnce() -> Result<fs::File>,
             remote: &mut impl Publications,
         ) -> Result<bool> {
             let compiler = &mut self.compiler;
@@ -1555,7 +1580,8 @@ mod native {
             };
             let group = owner.clone();
             final_repair::once(&mut self.repaired, owner, || {
-                compiler.repair(root, guard, &group, names, remote)
+                let guard = acquire()?;
+                compiler.repair(root, &guard, &group, names, remote)
             })
         }
     }
@@ -1566,7 +1592,7 @@ mod native {
         fn restore_subset(
             &mut self,
             root: &Path,
-            destination: &Path,
+            guard: Option<&fs::File>,
             owner: &str,
             mut pending: Names,
             remote: &mut impl Publications,
@@ -1577,7 +1603,8 @@ mod native {
                 if group != owner {
                     return Err("compiler repair owner changed".into());
                 }
-                for name in self.install(root, destination, &group, selected, remote, reader)? {
+                let replacement = guard.map(|file| (file, &pending));
+                for name in self.install(root, replacement, &group, selected, remote, reader)? {
                     pending.remove(&name);
                 }
             }
@@ -1593,44 +1620,20 @@ mod native {
             remote: &mut impl Publications,
         ) -> Result<()> {
             let mut reader = None;
-            let lake = root.join(".lake");
-            let live = lake.join("build");
             self.verified = None;
-            let conflicts = self.restore_subset(root, &live, owner, names, remote, &mut reader)?;
+            let conflicts = self.restore_subset(root, None, owner, names, remote, &mut reader)?;
             if conflicts.is_empty() {
                 return Ok(());
             }
-            if lake.is_symlink() {
-                return Err("unsafe restore destination".into());
-            }
-            fs::create_dir_all(&lake)?;
-            let stage = tempfile::tempdir_in(&lake)?;
-            let clean = stage.path().join("incoming");
             self.verified = Some(BTreeMap::new());
             let remaining =
-                self.restore_subset(root, &clean, owner, conflicts.clone(), remote, &mut reader)?;
+                self.restore_subset(root, Some(guard), owner, conflicts, remote, &mut reader)?;
             if !remaining.is_empty() {
                 let row = serde_json::to_value(&self.index.shards[owner])?;
                 let asset = crate::compiler_install::runtime::field(&row, "asset")?;
                 let missing = remaining.into_iter().collect::<Vec<_>>().join(", ");
                 return Err(format!("incomplete report compiler prerequisites in clean restore of {asset}: {missing}").into());
             }
-            let verified = self
-                .verified
-                .take()
-                .ok_or("missing staged compiler inventory")?;
-            if !verified.keys().eq(conflicts.iter()) {
-                return Err("incomplete staged compiler inventory".into());
-            }
-            drop(reader);
-            let mask = report_shard::InstallMask::block()?;
-            Self::recheck(root, &mask, &self.identity, &self.projection)?;
-            mask.check()?;
-            final_repair::adopt(guard, &live, &clean, &self.sources, &verified, || {
-                mask.check()
-            })?;
-            stage.close()?;
-            mask.check()?;
             Ok(())
         }
 
@@ -1850,18 +1853,33 @@ mod native {
                 lane,
             };
             {
-                let guard = final_outputs::lock(&root)?;
-                publication(&root, &start)?;
-                work.compiler.projection.recheck(&root)?;
-                if repair.is_none() {
+                let acquire = || -> Result<fs::File> {
+                    let guard = final_outputs::lock(&root)?;
+                    publication(&root, &start)?;
+                    work.compiler.projection.recheck(&root)?;
+                    Ok(guard)
+                };
+                // Hold the guard through the first index and checkout read.
+                // On re-entry reject a repeated or unrelated owner before any
+                // new lock or checkout failure can hide the missing member.
+                let first = if repair.is_none() {
+                    let guard = acquire()?;
                     repair = Repair::load(&start, &work.compiler, &mut work.remote, || {
                         catalog_checkout::compiler(&root)
                     })?;
-                }
+                    Some(guard)
+                } else {
+                    None
+                };
                 let Some(state) = &mut repair else {
                     return Err(error);
                 };
-                if !state.attempt(missing, &root, &guard, &mut work.remote)? {
+                if !state.attempt(
+                    missing,
+                    &root,
+                    || first.map_or_else(acquire, Ok),
+                    &mut work.remote,
+                )? {
                     return Err(error);
                 }
             }
@@ -2599,9 +2617,13 @@ mod native {
             // the archive or authorize a retry.
             state.repaired.insert("Z".into());
             let root = tempfile::tempdir()?;
-            let guard = final_outputs::lock(root.path())?;
             for name in ["A", "unknown"] {
-                assert!(!state.attempt(name, root.path(), &guard, &mut lane.remote)?);
+                assert!(!state.attempt(
+                    name,
+                    root.path(),
+                    || panic!("unexpected checkout lock"),
+                    &mut lane.remote
+                )?);
             }
             assert_eq!(lane.remote.calls.len(), before + 1);
             assert!(!root.path().join(".lake").exists());

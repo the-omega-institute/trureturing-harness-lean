@@ -130,18 +130,18 @@ mod native {
         Ok(Some(dir))
     }
 
-    fn displace(build: &File, old: &File, relative: &Path, slot: &str) -> Result<bool> {
+    fn displace(build: &File, old: &File, relative: &Path, slot: &str) -> Result<Option<File>> {
         clean_path(relative)?;
         let Some(parent) = directory(
             build,
             relative.parent().ok_or("missing compiler directory")?,
         )?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let leaf = relative.file_name().ok_or("missing compiler filename")?;
         match statat(&parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => return Ok(false),
+            Err(Errno::NOENT) => return Ok(None),
             Err(e) => return Err(e.into()),
             Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
                 return Err(
@@ -151,7 +151,7 @@ mod native {
             Ok(_) => {}
         }
         renameat(&parent, leaf, old, slot)?;
-        Ok(true)
+        Ok(Some(parent))
     }
 
     fn check_build(build: &File, live: &Path) -> io::Result<()> {
@@ -165,13 +165,13 @@ mod native {
         Ok(())
     }
 
-    fn replace_member(
+    fn replace_member<'a>(
         build: &File,
         live: &Path,
         incoming: &Path,
-        layout: &(Names, Names),
+        layout: &'a (Names, Names),
         checkpoint: &impl Fn() -> io::Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Vec<&'a str>> {
         // Keep backups outside the incoming temporary tree. An unsuccessful
         // rollback must survive destruction of the clean stage.
         check_build(build, live)?;
@@ -183,34 +183,36 @@ mod native {
                 checkpoint()?;
                 let slot = displaced.len().to_string();
                 let relative = Path::new(name);
-                if displace(build, &old, relative, &slot)? {
-                    displaced.push((relative, slot));
+                if let Some(parent) = displace(build, &old, relative, &slot)? {
+                    displaced.push((name.as_str(), slot, parent));
                 }
             }
-            checkpoint()?;
+            // Pin the original parent of every displaced file for this member.
+            // Reject a directory move even if its replacement is a real directory.
+            let check = || -> io::Result<()> {
+                checkpoint()?;
+                check_build(build, live)?;
+                for (name, _, parent) in &displaced {
+                    check_build(parent, &live.join(Path::new(name).parent().unwrap()))?;
+                }
+                Ok(())
+            };
+            check()?;
             // The scoped installer never overwrites a concurrent arrival and
             // removes only its own links in reverse order on interruption.
-            check_build(build, live)?;
             crate::scoped_install::runtime::install_at(
                 || Ok((build.try_clone()?.into(), None)),
                 incoming,
                 &layout.1,
-                || {
-                    checkpoint()?;
-                    check_build(build, live)
-                },
+                check,
             )?;
             Ok(())
         })();
         if let Err(error) = result {
             let mut failures = Vec::new();
-            for (relative, slot) in displaced.into_iter().rev() {
+            for (name, slot, parent) in displaced.into_iter().rev() {
+                let relative = Path::new(name);
                 let rollback = (|| -> Result<()> {
-                    let parent = directory(
-                        build,
-                        relative.parent().ok_or("missing compiler directory")?,
-                    )?
-                    .ok_or("displaced compiler directory disappeared")?;
                     linkat(
                         &old,
                         slot.as_str(),
@@ -236,7 +238,7 @@ mod native {
             return Err(error);
         }
         backup.close()?;
-        Ok(())
+        Ok(displaced.into_iter().map(|(name, _, _)| name).collect())
     }
 
     pub(crate) fn adopt(
@@ -246,6 +248,7 @@ mod native {
         sources: &Sources,
         verified: &BTreeMap<String, Names>,
         checkpoint: impl Fn() -> io::Result<()>,
+        mut installed: impl FnMut(&str, &[&str]),
     ) -> Result<()> {
         let build = directory(guard, Path::new(".lake/build"))?.ok_or("missing compiler build")?;
         let stage = File::open(incoming)?;
@@ -272,10 +275,11 @@ mod native {
                     return Err("invalid staged compiler file".into());
                 }
             }
-            members.push(selection);
+            members.push((name, selection));
         }
-        for item in members {
-            replace_member(&build, live, incoming, &item, &checkpoint)?;
+        for (name, item) in members {
+            let displaced = replace_member(&build, live, incoming, &item, &checkpoint)?;
+            installed(name, &displaced);
         }
         Ok(())
     }
@@ -367,19 +371,42 @@ mod native {
                     symlink(&kept, &second)?;
                 }
                 let interrupted = Cell::new(false);
-                let result = adopt(&guard, &live, &stage, &sources, &inventory, || {
-                    if matches!(mode, "interrupt" | "rollback-blocked")
-                        && fs::read(&second).is_ok_and(|v| v == b"new-b")
-                    {
-                        interrupted.set(true);
-                        if mode == "rollback-blocked" {
-                            fs::remove_file(&second)?;
-                            fs::write(&second, "concurrent")?;
+                let mut receipts = Vec::new();
+                let result = adopt(
+                    &guard,
+                    &live,
+                    &stage,
+                    &sources,
+                    &inventory,
+                    || {
+                        if matches!(mode, "interrupt" | "rollback-blocked")
+                            && fs::read(&second).is_ok_and(|v| v == b"new-b")
+                        {
+                            interrupted.set(true);
+                            if mode == "rollback-blocked" {
+                                fs::remove_file(&second)?;
+                                fs::write(&second, "concurrent")?;
+                            }
+                            return Err(io::ErrorKind::Interrupted.into());
                         }
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    Ok(())
-                });
+                        Ok(())
+                    },
+                    |member, displaced| {
+                        receipts.push((
+                            member.to_owned(),
+                            displaced.len(),
+                            displaced[0].to_owned(),
+                        ));
+                    },
+                );
+                let mut expected = Vec::new();
+                if mode != "incomplete" {
+                    expected.push(("A".to_owned(), 1, a.to_owned()));
+                }
+                if mode == "ok" {
+                    expected.push(("B".to_owned(), 3, "ir/B.bc".to_owned()));
+                }
+                assert_eq!(receipts, expected, "{mode}");
                 assert_eq!(fs::read(kept)?, b"keep");
                 assert_eq!(result.is_ok(), mode == "ok");
                 assert_eq!(
@@ -416,33 +443,47 @@ mod native {
         }
 
         #[test]
-        fn replacing_the_build_directory_cannot_redirect_links_or_rollback() -> Result<()> {
-            let root = tempfile::tempdir()?;
-            let live = root.path().join("build");
-            let stage = root.path().join("stage");
-            let parked = root.path().join("original");
-            let name = "lib/lean/A.olean";
-            let file = save(&live, name, "old")?;
-            save(&stage, name, "new")?;
-            let build = File::open(&live)?;
-            let paths = Names::from([name.to_owned()]);
-            let changed = Cell::new(false);
-            let result = replace_member(&build, &live, &stage, &(paths.clone(), paths), &|| {
-                if !changed.get() && fs::read(&file).is_ok_and(|v| v == b"new") {
-                    fs::rename(&live, &parked)?;
-                    save(&live, "unrelated", "keep")?;
-                    changed.set(true);
-                }
-                Ok(())
-            });
-            assert!(changed.get());
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("build directory changed"));
-            assert_eq!(fs::read(parked.join(name))?, b"old");
-            assert_eq!(fs::read(live.join("unrelated"))?, b"keep");
-            assert!(!file.exists());
+        fn replacing_a_directory_cannot_redirect_links_or_rollback() -> Result<()> {
+            for nested in [false, true] {
+                let root = tempfile::tempdir()?;
+                let live = root.path().join("build");
+                let stage = root.path().join("stage");
+                let parked = root.path().join("original");
+                let name = "lib/lean/A.olean";
+                let file = save(&live, name, "old")?;
+                save(&stage, name, "new")?;
+                let build = File::open(&live)?;
+                let paths = Names::from([name.to_owned()]);
+                let layout = (paths.clone(), paths);
+                let changed = Cell::new(false);
+                let result = replace_member(&build, &live, &stage, &layout, &|| {
+                    if !changed.get() && fs::read(&file).is_ok_and(|v| v == b"new") {
+                        let moved = if nested {
+                            live.join("lib/lean")
+                        } else {
+                            live.clone()
+                        };
+                        fs::rename(&moved, &parked)?;
+                        save(&moved, "unrelated", "keep")?;
+                        changed.set(true);
+                    }
+                    Ok(())
+                });
+                assert!(changed.get());
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("build directory changed"));
+                let original = if nested { "A.olean" } else { name };
+                let current = if nested {
+                    live.join("lib/lean")
+                } else {
+                    live.clone()
+                };
+                assert_eq!(fs::read(parked.join(original))?, b"old");
+                assert_eq!(fs::read(current.join("unrelated"))?, b"keep");
+                assert!(!file.exists());
+            }
             Ok(())
         }
 

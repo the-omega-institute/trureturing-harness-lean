@@ -3801,7 +3801,7 @@ mod compiler_loop {
     }
 
     fn validate(payload: &Value, case: &str, root: &Path, retry: bool) {
-        let matrix = case != "single";
+        let matrix = !matches!(case, "single" | "historical");
         let inputs = &payload["inputs"];
         assert_eq!(payload["ref"], "dev");
         assert_eq!(payload["return_run_details"], true);
@@ -3863,11 +3863,25 @@ mod compiler_loop {
 
     pub(super) fn mock(name: &str, args: &[&str], case: &str) {
         let root = PathBuf::from(env::var_os("RUNNER_TEMP").unwrap());
+        let object = format!("{SOURCE}:.github/actions/lean-cache-shards/run.mjs");
+        if name == "git" && args == ["rev-parse", "--verify", "--end-of-options", object.as_str()] {
+            append("loop-calls", "source-action");
+            match case {
+                "missing-source-action" => {
+                    eprintln!("fatal: missing Git object {object}");
+                    process::exit(128);
+                }
+                "malformed-source-action" => println!("{}", "g".repeat(40)),
+                "historical" => println!("7e79944422d04e2b7f58beae50b513ee6d982d7c"),
+                _ => println!("2ce68b529a7f86d586fc9f89bf889e7582d7e9f3"),
+            }
+            return;
+        }
         let profile = root
             .join("release-workflow/Meta/publisher-dispatch")
             .canonicalize()
             .unwrap();
-        let matrix = case != "single";
+        let matrix = !matches!(case, "single" | "historical");
         let retry = case == "partial" && root.join("retry.json").exists();
         if name == "node" && matches!(case, "upload" | "upload-failed") {
             return upload(args, case);
@@ -4031,11 +4045,21 @@ mod compiler_loop {
     }
 
     pub(super) fn exercise(program: &Path) {
+        let mut single_payload = None;
         for (case, error) in [
             ("single", ""),
+            ("historical", ""),
             ("matrix", ""),
             ("idle", ""),
             ("unprotected", "protected dev"),
+            (
+                "missing-source-action",
+                "cannot read compiler source action",
+            ),
+            (
+                "malformed-source-action",
+                "cannot read compiler source action",
+            ),
             ("reject", "HTTP 422"),
             ("rerun", "untrusted compiler workflow run"),
             ("duplicate", "ambiguous or untrusted job"),
@@ -4080,7 +4104,7 @@ mod compiler_loop {
             }
             let (lanes, deps) = match case {
                 "idle" => (json!([]), json!({})),
-                "single" => (json!([0]), json!({"0":[]})),
+                "single" | "historical" => (json!([0]), json!({"0":[]})),
                 _ => (json!([0, 1]), json!({"0":[],"1":[]})),
             };
             let mut pending = json!({"units":[],"receipts":{},"lanes":lanes,"lane_units":deps});
@@ -4096,8 +4120,8 @@ mod compiler_loop {
                 pending["units"] = json!([key]);
                 pending["lane_units"]["0"] = json!([key]);
             }
-            d.file("compiler-resume/module-plan.json", plan.to_string());
-            d.file("compiler-resume/pending.json", pending.to_string());
+            let plan_path = d.file("compiler-resume/module-plan.json", plan.to_string());
+            let pending_path = d.file("compiler-resume/pending.json", pending.to_string());
             let mut cmd = publication_with(&d, "coordinate-compiler", "compiler", program);
             cmd.env("TRACE_COMPILER_LOOP", case)
                 .env("GITHUB_RUN_ID", "900")
@@ -4120,6 +4144,17 @@ mod compiler_loop {
                 "{case}: {stderr} {stdout} {trace}"
             );
             assert!(stderr.contains(error), "{case}: {stderr}");
+            let source_reads: Vec<_> = trace
+                .lines()
+                .enumerate()
+                .filter_map(|(index, call)| (call == "source-action").then_some(index))
+                .collect();
+            let expected_reads: &[usize] = if matches!(case, "unprotected" | "idle" | "single") {
+                &[]
+            } else {
+                &[0]
+            };
+            assert_eq!(source_reads.as_slice(), expected_reads, "{case}: {trace}");
             if case == "unprotected" {
                 assert!(trace.is_empty() && !d.0.join("summary").exists());
                 continue;
@@ -4134,12 +4169,25 @@ mod compiler_loop {
                 summary.contains(&format!("Compiler scheduling {state} ")),
                 "{case}: {summary}"
             );
+            if matches!(case, "missing-source-action" | "malformed-source-action") {
+                assert_eq!(result.status.code(), Some(1));
+                assert_eq!(trace, "source-action\n", "{case}: {trace}");
+                for file in ["dispatch.json", "retry.json", "uploaded", "outputs"] {
+                    assert!(!d.0.join(file).exists(), "{case}: unexpected {file}");
+                }
+                assert_eq!(fs::read_to_string(plan_path).unwrap(), plan.to_string());
+                assert_eq!(
+                    fs::read_to_string(pending_path).unwrap(),
+                    pending.to_string()
+                );
+                continue;
+            }
             if case == "idle" {
                 assert!(trace.is_empty());
                 continue;
             }
             if case == "upload-failed" {
-                assert_eq!(trace, format!("{WORKFLOW}\nupload\n"));
+                assert_eq!(trace, format!("source-action\n{WORKFLOW}\nupload\n"));
                 assert!(d.0.join("uploaded").is_file());
                 assert!(!d.0.join("dispatch.json").exists());
                 continue;
@@ -4149,12 +4197,14 @@ mod compiler_loop {
                 if case == "partial" { 2 } else { 1 },
                 "{case}: {trace}"
             );
-            validate(
-                &serde_json::from_slice(&fs::read(d.0.join("dispatch.json")).unwrap()).unwrap(),
-                case,
-                &d.0,
-                false,
-            );
+            let payload: Value =
+                serde_json::from_slice(&fs::read(d.0.join("dispatch.json")).unwrap()).unwrap();
+            validate(&payload, case, &d.0, false);
+            match case {
+                "single" => single_payload = Some(payload),
+                "historical" => assert_eq!(single_payload.as_ref(), Some(&payload)),
+                _ => {}
+            }
             if case == "partial" {
                 let before = trace.rsplit_once("/dispatches").unwrap().0;
                 assert!(
@@ -4180,10 +4230,22 @@ mod compiler_loop {
                 assert!(!trace.contains("/runs?"));
             }
             if error.is_empty() {
-                assert_eq!(
-                    trace.matches("/zip").count(),
-                    if case == "single" { 1 } else { 2 }
-                );
+                if matches!(case, "single" | "historical") {
+                    let artifacts: Vec<_> = trace
+                        .lines()
+                        .filter(|call| call.contains("/artifacts"))
+                        .collect();
+                    assert_eq!(
+                        artifacts,
+                        [
+                            "actions/runs/42/artifacts?name=compiler-result-2-1",
+                            "actions/artifacts/133/zip",
+                        ],
+                        "{case}: {trace}"
+                    );
+                } else {
+                    assert_eq!(trace.matches("/zip").count(), 2, "{case}: {trace}");
+                }
                 assert_eq!(
                     trace.matches("/runs?").count(),
                     if matches!(case, "lost" | "interrupted" | "partial") {

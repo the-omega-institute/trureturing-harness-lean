@@ -43,6 +43,29 @@ pub(super) fn publisher(env: &impl Fn(&str) -> String, event: &str) -> bool {
     })
 }
 
+pub(super) fn authorize(
+    op: &str,
+    assigned_catalog: bool,
+    env: &impl Fn(&str) -> String,
+) -> Result<()> {
+    if (assigned_catalog
+        || matches!(
+            op,
+            "put-unit"
+                | "put-catalog"
+                | "list-catalog-sources"
+                | "get-assigned"
+                | "get-unit-assigned"
+        ))
+        && !publisher(env, &env("GITHUB_EVENT_NAME"))
+    {
+        return Err(Failure::invalid(
+            "Report cache writes require the protected report publisher",
+        ));
+    }
+    Ok(())
+}
+
 // The caller owns the request and output paths. Service URLs never enter JSON
 // on stdin, the checkpoint or the public diagnostics.
 pub(super) fn dispatch(
@@ -72,21 +95,7 @@ pub(super) fn dispatch(
     let lane = env("INPUT_OPERATION");
     let progress =
         Progress(matches!(lane.as_str(), "publish" | "finalize-lane").then(Instant::now));
-    let require_publisher = || {
-        if publisher(&env, &event) {
-            Ok(())
-        } else {
-            Err(Failure::invalid(
-                "Report cache writes require the protected report publisher",
-            ))
-        }
-    };
-    if matches!(
-        op,
-        "put-unit" | "put-catalog" | "list-catalog-sources" | "get-assigned" | "get-unit-assigned"
-    ) {
-        require_publisher()?;
-    }
+    authorize(op, false, &env)?;
     let request: Value = serde_json::from_slice(&fs::read(input)?).map_err(|_| invalid())?;
     let output = Path::new(output);
     match op {
@@ -102,7 +111,7 @@ pub(super) fn dispatch(
             let strict = op == "get-catalog-base";
             let assigned_catalog = strict && !request.is_array();
             if assigned_catalog {
-                require_publisher()?;
+                authorize(op, true, &env)?;
             }
             read::Query {
                 family,

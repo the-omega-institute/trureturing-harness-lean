@@ -23,9 +23,18 @@ impl Managed {
         self.wait_until(Instant::now() + Duration::from_secs(seconds))
     }
 
-    pub fn wait_until(mut self, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    pub fn wait_until(self, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+        self.wait_checked(deadline, || Ok(()))
+    }
+
+    pub(crate) fn wait_checked(
+        mut self,
+        deadline: Instant,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Option<ExitStatus>> {
         let mut interval = Duration::from_millis(1);
         loop {
+            check()?;
             if let Some(status) = self.0.try_wait()? {
                 return Ok(Some(status));
             }

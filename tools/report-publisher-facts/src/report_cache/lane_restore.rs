@@ -414,6 +414,7 @@ mod native {
         let environment = |key: &str| env::var(key).unwrap_or_default();
         prepare_with(plan, lane, &environment, |names| {
             let checkout = catalog_checkout::assigned(root, names)?;
+            let mut pending = None;
             if let Some(hits) = assigned(
                 root,
                 plan,
@@ -421,7 +422,7 @@ mod native {
                 checkout,
                 &environment,
                 Command::status,
-                &mut batch::invoke,
+                &mut |args, seconds| batch::final_read(args, seconds, &mut pending),
             )? {
                 eprintln!(
                     "Final report lane {lane}: restored {}/{} reports from CI Cache.",
@@ -713,6 +714,77 @@ mod native {
             }
             Ok(())
         }
+        #[test]
+        fn cancellation_during_a_cache_read_reaps_the_child_before_removing_downloads() -> Result<()>
+        {
+            use crate::child::Managed;
+            const MODE: &str = "REPORT_FINAL_DOWNLOAD_TEST_MODE";
+            const TEST: &str = "report_cache::lane_restore::native::tests::cancellation_during_a_cache_read_reaps_the_child_before_removing_downloads";
+            let child = |mode| -> std::io::Result<Command> {
+                let mut cmd = Command::new(env::current_exe()?);
+                cmd.args(["--exact", TEST])
+                    .env(MODE, mode)
+                    .stdout(Stdio::null());
+                Ok(cmd)
+            };
+            match env::var(MODE).as_deref() {
+                Ok("downloader") => {
+                    std::thread::sleep(std::time::Duration::from_secs(8));
+                    return Ok(());
+                }
+                Ok("worker") => {
+                    let mut pending = None;
+                    let result = prepare_with(&plan(), 0, &environment, |names| {
+                        facets(
+                            Path::new("."),
+                            MATHLIB,
+                            names,
+                            &projection(),
+                            &Modules::new(),
+                            Names::new(),
+                            &mut |args, seconds| {
+                                assert_eq!(args[0], "get");
+                                assert_eq!(seconds, 120);
+                                fs::write("directory", &args[2])?;
+                                batch::guarded_read(3, &mut pending, |mask| {
+                                    let mut cmd = child("downloader")?;
+                                    mask.restore_in_child(&mut cmd);
+                                    let downloader = Managed(cmd.spawn()?);
+                                    fs::write("pid", downloader.0.id().to_string())?;
+                                    // SAFETY: only the masked worker thread in the isolated process.
+                                    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+                                    Ok(downloader)
+                                })
+                            },
+                        )
+                        .map(|_| ())
+                    });
+                    assert!(result.unwrap_err().is::<Cancelled>());
+                    assert!(!Path::new(&fs::read_to_string("directory")?).exists());
+                    let pid = fs::read_to_string("pid")?.parse::<libc::pid_t>()?;
+                    // SAFETY: query the mock child we spawned. It must already be reaped.
+                    assert_eq!(
+                        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+                        -1
+                    );
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::ECHILD)
+                    );
+                    fs::write("reaped", [])?;
+                    drop(pending);
+                    panic!("lost cancellation");
+                }
+                _ => {
+                    let dir = tempfile::tempdir()?;
+                    let status = child("worker")?.current_dir(dir.path()).status()?;
+                    assert_eq!(status.signal(), Some(libc::SIGTERM));
+                    assert!(dir.path().join("reaped").exists());
+                }
+            }
+            Ok(())
+        }
+
         #[test]
         fn only_recoverable_cache_failures_continue_to_the_full_checkout() -> Result<()> {
             let plan = plan();

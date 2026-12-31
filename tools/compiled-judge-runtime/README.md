@@ -178,6 +178,20 @@ The paired worker and companion require a checkout without a tools pin,
 The current host selects `report_progress.py` for `publish` (`work`) and
 `finalize-lane` (`cache-final-lane`).
 
+For ordinary publication, a driver started by this worker can send
+`{"reports":["A"],"inputs":["B"]}` on stdin to the same executable with
+`--host-root HOST report-worker extract`. Run it from HOST with the
+inherited publishing environment. The worker checks the stage, calls its
+paired `report-facet-members` encoder and passes the resulting document
+to the same guarded Lake writer. The caller still streams and classifies
+the merged diagnostics. Select a compatible package before dispatch.
+Never retry a failed extraction through another implementation.
+
+The writer owns a private temporary directory until Lake settles, including
+on INT and TERM. A hard kill can leave a request that Lake still needs.
+Keep the directory separate from the launcher's PATH and leave other
+requests alone. Historical pinned workspaces keep their existing reader.
+
 For native final publication, the protected caller sets
 `INPUT_OPERATION=finalize-lane` and supplies the absolute path to the
 pinned publisher in `TRURETURING_REPORT_PUBLICATION`. Pass that executable

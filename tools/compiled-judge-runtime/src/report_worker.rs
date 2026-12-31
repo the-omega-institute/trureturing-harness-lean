@@ -31,6 +31,18 @@ fn actions_request(entry: &[u8], authorization: &[u8]) -> bool {
         && byte_match::same_bytes(authorization, "FULL_BUILD=1".as_bytes())
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+    selected == (args.len() == 1 && args@[0]@ == "extract".spec_bytes()
+        && operation@ == "publish".spec_bytes() && targets && same_host),
+))]
+fn extract_request(args: &[&[u8]], operation: &[u8], targets: bool, same_host: bool) -> bool {
+    args.len() == 1
+        && byte_match::same_bytes(args[0], "extract".as_bytes())
+        && byte_match::same_bytes(operation, "publish".as_bytes())
+        && targets
+        && same_host
+}
+
 enum Request {
     Invalid,
     Historical,
@@ -663,6 +675,12 @@ mod native {
         Ok(exit_status(status))
     }
 
+    fn has_targets() -> bool {
+        env::var_os("TRURETURING_REPORT_TARGETS")
+            .map(PathBuf::from)
+            .is_some_and(|file| file.is_absolute() && is_executable(&file))
+    }
+
     fn launch(
         root: &Path,
         exe: &Path,
@@ -683,9 +701,7 @@ mod native {
         let paired =
             matches!(source_pin(root), Ok(false)) && require_file(&package.join(COMPANION)).is_ok();
         let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
-        let targets = env::var_os("TRURETURING_REPORT_TARGETS")
-            .map(PathBuf::from)
-            .is_some_and(|file| file.is_absolute() && is_executable(&file));
+        let targets = has_targets();
         let operation = env::var_os("INPUT_OPERATION").unwrap_or_default();
         let words: Vec<_> = tail.iter().map(|arg| arg.as_bytes()).collect();
         if !super::native_lane(
@@ -822,23 +838,67 @@ mod native {
         Some((stage, companion))
     }
 
-    // The pinned facets reader launches the shard with a relative script
-    // name. Never interpret a general shell command or read the script.
-    fn facet(exe: &Path, invoked: &OsStr, args: &[OsString]) -> Option<u8> {
-        let root = PathBuf::from(env::var_os(READER_HOST)?);
-        let (stage, _) = binding(&root, exe, invoked, "bash")?;
+    fn facet_binding(root: &Path, exe: &Path, invoked: &OsStr) -> Option<(PathBuf, PathBuf)> {
+        let (stage, companion) = binding(root, exe, invoked, "bash")?;
         let path: Vec<_> = env::split_paths(&env::var_os("PATH")?).collect();
         let git = PathBuf::from(env::var_os(READER_GIT)?);
-        let own_git = executable(&root, &path, "git")? == stage.join("git")
+        let own_git = executable(root, &path, "git")? == stage.join("git")
             && git.is_absolute()
             && git.canonicalize().ok()? != exe;
-        let own_python = executable(&root, &path, "python3")? == stage.join("python3")
+        let own_python = executable(root, &path, "python3")? == stage.join("python3")
             && fs::read_link(stage.join("python3")).ok()? == exe;
         let full = env::var_os("FULL_BUILD").as_deref() == Some(OsStr::new("1"));
         if !super::facet_stage(full, own_git, own_python) {
             return None;
         }
+        Some((stage, companion))
+    }
+
+    // The pinned facets reader launches the shard with a relative script
+    // name. Never interpret a general shell command or read the script.
+    fn facet(exe: &Path, invoked: &OsStr, args: &[OsString]) -> Option<u8> {
+        let root = PathBuf::from(env::var_os(READER_HOST)?);
+        let (stage, _) = facet_binding(&root, exe, invoked)?;
         crate::lake::launch_shard(&root, &stage, args)
+    }
+
+    fn extract(root: &Path, exe: &Path) -> Result<u8> {
+        use std::io::{self, Seek};
+        use std::process::Stdio;
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Members {
+            reports: Vec<String>,
+            inputs: Vec<String>,
+        }
+
+        let (stage, companion) =
+            facet_binding(root, exe, OsStr::new("bash")).ok_or("unbound Report extraction")?;
+        let request: Members = serde_json::from_reader(io::stdin().lock())?;
+        // No named request exists during encoding. A file also avoids
+        // blocking on a full pipe while reading the companion's stdout.
+        let mut input = tempfile::tempfile()?;
+        serde_json::to_writer(&mut input, &(request.reports, request.inputs))?;
+        input.rewind()?;
+        let output = command(companion)
+            .arg("report-facet-members")
+            .stdin(input)
+            .stderr(Stdio::inherit())
+            .output()?;
+        if !output.status.success() {
+            use std::os::unix::process::ExitStatusExt;
+            // The host propagated CalledProcessError.returncode through
+            // SystemExit, including the low byte of a negative signal.
+            return Ok(match output.status.signal() {
+                Some(signal) => (-signal) as u8,
+                None => exit_status(output.status),
+            });
+        }
+        if output.stdout.is_empty() || !output.stdout.is_ascii() {
+            return Err("invalid Report member document".into());
+        }
+        Ok(crate::lake::launch_members(root, &stage, &output.stdout))
     }
 
     // A nested child may change directory and lose the binding variables.
@@ -987,12 +1047,24 @@ mod native {
         let readers = package.join(READERS);
         require_file(&readers.join("lean_generation_facets.py"))?;
         let exact = matches!(args, [entry] if entry == "prepare");
+        if !exact && args.len() == 1 {
+            if super::extract_request(
+                &[args[0].as_bytes()],
+                env::var_os("INPUT_OPERATION")
+                    .unwrap_or_default()
+                    .as_bytes(),
+                has_targets(),
+                env::var_os(READER_HOST).as_deref() == Some(root.as_os_str()),
+            ) {
+                return extract(&root, &exe);
+            }
+        }
         let run = matches!(args, [entry, _, ..] if entry == "run");
         match request(exact, run, exact && source_pin(&root)?) {
             Request::Run => return launch(&root, &exe, package, &args[1], &args[2..]),
             Request::Invalid => {
                 return Err(
-                    "expected report-worker prepare or report-worker run SCRIPT [ARGS...]".into(),
+                    "expected report-worker prepare, extract or run SCRIPT [ARGS...]".into(),
                 )
             }
             Request::Historical => {
@@ -1035,7 +1107,7 @@ fn main() -> std::process::ExitCode {
                 native::run(root, args)
             }
             _ => {
-                eprintln!("Usage: trureturing-report-worker --host-root HOST (prepare-dependencies FULL_BUILD=1 | report-worker prepare | report-worker run SCRIPT [ARGS...])");
+                eprintln!("Usage: trureturing-report-worker --host-root HOST (prepare-dependencies FULL_BUILD=1 | report-worker prepare | report-worker extract | report-worker run SCRIPT [ARGS...])");
                 return 2.into();
             }
         }

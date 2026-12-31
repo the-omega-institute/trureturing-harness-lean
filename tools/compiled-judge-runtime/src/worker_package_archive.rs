@@ -277,34 +277,34 @@ mod runtime {
         )
     }
 
-    fn inventory(payload: &Path) -> Vec<PathBuf> {
+    fn inventory(payload: &Path) -> io::Result<Vec<PathBuf>> {
         let mut dirs = vec![payload.to_owned()];
         let mut paths = Vec::new();
         while let Some(dir) = dirs.pop() {
-            // Path.rglob suppresses scan errors and does not descend into links.
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    dirs.push(entry.path());
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    dirs.push(path);
+                } else {
+                    paths.push(path);
                 }
-                paths.push(entry.path());
             }
         }
         // Both Path and pathlib.Path compare components, not the joined bytes.
         paths.sort_unstable();
-        paths
+        Ok(paths)
     }
 
-    fn write_tar(payload: &Path, out: &mut gzip::Encoder<impl Write>) -> Result<()> {
+    fn write_tar(
+        payload: &Path,
+        paths: Vec<PathBuf>,
+        out: &mut gzip::Encoder<impl Write>,
+    ) -> Result<()> {
         let mut inodes = BTreeSet::new();
         let mut buffer = [0u8; 16 * 1024];
-        for path in inventory(payload) {
+        for path in paths {
             let meta = path.symlink_metadata()?;
-            if meta.is_dir() {
-                continue;
-            }
             // TarFile.gettarinfo classifies the second name of a hard link
             // as a link even though lstat reports a regular file.
             let seen = !inodes.insert((meta.dev(), meta.ino()));
@@ -335,10 +335,12 @@ mod runtime {
     }
 
     pub(crate) fn package(payload: &Path, output: &Path) -> Result<()> {
+        // A failed scan must not truncate the output or silently omit a subtree.
+        let paths = inventory(payload)?;
         let mut out = gzip::Encoder::new(BufWriter::new(File::create(output)?))?;
         // GzipFile closes on exceptions, while TarFile writes its terminal
         // blocks only when the traversal succeeded.
-        let result = write_tar(payload, &mut out);
+        let result = write_tar(payload, paths, &mut out);
         out.finish()?;
         result
     }
@@ -439,10 +441,60 @@ mod runtime {
         }
 
         #[test]
-        fn empty_archive_matches_the_python_wire_bytes() -> Result<()> {
+        fn failed_payload_scan_does_not_replace_an_archive() -> Result<()> {
             let temp = tempfile::tempdir()?;
+            let root = temp.path().join("payload");
             let out = temp.path().join("archive");
-            package(&temp.path().join("absent"), &out)?;
+            fs::write(&out, b"prior")?;
+            for kind in [io::ErrorKind::NotFound, io::ErrorKind::NotADirectory] {
+                let error = package(&root, &out).unwrap_err();
+                assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+                assert_eq!(fs::read(&out)?, b"prior");
+                fs::write(&root, b"file")?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn failed_nested_scan_cannot_leave_a_launcher_only_archive() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("payload");
+            let nested = root.join("inputs");
+            let out = temp.path().join("archive");
+            fs::create_dir_all(&nested)?;
+            fs::write(root.join("launcher"), b"program")?;
+            fs::write(nested.join("data"), b"required")?;
+            package(&root, &out)?;
+            let expected = fs::read(&out)?;
+            fs::remove_file(&out)?;
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0))?;
+            // Privileged builds may still be able to list mode 000 directories.
+            let denied = fs::read_dir(&nested).is_err();
+            let result = package(&root, &out);
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o700))?;
+            if denied {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<io::Error>().unwrap().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert!(!out.exists());
+            } else {
+                result?;
+                assert_eq!(fs::read(&out)?, expected);
+            }
+            package(&root, &out)?;
+            assert_eq!(fs::read(&out)?, expected);
+            Ok(())
+        }
+
+        #[test]
+        fn empty_directory_preserves_the_empty_archive_digest() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("payload");
+            fs::create_dir(&root)?;
+            let out = temp.path().join("archive");
+            package(&root, &out)?;
             assert_eq!(decode(&out)?, ZEROS);
             let digest = sha2::Sha256::digest(fs::read(&out)?);
             assert_eq!(

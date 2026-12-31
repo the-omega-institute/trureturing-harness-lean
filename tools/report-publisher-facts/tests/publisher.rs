@@ -1,6 +1,8 @@
 //! Installed publisher protocol. The test executable doubles as Git and Lean.
 #[path = "publisher/catalog.rs"]
 mod catalog;
+#[path = "publisher/checkout.rs"]
+mod checkout;
 #[path = "publisher/deployment.rs"]
 mod deployment;
 #[path = "publisher/dispatch.rs"]
@@ -224,6 +226,7 @@ mod cases {
             "report-workers",
             "report-assignment-name",
             "report-dispatch-batch",
+            "report-checkout",
             "report-owner-layout",
             "report-poll-workers",
             "report-plan-job",
@@ -584,7 +587,7 @@ mod cases {
         let cases = [
             (
                 "coordinate",
-                format!("report-unit-row report-lanes report-owner-layout report-owner-lanes {facts} report-dispatch \
+                format!("report-unit-row report-lanes report-owner-layout report-checkout report-owner-lanes {facts} report-dispatch \
                          report-workers report-assignment-name report-dispatch-batch report-poll-workers \
                          report-phase report-plan-job report-plan-source report-session report-writer report-plan-artifact \
                          report-prepare-wave report-merge-catalog report-select-units"),
@@ -606,7 +609,7 @@ mod cases {
             ),
             (
                 "publish",
-                format!("report-unit-row report-unit-writes report-lanes report-owner-layout {facts} report-worker-owner \
+                format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout {facts} report-worker-owner \
                          report-verify-worker report-wave report-compose-facts report-select-units"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
@@ -635,7 +638,7 @@ mod cases {
             ),
             (
                 "backfill",
-                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-owner-lanes {facts} \
+                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-owner-lanes {facts} \
                          report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, false], [true, true]),
@@ -2228,6 +2231,7 @@ mod cases {
         super::deployment::check(root, &install.join(NAME));
         super::dispatch::check(root, &install);
         super::handoff::check(root, &install);
+        super::checkout::installed(&install);
         super::owner_layout::installed(&install);
         super::poll::check(root, &install);
         inherited_facts(&install);

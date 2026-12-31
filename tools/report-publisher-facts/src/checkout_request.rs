@@ -1,0 +1,82 @@
+//! Bind Report work to its checkout before accepting compiler inputs.
+#![cfg(not(verus_keep_ghost))]
+use crate::{archives, checkout, owner_layout::select_rows, policy::report_hex};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue};
+use std::io::{self, Read, Write};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const SOURCE: &str = "report checkout differs from its pinned source";
+const PLAN: &str = "compiler plan differs from the report checkout";
+const INPUTS: &str = "compiler target inputs differ from the report checkout";
+
+#[derive(Deserialize)]
+struct Header {
+    schema: String,
+    kind: String,
+    source: String,
+    version: String,
+    mathlib: String,
+    mathlib_version: String,
+}
+
+fn plan(root: &RawValue, source: &RawValue, header: &RawValue) -> Result<()> {
+    let expected: String = serde_json::from_str(source.get()).map_err(|_| SOURCE)?;
+    if !report_hex(expected.as_bytes(), 40) {
+        return Err(SOURCE.into());
+    }
+    let row: Header = serde_json::from_str(header.get()).map_err(|_| PLAN)?;
+    // Release plans can predate compiler DAGs. The artifact reader checks the DAG separately.
+    if !archives::compiler_header(
+        expected.as_bytes(),
+        row.schema.as_bytes(),
+        row.source.as_bytes(),
+        row.version.as_bytes(),
+        row.kind.as_bytes(),
+    ) {
+        return Err(PLAN.into());
+    }
+    let root: String = serde_json::from_str(root.get()).map_err(|_| PLAN)?;
+    archives::publication(json!([
+        root,
+        expected,
+        row.mathlib,
+        row.mathlib_version,
+        null
+    ]))
+    .map_err(|_| PLAN)?;
+    Ok(())
+}
+
+fn dispatch(input: &[u8]) -> Result<()> {
+    let parts: Vec<&RawValue> = serde_json::from_slice(input)?;
+    let (operation, args) = parts
+        .split_first()
+        .ok_or("missing report checkout operation")?;
+    match (
+        serde_json::from_str::<String>(operation.get())?.as_str(),
+        args,
+    ) {
+        ("plan", [root, source, header]) => plan(root, source, header),
+        ("targets", [compiler, inventory]) => {
+            let planned = select_rows(compiler, &["key", "deps"]).map_err(|_| INPUTS)?;
+            let actual =
+                select_rows(inventory, &["key", "compiler_input", "deps"]).map_err(|_| INPUTS)?;
+            if !checkout::matches(&planned, &actual) {
+                return Err(INPUTS.into());
+            }
+            Ok(())
+        }
+        _ => Err("invalid report checkout request".into()),
+    }
+}
+
+pub(crate) fn run() -> Result<()> {
+    let mut input = Vec::new();
+    io::stdin().lock().read_to_end(&mut input)?;
+    dispatch(&input)?;
+    let mut output = io::stdout().lock();
+    output.write_all(b"true\n")?;
+    output.flush()?;
+    Ok(())
+}

@@ -184,7 +184,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     bind("UNIT_ROW", true, &["report-unit-row"]);
     bind("UNIT_WRITES", r.worker, &["report-unit-writes"]);
     bind("BACKFILL_UNITS", r.backfill, &["report-backfill-units"]);
-    bind("LANES", r.lanes, &["report-lanes", "report-owner-layout"]);
+    bind(
+        "LANES",
+        r.lanes,
+        &["report-lanes", "report-owner-layout", "report-checkout"],
+    );
     bind("OWNER_LANES", r.owners, &["report-owner-lanes"]);
     bind("PUBLICATION", true, &["report-publication"]);
     bind("REPAIR", r.repair, &[]);

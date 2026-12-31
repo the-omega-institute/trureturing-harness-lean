@@ -198,7 +198,7 @@ fn valid_parent(run: u64, attempt: u64) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{keys, run};
+pub(crate) use native::{keys, run, select_rows};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -318,7 +318,7 @@ mod native {
 
     // Extensions have no bearing on the saved keys. Borrow their raw JSON
     // so that deep metadata never enters the recursive Value decoder.
-    fn select_rows(raw: &RawValue, names: &[&str]) -> Result<Value> {
+    pub(crate) fn select_rows(raw: &RawValue, names: &[&str]) -> Result<Value> {
         if !raw.get().starts_with('{') {
             return Ok(Value::Null);
         }

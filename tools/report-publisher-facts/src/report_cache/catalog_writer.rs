@@ -3,15 +3,12 @@
 use super::{
     batch::{self, Attempt, Batch},
     catalog_policy,
-    catalog_reader::{commit, identity, Reader},
+    catalog_reader::{commit, identity, Ordered, Reader},
     catalog_update::{self, Update},
     request,
 };
 use crate::catalog::{self, Groups, Units};
-use serde::{
-    de::{MapAccess, Visitor},
-    Deserialize, Deserializer, Serialize,
-};
+use serde::{Deserialize, Serialize};
 use serde_json::{
     json,
     value::{to_raw_value, RawValue},
@@ -20,7 +17,7 @@ use serde_json::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fmt, fs,
+    env, fs,
     io::{self, Write},
     thread,
     time::Duration,
@@ -55,33 +52,6 @@ struct State {
 struct PublicationResult {
     saved: bool,
     state: State,
-}
-
-// A baseline may have come from memory or from a sorted cache file. Keep
-// exactly the encountered row order when several live units cover a name.
-struct Ordered(Units);
-
-impl<'de> Deserialize<'de> for Ordered {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct Rows;
-        impl<'de> Visitor<'de> for Rows {
-            type Value = Ordered;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a Report unit map")
-            }
-            fn visit_map<M: MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> std::result::Result<Ordered, M::Error> {
-                let mut rows = Vec::new();
-                while let Some(pair) = map.next_entry()? {
-                    rows.push(pair);
-                }
-                Ok(Ordered(rows))
-            }
-        }
-        d.deserialize_map(Rows)
-    }
 }
 
 #[derive(Deserialize)]

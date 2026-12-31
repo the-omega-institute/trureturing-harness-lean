@@ -23,6 +23,9 @@ pub(super) const REPORT_RELEASE_REPO: &str = "the-omega-institute/trureturing";
 pub(super) struct Failure {
     pub status: Option<u16>,
     pub(super) interrupted: bool,
+    // A failed staging operation or exhausted read budget is a miss only
+    // for a consumer that can build the same shard from current inputs.
+    pub(super) transfer_unavailable: bool,
     pub corrupt: bool,
     delay: Option<u64>,
     exhausted: bool,
@@ -64,12 +67,19 @@ impl Failure {
         Self {
             status: None,
             interrupted: false,
+            transfer_unavailable: false,
             corrupt: false,
             delay: None,
             exhausted: false,
             inventory_wait: None,
             quota_deadline: false,
             category,
+        }
+    }
+    pub(super) fn unavailable(category: &'static str) -> Self {
+        Self {
+            transfer_unavailable: true,
+            ..Self::invalid(category)
         }
     }
     pub(super) fn corrupt(category: &'static str) -> Self {
@@ -101,6 +111,14 @@ impl Failure {
         .map(|n| Duration::from_secs(u64::from(n)))
     }
 
+    // Short bodies may resume at the last committed byte. A final EOF
+    // is a truncated asset even if every preceding attempt disconnected.
+    pub(super) fn truncated() -> Self {
+        Self {
+            interrupted: true,
+            ..Self::corrupt("truncated Release asset")
+        }
+    }
     pub(super) fn interrupted() -> Self {
         Self {
             interrupted: true,
@@ -125,7 +143,8 @@ impl From<io::Error> for Failure {
             BrokenPipe | ConnectionReset | TimedOut | UnexpectedEof | ConnectionAborted => {
                 Self::interrupted()
             }
-            _ => Self::invalid("cache I/O failed"),
+            Interrupted => Self::invalid("cache I/O interrupted"),
+            _ => Self::unavailable("cache I/O failed"),
         }
     }
 }
@@ -342,10 +361,49 @@ fn checked<T>(response: Response<T>) -> Result<T> {
     Ok(response.into_body())
 }
 
-fn decoded(reply: Response<Body>) -> Result<Value> {
+// Only stale connections consume the catalog retry budget. Other
+// transport failures reach the caller without marking metadata as absent.
+// A bad status line or invalid headers fail while opening the catalog.
+// Framing errors after headers are handled separately by inherited_catalog.
+pub(super) fn catalog_error(error: ureq::Error) -> Failure {
+    match error {
+        ureq::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => Failure::interrupted(),
+        ureq::Error::Io(e) if e.kind() == io::ErrorKind::Interrupted => {
+            Failure::invalid("Release read interrupted")
+        }
+        ureq::Error::Io(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Protocol(_)
+        | ureq::Error::LargeResponseHeader(_, _)
+        | ureq::Error::HostNotFound => Failure::unavailable("GitHub connection interrupted"),
+        _ => Failure::invalid("GitHub connection interrupted"),
+    }
+}
+
+fn decode_with(reply: Response<Body>, error: impl FnOnce(io::Error) -> Failure) -> Result<Value> {
     let mut bytes = Vec::new();
-    checked(reply)?.into_reader().read_to_end(&mut bytes)?;
+    checked(reply)?
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(error)?;
     serde_json::from_slice(&bytes).map_err(|_| Failure::invalid("invalid cache response"))
+}
+
+fn decoded(reply: Response<Body>) -> Result<Value> {
+    decode_with(reply, Failure::from)
+}
+
+// A partial catalog body after a successful response is distinct from
+// a stale connection before the server sent any response headers.
+pub(super) fn inherited_catalog(reply: Response<Body>) -> Result<Value> {
+    decode_with(reply, |err| match ureq::Error::from(err) {
+        ureq::Error::Protocol(_) => Failure::corrupt("invalid Release catalog framing"),
+        ureq::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            Failure::corrupt("truncated Release catalog")
+        }
+        other => catalog_error(other),
+    })
 }
 
 fn listing_page(reply: Response<Body>) -> Result<Value> {
@@ -411,7 +469,7 @@ fn release_response(
 ) -> Result<Response<Body>> {
     let budget = || Failure {
         inventory_wait: Some(Duration::MAX),
-        ..Failure::invalid("Release read deadline exhausted")
+        ..Failure::unavailable("Release read deadline exhausted")
     };
     for attempt in 0..8 {
         let timeout = remaining().min(Duration::from_secs(120));
@@ -488,8 +546,14 @@ pub(super) struct Http {
     agent: Agent,
     deadline: Option<Instant>,
     requests: [AtomicUsize; 4],
+    framed_catalog: bool,
 }
 impl Http {
+    pub(super) fn preserve_resets(&mut self) {
+        self.agent = super::asset_transport::reader(&self.agent);
+        self.framed_catalog = true;
+    }
+
     pub(super) fn release_asset(
         &self,
         asset: &Asset<'_>,
@@ -615,6 +679,7 @@ impl Http {
             agent,
             deadline: None,
             requests: Default::default(),
+            framed_catalog: false,
         }
     }
     pub(super) fn bounded(deadline: Instant) -> Self {
@@ -629,7 +694,7 @@ impl Http {
             d.saturating_duration_since(Instant::now()).min(limit)
         });
         if time.is_zero() {
-            return Err(Failure::invalid("Release operation deadline exhausted"));
+            return Err(Failure::unavailable("Release operation deadline exhausted"));
         }
         Ok(time)
     }
@@ -744,20 +809,13 @@ impl Http {
                     .header("Accept", "application/vnd.github+json")
                     .header("Authorization", credential)
                     .call()
-                    .map_err(|error| match error {
-                        ureq::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                            Failure::interrupted()
-                        }
-                        // Only the stale connection case above can consume a
-                        // backfill retry. Other connection errors propagate to
-                        // the coordinator's observation policy.
-                        _ => Failure::invalid("GitHub connection interrupted"),
-                    })
+                    .map_err(catalog_error)
             },
             thread::sleep,
         )?;
         match endpoint {
             Endpoint::Listing => listing_page(reply),
+            _ if self.framed_catalog => inherited_catalog(reply),
             _ => decoded(reply),
         }
     }

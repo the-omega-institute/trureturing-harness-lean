@@ -177,9 +177,9 @@ fn report_volume(part: u64) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::Catalog;
-#[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{outstanding, Checkpoints, Publications, Reader};
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::{version_source, Catalog};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -253,7 +253,7 @@ mod native {
         })
     }
 
-    fn version_source(tag: &str, report: bool, parts: bool) -> Result<&str> {
+    pub(crate) fn version_source(tag: &str, report: bool, parts: bool) -> Result<&str> {
         let main = match tag.split_once("-part-") {
             Some((v, part))
                 if parts
@@ -874,6 +874,15 @@ mod native {
     use crate::publication_policy::{commit_id, verified_index};
 
     impl Reader {
+        pub(crate) fn for_inheritance(
+            slot: &mut Option<Self>,
+            deadline: Instant,
+        ) -> Result<&mut Self> {
+            let reader = Self::for_wave(slot, deadline)?;
+            reader.http.preserve_resets();
+            Ok(reader)
+        }
+
         pub(crate) fn for_wave(slot: &mut Option<Self>, deadline: Instant) -> Result<&mut Self> {
             if let Some(reader) = slot {
                 reader.deadline = deadline;
@@ -1141,10 +1150,17 @@ mod native {
             {
                 return Err("invalid versioned shard metadata".into());
             }
+            if self.deadline <= Instant::now() {
+                return Err(Failure::unavailable("Release operation deadline exhausted").into());
+            }
             super::resolve(self.cached(key, sha, size, dest)?, || {
                 // Only the compiler index requires publication. A pinned
                 // physical part may be a non-draft prerelease in either format.
-                let catalog = self.catalog(version, false)?;
+                // A mutable prerelease may disappear between confirmation
+                // and a cache miss. A missing address contradicts the index.
+                let catalog = self
+                    .wave_catalog(version)?
+                    .ok_or("missing versioned Release")?;
                 let row = catalog.get(asset).ok_or("missing versioned shard")?;
                 let meta = entry(row, false)?;
                 if meta.size != size || meta.sha != sha {

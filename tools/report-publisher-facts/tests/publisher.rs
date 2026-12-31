@@ -11,6 +11,8 @@ mod deployment;
 mod dispatch;
 #[path = "publisher/handoff.rs"]
 mod handoff;
+#[path = "publisher/inheritance.rs"]
+mod inheritance;
 #[path = "publisher/owner_layout.rs"]
 mod owner_layout;
 #[path = "publisher/poll.rs"]
@@ -245,6 +247,7 @@ mod cases {
             "report-plan-artifact",
             "report-worker-owner",
             "report-verify-worker",
+            "report-inherit",
             "report-wave",
             "report-ready-wave",
             "report-group-reads",
@@ -479,6 +482,7 @@ mod cases {
             vec!["report-compiler-availability", "extra"],
             vec!["report-assignment-name", "extra"],
             vec!["report-verify-worker", "extra"],
+            vec!["report-inherit", "extra"],
         ] {
             let bad = Command::new(install.join(NAME))
                 .env_clear()
@@ -658,7 +662,7 @@ mod cases {
             (
                 "publish",
                 format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout report-compiler-availability {facts} report-worker-owner \
-                         report-verify-worker report-wave report-compose-facts report-select-units report-prebuilt-misses"),
+                         report-verify-worker report-inherit report-wave report-compose-facts report-select-units report-prebuilt-misses"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
                 false,
@@ -677,7 +681,7 @@ mod cases {
             (
                 "reuse",
                 format!("report-unit-row report-unit-writes {facts} report-worker-owner \
-                         report-verify-worker report-assigned-facts report-compose-facts"),
+                         report-verify-worker report-inherit report-assigned-facts report-compose-facts"),
                 "",
                 ([false, false], [true, true]),
                 false,
@@ -2285,6 +2289,7 @@ mod cases {
         super::checkout::installed(&install);
         super::session::installed(&install);
         super::availability::installed(&install);
+        super::inheritance::installed(&install);
         super::owner_layout::installed(&install);
         super::poll::check(root, &install);
         inherited_facts(&install);

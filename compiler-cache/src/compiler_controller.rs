@@ -1,12 +1,17 @@
 //! Coordinate a compiler generation using the installed planner and worker protocols.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
+// This source worker accepts units and shards, but cannot unpack a matrix.
 #[cfg_attr(verus_keep_ghost, verus_spec(matrix => ensures
-    matrix == (requested && source@ != single_only@)
+    matrix == (requested && worker@ != "7e79944422d04e2b7f58beae50b513ee6d982d7c".spec_bytes())
 ))]
-fn use_matrix(requested: bool, source: &[u8], single_only: &[u8]) -> bool {
-    requested && !crate::publication_policy::equal_bytes(source, single_only)
+fn use_matrix(requested: bool, worker: &[u8]) -> bool {
+    requested
+        && !crate::publication_policy::equal_bytes(
+            worker,
+            "7e79944422d04e2b7f58beae50b513ee6d982d7c".as_bytes(),
+        )
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(work => ensures
@@ -75,7 +80,7 @@ pub(crate) mod runtime {
         compiler_pending::runtime as pending,
         compiler_status::runtime::{Progress, Snapshot},
         module_publication::runtime::check_publisher,
-        observer_io::{Scratch, digest},
+        observer_io::Scratch,
     };
     use serde_json::{Map, Value, json};
     use std::{
@@ -91,17 +96,20 @@ pub(crate) mod runtime {
     type Lanes = BTreeSet<usize>;
     type Failure = (u64, usize, String, Value, String);
 
-    // This source action accepts units and shards, but cannot unpack a matrix.
-    const SINGLE_ONLY: &[u8] = b"c96c126ecf466a54874d29dbf6026e23136960e339cb198ff6aa273dbe999637";
-
-    fn source_matrix(requested: bool) -> Result<bool> {
+    fn source_matrix(requested: bool, source: &str) -> Result<bool> {
         if !requested {
             return Ok(false);
         }
-        let file = fs::File::open(".github/actions/lean-cache-shards/run.mjs")
+        let object = format!("{source}:.github/actions/lean-cache-shards/run.mjs");
+        let result = Command::new("git")
+            .args(["rev-parse", "--verify", "--end-of-options", &object])
+            .output()
             .map_err(|e| format!("cannot read compiler source action: {e}"))?;
-        let hash = digest(file)?;
-        Ok(use_matrix(requested, hash.as_bytes(), SINGLE_ONLY))
+        let worker = result.stdout.strip_suffix(b"\n").unwrap_or_default();
+        if !result.status.success() || !crate::publication_policy::commit_id(worker) {
+            return Err(format!("cannot read compiler source action at {source}").into());
+        }
+        Ok(use_matrix(requested, worker))
     }
 
     fn positive(name: &str) -> Result<Option<usize>> {
@@ -603,7 +611,8 @@ pub(crate) mod runtime {
                 let attempt = positive("GITHUB_RUN_ATTEMPT")?
                     .ok_or("missing parent attempt")?
                     .try_into()?;
-                limits.matrix = source_matrix(limits.matrix)?;
+                limits.matrix =
+                    source_matrix(limits.matrix, state.plan["source"].as_str().unwrap())?;
                 let api = Children::new(&env::var("GITHUB_REPOSITORY")?, parent, attempt)?;
                 Publisher {
                     api,
@@ -634,12 +643,12 @@ pub(crate) mod runtime {
 
         #[test]
         fn source_protocol_limits_but_never_enables_matrix_dispatch() {
-            let mut other = SINGLE_ONLY.to_vec();
-            *other.last_mut().unwrap() = b'8';
-            assert!(!use_matrix(true, SINGLE_ONLY, SINGLE_ONLY));
-            assert!(!use_matrix(false, SINGLE_ONLY, SINGLE_ONLY));
-            assert!(!use_matrix(false, &other, SINGLE_ONLY));
-            assert!(use_matrix(true, &other, SINGLE_ONLY));
+            let old = b"7e79944422d04e2b7f58beae50b513ee6d982d7c";
+            let new = b"2ce68b529a7f86d586fc9f89bf889e7582d7e9f3";
+            assert!(!use_matrix(true, old));
+            assert!(!use_matrix(false, old));
+            assert!(!use_matrix(false, new));
+            assert!(use_matrix(true, new));
         }
 
         #[test]

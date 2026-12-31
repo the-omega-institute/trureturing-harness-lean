@@ -505,7 +505,7 @@ fn produce_child(root: &Path, case: &str, calls: &mut File, path: &Path) {
             return;
         }
         calls.write_all(b"B").unwrap();
-        assert_eq!(&args[7..], ["build", ":moduleReports"]);
+        assert_eq!(&args[7..], ["--log-level=error", "build", ":moduleReports"]);
         for (key, expected) in [
             ("STRATALINT_INSPECTOR_SCOPE_FILE", selected(case)),
             ("STRATALINT_INSPECTOR_UTILITY_INPUT", requested_utilities()),

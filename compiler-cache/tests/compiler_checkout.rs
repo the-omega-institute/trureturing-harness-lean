@@ -3521,7 +3521,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, 27 published restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, module plan action, shard batches, unit receipts and compiler workers passed",
+                "Module inventory, source keys, published compiler and Report restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, module plan action, shard batches, unit receipts and compiler workers passed",
                 cases.len()
             );
         }

@@ -108,7 +108,7 @@ fn destination<K: Ord>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::run;
+pub(crate) use runtime::{merge, run, Groups, Request, Units};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -122,9 +122,9 @@ mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Keys = BTreeMap<String, String>;
-    type Units = Vec<(String, Value)>;
-    type Groups = Vec<(String, Units)>;
-    type Request = (
+    pub(crate) type Units = Vec<(String, Value)>;
+    pub(crate) type Groups = Vec<(String, Units)>;
+    pub(crate) type Request = (
         String,
         String,
         Units,
@@ -147,7 +147,7 @@ mod runtime {
         }
     }
 
-    struct Catalog<'a> {
+    pub(crate) struct Catalog<'a> {
         source: &'a str,
         mathlib: &'a str,
         units: Rows<'a>,
@@ -214,7 +214,7 @@ mod runtime {
         Ok(())
     }
 
-    fn merge(request: &Request) -> Result<Catalog<'_>> {
+    pub(crate) fn merge(request: &Request) -> Result<Catalog<'_>> {
         let (source, mathlib, units, targets, previous, present, facts, planned, upgrades) =
             request;
         let mut catalog = Catalog {

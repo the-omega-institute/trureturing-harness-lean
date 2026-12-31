@@ -54,7 +54,7 @@ pub(super) fn invoke(args: &[String], seconds: u64) -> Result<Outcome> {
     })
 }
 
-pub(super) fn prepare(path: &Path, value: impl serde::Serialize, receipt: &Path) -> Result<()> {
+pub(super) fn canonical(value: impl serde::Serialize) -> Result<Vec<u8>> {
     // Preserve sorted compact JSON, ASCII escaping and the final newline.
     let json = serde_json::to_string(&value)?;
     let mut text = String::with_capacity(json.len() + 1);
@@ -66,7 +66,11 @@ pub(super) fn prepare(path: &Path, value: impl serde::Serialize, receipt: &Path)
         }
     }
     text.push('\n');
-    fs::write(path, text)?;
+    Ok(text.into_bytes())
+}
+
+pub(super) fn prepare(path: &Path, value: impl serde::Serialize, receipt: &Path) -> Result<()> {
+    fs::write(path, canonical(value)?)?;
     match fs::remove_file(receipt) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),

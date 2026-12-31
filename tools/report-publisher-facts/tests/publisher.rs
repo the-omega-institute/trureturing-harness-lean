@@ -166,6 +166,7 @@ mod cases {
             "report-cache",
             "report-cache-batch",
             "report-read-catalog",
+            "report-publish-catalog",
             "report-compiler-inventory",
             "report-merge-catalog",
             "report-discover-units",
@@ -297,6 +298,19 @@ mod cases {
             )
         };
         let rev = "a".repeat(40);
+        let update = invoke(
+            install,
+            "report-publish-catalog",
+            json!({
+                "source":rev,"mathlib":rev,"units":[],"targets":{},"present":[],
+                "facts":{},"planned":{},"upgrades":[],"state":{"catalog":null}
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(update.status.code(), Some(1));
+        assert!(update.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&update.stderr).contains("protected report publisher"));
         let empty = catalog(json!({"mode":"history","mathlib":rev,"sources":[]}));
         assert!(empty.status.success() && empty.stdout.is_empty());
         for request in [

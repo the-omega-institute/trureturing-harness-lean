@@ -43,7 +43,7 @@ enum Request {
     },
 }
 
-fn identity(mathlib: &str, source: Option<&str>) -> String {
+pub(super) fn identity(mathlib: &str, source: Option<&str>) -> String {
     let parts = match source {
         Some(s) => json!([SCHEMA, mathlib, s]),
         None => json!([SCHEMA, mathlib]),
@@ -51,7 +51,7 @@ fn identity(mathlib: &str, source: Option<&str>) -> String {
     format!("{:x}", Sha256::digest(parts.to_string().as_bytes()))
 }
 
-fn commit(s: &str) -> Result<&str> {
+pub(super) fn commit(s: &str) -> Result<&str> {
     if !report_hex(s.as_bytes(), 40) {
         return Err("Invalid Report catalog commit".into());
     }
@@ -65,9 +65,9 @@ struct Header {
     source: String,
 }
 
-struct Catalog {
+pub(super) struct Catalog {
     source: String,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
 }
 
 impl Catalog {
@@ -103,10 +103,10 @@ fn payload(row: &Option<Catalog>) -> &[u8] {
     row.as_ref().map_or(b"null", |r| r.body.as_slice())
 }
 
-struct Reader<'a, 'b, F> {
-    mathlib: &'a str,
-    attempt: &'a mut Attempt<'b>,
-    environment: &'a F,
+pub(super) struct Reader<'a, 'b, F> {
+    pub(super) mathlib: &'a str,
+    pub(super) attempt: &'a mut Attempt<'b>,
+    pub(super) environment: &'a F,
 }
 
 impl<F: Fn(&str) -> String> Reader<'_, '_, F> {
@@ -154,7 +154,7 @@ impl<F: Fn(&str) -> String> Reader<'_, '_, F> {
         self.fetch(&id, Some(source), strict, None)
     }
 
-    fn read(&mut self, source: Option<&str>, strict: bool) -> Result<Option<Catalog>> {
+    pub(super) fn read(&mut self, source: Option<&str>, strict: bool) -> Result<Option<Catalog>> {
         let found = match source {
             Some(s) => self.specific(s, strict)?,
             None => None,

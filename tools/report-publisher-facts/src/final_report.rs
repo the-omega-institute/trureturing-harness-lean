@@ -17,9 +17,28 @@ fn admitted(
     count: usize,
     matches: impl Fn(usize) -> bool,
 ) -> bool {
-    if !final_lane || !separate || count == 0 {
-        return false;
-    }
+    final_lane && separate && count > 0 && all_match(count, matches)
+}
+
+// Exact coverage also matters for a lane with nothing left to restore.
+// The reader supplies one observation for each distinct Report name.
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed =>
+    requires forall|i: usize| i < count ==> #[trigger] matches.requires((i,)),
+    ensures allowed ==> expected == count &&
+        forall|i: usize| i < count ==> #[trigger] matches.ensures((i,), true),
+        !allowed && expected == count ==>
+            exists|i: usize| i < count && #[trigger] matches.ensures((i,), false),
+))]
+fn agree(expected: usize, count: usize, matches: impl Fn(usize) -> bool) -> bool {
+    expected == count && all_match(count, matches)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed =>
+    requires forall|i: usize| i < count ==> #[trigger] matches.requires((i,)),
+    ensures allowed ==> forall|i: usize| i < count ==> #[trigger] matches.ensures((i,), true),
+        !allowed ==> exists|i: usize| i < count && #[trigger] matches.ensures((i,), false),
+))]
+fn all_match(count: usize, matches: impl Fn(usize) -> bool) -> bool {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= count,
@@ -187,6 +206,7 @@ mod native {
     use super::{restore, Failure};
     use crate::publication_policy::{addressed_tag, matches_plan};
     use crate::report_cache::base::{outstanding, Checkpoints, Publications, Reader};
+    use crate::report_cache::catalog_checkout::{self, Projection, Sources};
     use crate::report_pair::runtime::{CompilerIndex, Groups, Target};
     use crate::{inputs, report_shard, report_source, report_trace};
     use serde::Deserialize;
@@ -401,11 +421,82 @@ mod native {
     #[serde(deny_unknown_fields)]
     struct Selected {
         shard: String,
-        modules: Modules,
     }
 
-    type Keys = BTreeMap<String, String>;
-    type Queue = VecDeque<(String, Keys)>;
+    type Queue = VecDeque<(String, Modules)>;
+
+    fn checkout(root: &Path, start: &Start) -> Result<(Sources, Projection)> {
+        let plan = &start.plan;
+        let lanes = plan["lanes"].as_array().ok_or("missing Report lanes")?;
+        crate::archives::publication(json!([
+            root,
+            plan["source"],
+            plan["mathlib"],
+            plan["mathlib_version"],
+            [start.lane, lanes.len()]
+        ]))?;
+        catalog_checkout::full(root)
+    }
+
+    // The checkout includes ordinary compiler support. Only the Report
+    // projection participates in the equality test, across *all* lanes.
+    fn checked_modules(
+        start: &Start,
+        (mut sources, projection): (Sources, Projection),
+    ) -> Result<Modules> {
+        let planned = start.plan["targets"]
+            .as_object()
+            .ok_or("missing Report targets")?;
+        let Projection {
+            targets,
+            reported,
+            utilities,
+        } = projection;
+        let rows: Vec<_> = targets
+            .iter()
+            .filter(|(_, row)| row.get("report_inputs").is_some())
+            .collect();
+        if !super::agree(planned.len(), rows.len(), |i| {
+            let (name, fields) = rows[i];
+            let Some(plan) = planned.get(name).and_then(Value::as_object) else {
+                return false;
+            };
+            plan.contains_key("shard")
+                && !fields.contains_key("shard")
+                && plan.len() - 1 == fields.len()
+                && fields
+                    .iter()
+                    .all(|(key, value)| plan.get(key) == Some(value))
+        }) {
+            return Err("worker compiler inputs differ from its plan".into());
+        }
+        // Retain source and utility material only for this lane. Ownership
+        // is independently checked against the published compiler below.
+        let lane: BTreeSet<&str> = start.plan["lanes"][start.lane]
+            .as_array()
+            .ok_or("missing Report assignment")?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut bindings = Modules::new();
+        for (name, row) in rows {
+            let key = row
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or("missing Report key")?;
+            let source = sources.remove(name).ok_or("missing Report module")?.source;
+            let path = reported.get(name).ok_or("unregistered Report module")?;
+            let group = planned[name]["shard"]
+                .as_str()
+                .ok_or("missing Report owner")?;
+            if !lane.contains(group) {
+                continue;
+            }
+            let utility = utilities.get(path).cloned().unwrap_or(Value::Null);
+            bindings.insert(name.clone(), (key.to_owned(), source, utility));
+        }
+        Ok(bindings)
+    }
 
     // The worker submits the already checked plan itself, never a mutable
     // path. Validate its complete layout against the current compiler, then
@@ -415,11 +506,16 @@ mod native {
         shards: BTreeMap<String, Value>,
         inherited: BTreeMap<String, Value>,
         scheduled: Names,
-        assigned: Vec<(String, Keys)>,
+        assigned: Vec<(String, Modules)>,
     }
 
     impl Work {
-        fn bind(mut start: Start, plan: &Plan, current: &CompilerIndex) -> Result<Self> {
+        fn bind(
+            mut start: Start,
+            plan: &Plan,
+            current: &CompilerIndex,
+            mut bindings: Modules,
+        ) -> Result<Self> {
             let value = &mut start.plan;
             let version: String = serde_json::from_value(value["version"].take())?;
             let lanes: Vec<Vec<String>> = serde_json::from_value(value["lanes"].take())?;
@@ -476,11 +572,12 @@ mod native {
                 }
             }
             for name in lane {
-                let keys = groups[name]
+                let modules = groups[name]
                     .iter()
-                    .map(|n| (n.clone(), targets[n].key.clone()))
-                    .collect();
-                assigned.push((name.clone(), keys));
+                    .map(|n| bindings.remove_entry(n))
+                    .collect::<Option<Modules>>()
+                    .ok_or("missing Report binding")?;
+                assigned.push((name.clone(), modules));
             }
             Ok(Self {
                 version,
@@ -852,7 +949,11 @@ mod native {
     }
 
     impl<R: Publications + Checkpoints> Lane<R> {
-        fn open(mut remote: R, start: Start) -> Result<Self> {
+        fn open(
+            start: Start,
+            read: impl FnOnce(&Start) -> Result<(Sources, Projection)>,
+            connect: impl FnOnce() -> Result<R>,
+        ) -> Result<Self> {
             let plan = Plan::deserialize(&start.plan)?;
             let value = &start.plan;
             if value["kind"] != "report"
@@ -868,8 +969,10 @@ mod native {
             {
                 return Err("invalid source-only Report plan or lane".into());
             }
+            let bindings = checked_modules(&start, read(&start)?)?;
+            let mut remote = connect()?;
             let current = plan.current(&mut remote)?;
-            let work = Work::bind(start, &plan, &current)?;
+            let work = Work::bind(start, &plan, &current, bindings)?;
             let base = Base::paired(plan, current, &mut remote)?;
             let queue = work.pending(&mut remote)?;
             Ok(Self {
@@ -885,23 +988,17 @@ mod native {
             request: Selected,
             reader: &mut Option<report_trace::Reader>,
         ) -> Result<Names> {
-            let (name, keys) = self.queue.front().ok_or("no pending Report group")?;
-            let Selected { shard, modules } = request;
-            let entries: Vec<_> = modules.iter().collect();
-            if !super::admitted(
-                true,
-                name == &shard && keys.len() == entries.len(),
-                entries.len(),
-                |i| {
-                    let (member, (key, _, _)) = entries[i];
-                    keys.get(member) == Some(key)
-                },
-            ) {
+            let (name, modules) = self.queue.front().ok_or("no pending Report group")?;
+            if name != &request.shard {
                 return Err("Report request differs from next pending group".into());
             }
-            let result =
-                self.base
-                    .restore_selected(root, true, modules, &mut self.remote, reader)?;
+            let result = self.base.restore_selected(
+                root,
+                true,
+                modules.clone(),
+                &mut self.remote,
+                reader,
+            )?;
             self.queue.pop_front();
             Ok(result)
         }
@@ -913,6 +1010,7 @@ mod native {
             env::var("INPUT_OPERATION").as_deref() == Ok("finalize-lane"),
             io::stdin().lock(),
             io::stdout().lock(),
+            checkout,
             Reader::new,
         )
     }
@@ -922,6 +1020,7 @@ mod native {
         final_lane: bool,
         input: impl BufRead,
         mut output: impl Write,
+        read: impl FnOnce(&Path, &Start) -> Result<(Sources, Projection)>,
         connect: impl FnOnce() -> Result<R>,
     ) -> Result<()> {
         let mut reader = None;
@@ -951,7 +1050,7 @@ mod native {
 
         let start = serde_json::from_value(crate::unique_json::decode(first.as_bytes())?)?;
         drop(first);
-        let mut lane = Lane::open(connect()?, start)?;
+        let mut lane = Lane::open(start, |start| read(root, start), connect)?;
         let pending: Vec<_> = lane.queue.iter().map(|(name, _)| name).collect();
         writeln!(output, "{}", json!({"pending":pending}))?;
         output.flush()?;
@@ -1239,6 +1338,8 @@ mod native {
             for (member, group) in [("A", "Z"), ("B", "Y")] {
                 let key = "d".repeat(64);
                 value["targets"][member]["key"] = json!(key);
+                value["targets"][member]["deps"] = json!(["Other", "Support"]);
+                value["targets"][member]["report_inputs"] = json!([member]);
                 value["shards"][group] =
                     inputs::shard_row(json!(["math", format!("{group}.tar.gz"), [[member, key]]]))
                         .unwrap();
@@ -1264,7 +1365,10 @@ mod native {
             page["Y.tar.gz-report"]["digest"] = json!("f".repeat(64));
             remote.checkpoints.insert(format!("{version}-part-2"), page);
             assert_eq!(
-                Lane::open(remote, start).err().unwrap().to_string(),
+                Lane::open(start, observed, || Ok(remote))
+                    .err()
+                    .unwrap()
+                    .to_string(),
                 "conflicting partials for module shard: Y"
             );
         }
@@ -1274,7 +1378,7 @@ mod native {
             let (mut start, remote) = assigned();
             start.plan["lanes"] = json!([["Z"]]);
             start.plan["inherited"]["Z"] = start.plan["shards"]["Z"].clone();
-            let err = Lane::open(remote, start).err().unwrap();
+            let err = Lane::open(start, observed, || Ok(remote)).err().unwrap();
             assert_eq!(err.to_string(), "unassigned pending Report group: Y");
         }
 
@@ -1289,7 +1393,7 @@ mod native {
                     plan: start.plan.clone(),
                     lane: 0,
                 };
-                let active = Lane::open(remote, start).unwrap();
+                let active = Lane::open(start, observed, || Ok(remote)).unwrap();
                 if field == "asset" {
                     assert!(active.queue.is_empty());
                     assert_eq!(active.remote.calls.len(), 3);
@@ -1305,47 +1409,126 @@ mod native {
                     json!({"Z.tar.gz-report":{"label":retry.plan["shards"]["Z"]["fingerprint"],
                     "size":100,"state":"uploaded","digest":"f".repeat(64)}}),
                 );
-                let active = Lane::open(remote, retry).unwrap();
+                let active = Lane::open(retry, observed, || Ok(remote)).unwrap();
                 assert!(active.queue.is_empty());
                 assert_eq!(active.remote.calls.len(), 10);
             }
         }
 
+        fn observed(_: &Start) -> Result<(Sources, Projection)> {
+            let (original, _) = assigned();
+            let mut targets = original.plan["targets"].clone();
+            for name in ["A", "B"] {
+                targets[name].as_object_mut().unwrap().remove("shard");
+            }
+            targets["Other"] = json!({"key":"support","deps":[]});
+            Ok((
+                serde_json::from_value(json!({
+                    "A":{"source":"src/A.lean","report_utility":null},
+                    "B":{"source":"src/B.lean"}
+                }))?,
+                serde_json::from_value(json!({
+                    "targets":targets,
+                    "reported":{"A":"registered/A","B":"registered/B"},
+                    "utilities":{"registered/A":{"claimModule":"Other"}}
+                }))?,
+            ))
+        }
+
         #[test]
-        fn only_the_next_full_binding_can_advance_a_lane_even_on_a_base_miss() {
+        fn a_sibling_target_change_stops_before_compiler_lookup_even_when_complete() {
+            for field in [
+                "key",
+                "compiler_input",
+                "deps",
+                "report_inputs",
+                "extra",
+                "absent",
+                "additional",
+            ] {
+                let (mut start, _) = assigned();
+                start.plan["lanes"] = json!([["Z"], ["Y"]]);
+                start.plan["inherited"] = start.plan["shards"].clone();
+                let targets = &mut start.plan["targets"];
+                match field {
+                    "absent" => {
+                        targets.as_object_mut().unwrap().remove("B");
+                    }
+                    "additional" => targets["C"] = targets["B"].clone(),
+                    "deps" => targets["B"][field] = json!(["Support", "Other"]),
+                    "report_inputs" => targets["B"][field] = json!(["B", "Other"]),
+                    _ => targets["B"][field] = json!("changed"),
+                }
+                let err =
+                    Lane::<Source>::open(start, observed, || panic!("unexpected compiler read"))
+                        .err()
+                        .unwrap();
+                assert_eq!(
+                    err.to_string(),
+                    "worker compiler inputs differ from its plan",
+                    "{field}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_missing_source_or_registration_is_not_a_cache_miss() {
+            for failure in ["reader", "source", "registration"] {
+                let (start, _) = assigned();
+                let read = |start: &Start| {
+                    let (mut sources, mut projected) = observed(start)?;
+                    match failure {
+                        "source" => {
+                            sources.remove("A");
+                        }
+                        "registration" => {
+                            projected.reported.remove("B");
+                        }
+                        _ => return Err("reader failed".into()),
+                    }
+                    Ok((sources, projected))
+                };
+                assert!(
+                    Lane::<Source>::open(start, read, || panic!("unexpected compiler read"))
+                        .is_err()
+                );
+            }
+            let (mut start, _) = assigned();
+            start.plan["lanes"] = json!([["Z"], ["Y"]]);
+            let bindings = checked_modules(&start, observed(&start).unwrap()).unwrap();
+            assert_eq!(bindings.keys().collect::<Vec<_>>(), ["A"]);
+        }
+
+        #[test]
+        fn only_the_next_group_with_its_checkout_bindings_can_advance_a_lane() {
             let (start, remote) = assigned();
-            let mut active = Lane::open(remote, start).unwrap();
+            let mut active = Lane::open(start, observed, || Ok(remote)).unwrap();
             assert_eq!(active.queue.len(), 2);
+            assert_eq!(
+                active.queue[0].1["A"],
+                (
+                    "d".repeat(64),
+                    "src/A.lean".into(),
+                    json!({"claimModule":"Other"})
+                )
+            );
+            assert_eq!(active.queue[1].1["B"].2, Value::Null);
             let root = tempfile::tempdir().unwrap();
             let mut reader = None;
-            let mut select = |shard: &str, bindings: &[(&str, &str)]| {
-                let modules = bindings
-                    .iter()
-                    .map(|&(name, key)| {
-                        (
-                            name.to_owned(),
-                            (key.repeat(64), format!("{name}.lean"), Value::Null),
-                        )
-                    })
-                    .collect();
+            let mut select = |shard: &str| {
                 active.selected(
                     root.path(),
                     Selected {
                         shard: shard.into(),
-                        modules,
                     },
                     &mut reader,
                 )
             };
-            assert!(select("Y", &[("B", "d")]).is_err());
-            assert!(select("Z", &[]).is_err());
-            assert!(select("Z", &[("A", "c")]).is_err());
-            assert!(select("Z", &[("B", "d")]).is_err());
-            assert!(select("Z", &[("A", "d"), ("B", "d")]).is_err());
-            assert!(select("Z", &[("A", "d")]).unwrap().is_empty());
-            assert!(select("Z", &[("A", "d")]).is_err());
-            assert!(select("Y", &[("B", "d")]).unwrap().is_empty());
-            assert!(select("Y", &[("B", "d")]).is_err());
+            assert!(select("Y").is_err());
+            assert!(select("Z").unwrap().is_empty());
+            assert!(select("Z").is_err());
+            assert!(select("Y").unwrap().is_empty());
+            assert!(select("Y").is_err());
             assert!(active.queue.is_empty());
             assert!(root.path().read_dir().unwrap().next().is_none());
         }
@@ -1355,20 +1538,21 @@ mod native {
             let dir = tempfile::tempdir().unwrap();
             let (start, _) = assigned();
             let request = json!({"lane":0,"plan":start.plan});
-            let selected = |group: &str, member: &str| {
-                json!({"shard":group, "modules":{
-                    member: ["d".repeat(64),format!("{member}.lean"),null]
-                }})
-            };
-            let z = selected("Z", "A");
-            let y = selected("Y", "B");
+            let z = json!({"shard":"Z"});
+            let y = json!({"shard":"Y"});
+            let forged = json!({"shard":"Z","modules":{"A":["d".repeat(64),"wrong.lean",null]}});
             let local = json!({"archive":"unused","descriptor":start.plan["shards"]["Z"],"mathlib":"math","keys":{},"modules":{}});
             let check = |input: String, ok: bool, replies: &[Value]| {
                 let (_, remote) = assigned();
                 let mut output = Vec::new();
-                let result = serve(dir.path(), true, input.as_bytes(), &mut output, || {
-                    Ok(remote)
-                });
+                let result = serve(
+                    dir.path(),
+                    true,
+                    input.as_bytes(),
+                    &mut output,
+                    |_, start| observed(start),
+                    || Ok(remote),
+                );
                 assert_eq!(result.is_ok(), ok, "{result:?}");
                 let actual: Vec<Value> = serde_json::Deserializer::from_slice(&output)
                     .into_iter()
@@ -1386,6 +1570,7 @@ mod native {
                 String::new(),
                 request.to_string(),
                 local.to_string(),
+                forged.to_string(),
                 y.to_string(),
             ] {
                 check(
@@ -1430,7 +1615,10 @@ mod native {
                     "lane" => start.lane = 1,
                     _ => start.plan[field] = json!("unbound"),
                 }
-                assert!(Lane::open(remote, start).is_err(), "{field}");
+                assert!(
+                    Lane::open(start, observed, || Ok(remote)).is_err(),
+                    "{field}"
+                );
             }
         }
 

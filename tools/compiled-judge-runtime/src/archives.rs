@@ -1326,7 +1326,7 @@ mod native {
         )))
     }
 
-    fn publication(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn publication(request: Value) -> Result<Value, Box<dyn Error>> {
         type Request = (
             std::path::PathBuf,
             String,

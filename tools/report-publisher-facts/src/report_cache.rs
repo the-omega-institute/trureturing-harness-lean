@@ -8,7 +8,7 @@ mod batch;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use batch::run as batch;
 mod blob;
-mod catalog_checkout;
+pub(crate) mod catalog_checkout;
 mod catalog_policy;
 mod catalog_reader;
 mod catalog_resolver;

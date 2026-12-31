@@ -1,7 +1,7 @@
-//! Resolve missing Report catalog siblings through the pinned checkout reader.
+//! Read the pinned checkout for missing catalog siblings or a complete final lane.
 #![cfg(not(verus_keep_ghost))]
 use super::{batch::canonical, catalog_policy::starts_object};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,11 +22,31 @@ struct Reply {
     targets: Rows,
 }
 
+#[derive(Deserialize)]
+struct Compiler<M> {
+    targets: Rows,
+    modules: Option<M>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Source {
+    pub(crate) source: String,
+}
+
+pub(crate) type Sources = BTreeMap<String, Source>;
+
+#[derive(Deserialize)]
+pub(crate) struct Projection {
+    pub(crate) targets: BTreeMap<String, serde_json::Map<String, Value>>,
+    pub(crate) reported: BTreeMap<String, String>,
+    pub(crate) utilities: BTreeMap<String, Value>,
+}
+
 #[derive(Serialize)]
 struct Checkout<'a> {
-    requested: Vec<&'a str>,
+    requested: Option<Vec<&'a str>>,
     restore_only: bool,
-    scope_roots: BTreeSet<&'a str>,
+    scope_roots: Option<BTreeSet<&'a str>>,
     targets: Rows,
 }
 
@@ -40,55 +60,11 @@ fn checkout(
     root: &Path,
     manifest: &Path,
     missing: &[String],
-    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+    run: impl FnMut(&mut Command) -> io::Result<Output>,
 ) -> Result<Keys> {
-    let reader = reader
-        .filter(|path| path.is_absolute())
-        .ok_or("TRURETURING_REPORT_TARGETS must be an absolute path")?;
-    let mut read = |command: &mut Command| -> Result<Rows> {
-        let output = run(command.current_dir(root).stderr(Stdio::inherit()))?;
-        if !output.status.success() {
-            return Err(format!("Report checkout reader failed: {}", output.status).into());
-        }
-        if !starts_object(&output.stdout) {
-            return Err("Expected a checkout response object".into());
-        }
-        Ok(serde_json::from_slice::<Reply>(&output.stdout)?.targets)
-    };
-
-    // The compiler needs the ignored Inspector sources from the hosted runtime.
-    let targets = read(
-        Command::new(reader)
-            .arg("compiler-source-keys")
-            .env(HOST, root.canonicalize()?)
-            .env(
-                FILES,
-                fs::read_to_string(manifest)?
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n"),
-            ),
-    )?;
-    let mut requested: Vec<_> = missing.iter().map(String::as_str).collect();
-    requested.sort_unstable();
-    let directory = tempfile::tempdir()?;
-    let request = std::path::absolute(directory.path())?.join("checkout.json");
-    fs::write(
-        &request,
-        canonical(Checkout {
-            scope_roots: requested.iter().copied().collect(),
-            requested,
-            restore_only: true,
-            targets,
-        })?,
-    )?;
-    let rows = read(
-        Command::new(reader)
-            .arg("checkout-report-targets")
-            .arg(request)
-            .env_remove(HOST)
-            .env_remove(FILES),
-    )?;
-
+    let (_, reply) =
+        query::<serde::de::IgnoredAny, Reply>(reader, root, manifest, Some(missing), run)?;
+    let rows = reply.targets;
     // The caller intersects the full projection with the recorded catalog.
     rows.into_iter()
         .map(|(name, mut row)| {
@@ -100,6 +76,84 @@ fn checkout(
             Ok((name, key))
         })
         .collect()
+}
+
+// Only the selected worker package supplies the ignored Inspector manifest.
+// The separately pinned planner owns both commands, including on re-entry.
+pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
+    let worker = env::var_os("TRURETURING_REPORT_WORKER_RUNTIME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+        .ok_or("missing installed Report worker")?;
+    let manifest = worker.canonicalize()?.with_file_name("runtime-files.txt");
+    let reader = env::var_os("TRURETURING_REPORT_TARGETS").map(PathBuf::from);
+    let (sources, projection) = query(reader.as_deref(), root, &manifest, None, Command::output)?;
+    Ok((sources.ok_or("missing checkout modules")?, projection))
+}
+
+fn query<M: DeserializeOwned, R: DeserializeOwned>(
+    reader: Option<&Path>,
+    root: &Path,
+    manifest: &Path,
+    missing: Option<&[String]>,
+    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<(Option<M>, R)> {
+    let reader = reader
+        .filter(|path| path.is_absolute())
+        .ok_or("TRURETURING_REPORT_TARGETS must be an absolute path")?;
+    let mut read = |command: &mut Command| -> Result<Vec<u8>> {
+        let output = run(command.current_dir(root).stderr(Stdio::inherit()))?;
+        if !output.status.success() {
+            return Err(format!("Report checkout reader failed: {}", output.status).into());
+        }
+        if !starts_object(&output.stdout) {
+            return Err("Expected a checkout response object".into());
+        }
+        Ok(output.stdout)
+    };
+
+    // The compiler needs the ignored Inspector sources from the hosted runtime.
+    let Compiler::<M> { targets, modules } = serde_json::from_slice(&read(
+        Command::new(reader)
+            .arg("compiler-source-keys")
+            .env(HOST, root.canonicalize()?)
+            .env(
+                FILES,
+                fs::read_to_string(manifest)?
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n"),
+            ),
+    )?)?;
+    if missing.is_none() && modules.is_none() {
+        return Err("missing checkout modules".into());
+    }
+    let requested = missing.map(|names| {
+        let mut ordered: Vec<_> = names.iter().map(String::as_str).collect();
+        ordered.sort_unstable();
+        ordered
+    });
+    let directory = tempfile::tempdir()?;
+    let request = std::path::absolute(directory.path())?.join("checkout.json");
+    fs::write(
+        &request,
+        canonical(Checkout {
+            scope_roots: requested
+                .as_ref()
+                .map(|names| names.iter().copied().collect()),
+            requested,
+            restore_only: missing.is_some(),
+            targets,
+        })?,
+    )?;
+    let rows = read(
+        Command::new(reader)
+            .arg("checkout-report-targets")
+            .arg(request)
+            .env_remove(HOST)
+            .env_remove(FILES),
+    )?;
+
+    Ok((modules, serde_json::from_slice(&rows)?))
 }
 
 #[cfg(test)]
@@ -123,6 +177,73 @@ mod tests {
             stdout: body.as_bytes().to_vec(),
             stderr: b"reader diagnostic".to_vec(),
         }
+    }
+
+    #[test]
+    fn full_checkout_rechecks_every_target_and_uses_the_bound_worker_manifest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let manifest = root.join("runtime-files.txt");
+        fs::write(&manifest, "Inspector.lean\n")?;
+        let compiler = r#"{"modules":{"A":{"source":"src/A.lean"}},"targets":{"A":{"key":"input"},"Other":{"key":"support"}}}"#;
+        let projected = r#"{"targets":{"A":{"key":"current","report_inputs":["A"]},"Other":{"key":"support"}},"reported":{"A":"alias"},"utilities":{"alias":{"claimModule":"Other"}}}"#;
+        for fail in [0, 1, 2] {
+            let mut calls = 0;
+            let mut request = PathBuf::new();
+            let result = query::<Sources, Projection>(
+                Some(Path::new(READER)),
+                root,
+                &manifest,
+                None,
+                |cmd| {
+                    calls += 1;
+                    assert_eq!(cmd.get_program(), OsStr::new(READER));
+                    assert_eq!(cmd.get_current_dir(), Some(root));
+                    let args: Vec<_> = cmd.get_args().collect();
+                    let vars: BTreeMap<_, _> = cmd.get_envs().collect();
+                    let code = i32::from(fail == calls);
+                    if calls == 1 {
+                        assert_eq!(args, [OsStr::new("compiler-source-keys")]);
+                        assert_eq!(
+                            vars[OsStr::new(HOST)],
+                            Some(root.canonicalize()?.as_os_str())
+                        );
+                        assert_eq!(
+                            vars[OsStr::new(FILES)],
+                            Some(OsStr::new("Inspector.lean\n"))
+                        );
+                        return Ok(reply(code, compiler));
+                    }
+                    assert_eq!(args[0], OsStr::new("checkout-report-targets"));
+                    assert_eq!(vars[OsStr::new(HOST)], None);
+                    assert_eq!(vars[OsStr::new(FILES)], None);
+                    request = PathBuf::from(args[1]);
+                    assert_eq!(
+                        fs::read_to_string(&request)?,
+                        concat!(
+                            r#"{"requested":null,"restore_only":false,"scope_roots":null,"targets":{"A":{"key":"input"},"Other":{"key":"support"}}}"#,
+                            "\n"
+                        )
+                    );
+                    Ok(reply(code, projected))
+                },
+            );
+            assert_eq!(calls, if fail == 1 { 1 } else { 2 });
+            if calls == 2 {
+                assert!(!request.parent().unwrap().exists());
+            }
+            if fail == 0 {
+                let (sources, projection) = result?;
+                assert_eq!(sources.unwrap()["A"].source, "src/A.lean");
+                assert_eq!(
+                    projection.utilities[&projection.reported["A"]]["claimModule"],
+                    "Other"
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]

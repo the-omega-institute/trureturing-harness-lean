@@ -231,6 +231,7 @@ mod cases {
             "report-checkout",
             "report-owner-layout",
             "report-ensure-owners",
+            "report-cache-listing",
             "report-poll-workers",
             "report-compiler-session",
             "report-plan-job",
@@ -629,7 +630,7 @@ mod cases {
         let cases = [
             (
                 "coordinate",
-                format!("report-unit-row report-lanes report-owner-layout report-checkout report-owner-lanes report-ensure-owners {facts} report-dispatch \
+                format!("report-unit-row report-lanes report-owner-layout report-checkout report-owner-lanes report-ensure-owners report-cache-listing {facts} report-dispatch \
                          report-workers report-assignment-name report-dispatch-batch report-poll-workers report-compiler-session \
                          report-phase report-plan-job report-plan-source report-session report-writer report-plan-artifact \
                          report-prepare-wave report-merge-catalog report-select-units"),
@@ -680,7 +681,7 @@ mod cases {
             ),
             (
                 "backfill",
-                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-owner-lanes report-ensure-owners {facts} \
+                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-owner-lanes report-ensure-owners report-cache-listing {facts} \
                          report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, false], [true, true]),

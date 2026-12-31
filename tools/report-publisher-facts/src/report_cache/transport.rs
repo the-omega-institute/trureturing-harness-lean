@@ -27,9 +27,33 @@ pub(super) struct Failure {
     delay: Option<u64>,
     exhausted: bool,
     pub(super) inventory_wait: Option<Duration>,
+    quota_deadline: bool,
     category: &'static str,
 }
 impl Failure {
+    pub(super) fn observation_error(&self) -> String {
+        match (self.status, self.inventory_wait) {
+            (Some(403), Some(_))
+                if matches!(
+                    self.category,
+                    "API rate limit exceeded" | "secondary rate limit"
+                ) =>
+            {
+                format!("HTTP 403: {}", self.category)
+            }
+            // The installed client raises RateLimitTimeout before the last
+            // request. Only a final HTTP failure reaches the outer quota loop.
+            (_, Some(wait)) if self.quota_deadline => {
+                format!(
+                    "GitHub rate limit requires {}s beyond the remaining Release budget",
+                    wait.as_secs()
+                )
+            }
+            (None, _) if self.interrupted => "GitHub connection interrupted".into(),
+            _ => self.to_string(),
+        }
+    }
+
     pub(super) fn http(status: u16) -> Self {
         Self {
             status: Some(status),
@@ -44,6 +68,7 @@ impl Failure {
             delay: None,
             exhausted: false,
             inventory_wait: None,
+            quota_deadline: false,
             category,
         }
     }
@@ -323,6 +348,16 @@ fn decoded(reply: Response<Body>) -> Result<Value> {
     serde_json::from_slice(&bytes).map_err(|_| Failure::invalid("invalid cache response"))
 }
 
+fn listing_page(reply: Response<Body>) -> Result<Value> {
+    let mut bytes = Vec::new();
+    // An incomplete page after headers is not a stale pooled connection.
+    checked(reply)?
+        .into_reader()
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::invalid("incomplete Report inventory page"))?;
+    super::listing::decode_page(&bytes)
+}
+
 pub(super) fn compiler_inventory(
     page: u64,
     remaining: impl Fn() -> Duration,
@@ -349,13 +384,27 @@ fn release_get(
     get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
     wait: impl FnMut(Duration),
 ) -> Result<Value> {
-    decoded(release_response(label, url, true, remaining, get, wait)?)
+    decoded(release_response(
+        label,
+        url,
+        Endpoint::Api,
+        remaining,
+        get,
+        wait,
+    )?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Endpoint {
+    Api,
+    Blob,
+    Listing,
 }
 
 fn release_response(
     label: &str,
     url: &str,
-    authenticated: bool,
+    endpoint: Endpoint,
     remaining: impl Fn() -> Duration,
     mut get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
     mut wait: impl FnMut(Duration),
@@ -392,12 +441,24 @@ fn release_response(
                 .map_err(|_| Failure::invalid("invalid GitHub rate limit header"))
         };
         let mut suggested = delay_for("")?;
-        if authenticated && code == 403 && suggested.is_none() {
+        let mut category = "Release retry budget exhausted";
+        if endpoint != Endpoint::Blob && code == 403 && (suggested.is_none() || attempt == 7) {
             let mut message = Vec::new();
             // The body only supplies an optional quota hint. A disconnect
             // here cannot turn an observed 403 into a retryable transport error.
             let _ = body.into_reader().take(8192).read_to_end(&mut message);
-            suggested = delay_for(&String::from_utf8_lossy(&message))?;
+            let message = String::from_utf8_lossy(&message);
+            if suggested.is_none() {
+                suggested = delay_for(&message)?;
+            }
+            if attempt == 7 {
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("api rate limit exceeded") {
+                    category = "API rate limit exceeded";
+                } else if lower.contains("secondary rate limit") {
+                    category = "secondary rate limit";
+                }
+            }
         }
         let Some(seconds) = suggested else {
             return Err(Failure {
@@ -407,10 +468,14 @@ fn release_response(
         };
         let delay = Duration::from_secs(seconds);
         if !super::inventory::retry_quota(attempt, delay.as_nanos(), remaining().as_nanos()) {
+            if attempt < 7 && endpoint == Endpoint::Listing {
+                eprintln!("Report cache listing stopped at HTTP {code}. Required delay of {seconds}s would exhaust the operation budget.");
+            }
             return Err(Failure {
                 status: Some(code),
+                quota_deadline: attempt < 7,
                 inventory_wait: Some(delay),
-                ..Failure::invalid("Release retry budget exhausted")
+                ..Failure::invalid(category)
             });
         }
         eprintln!("{label} received HTTP {code}. Retrying in {seconds}s.");
@@ -462,7 +527,11 @@ impl Http {
         release_response(
             "Module Release asset",
             req.url,
-            req.api,
+            if req.api {
+                Endpoint::Api
+            } else {
+                Endpoint::Blob
+            },
             || deadline.saturating_duration_since(Instant::now()),
             |url, timeout| {
                 let mut get = self
@@ -572,7 +641,7 @@ impl Http {
         decoded(release_response(
             "Create Report Release",
             "https://api.github.com/repos/the-omega-institute/trureturing/releases",
-            true,
+            Endpoint::Api,
             || self.remaining(),
             |url, timeout| {
                 self.agent
@@ -608,7 +677,7 @@ impl Http {
         decoded(release_response(
             "Upload Report asset",
             &url,
-            true,
+            Endpoint::Api,
             || self.remaining(),
             |url, timeout| {
                 file.rewind()?;
@@ -656,10 +725,15 @@ impl Http {
         })
     }
 
-    pub(super) fn catalog(&self, url: &str, credential: &str) -> Result<Value> {
-        release_get(
-            "Module Release",
+    pub(super) fn catalog(&self, url: &str, credential: &str, endpoint: Endpoint) -> Result<Value> {
+        let reply = release_response(
+            if endpoint == Endpoint::Listing {
+                "Report cache listing"
+            } else {
+                "Module Release"
+            },
             url,
+            endpoint,
             || self.remaining(),
             |url, timeout| {
                 self.agent
@@ -674,11 +748,18 @@ impl Http {
                         ureq::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                             Failure::interrupted()
                         }
-                        _ => Failure::invalid("GitHub catalog request failed"),
+                        // Only the stale connection case above can consume a
+                        // backfill retry. Other connection errors propagate to
+                        // the coordinator's observation policy.
+                        _ => Failure::invalid("GitHub connection interrupted"),
                     })
             },
             thread::sleep,
-        )
+        )?;
+        match endpoint {
+            Endpoint::Listing => listing_page(reply),
+            _ => decoded(reply),
+        }
     }
 
     fn read(&self, url: &str, inventory: bool) -> Result<Response<Body>> {
@@ -900,6 +981,101 @@ mod tests {
     }
 
     #[test]
+    fn listing_decodes_the_original_integer_lexeme() {
+        let page = listing_page(Response::new(
+            Body::builder().data(r#"{"actions_caches":[{"size_in_bytes":18446744073709551617}]}"#),
+        ))
+        .unwrap();
+        assert_eq!(
+            page["actions_caches"][0]["size_in_bytes"],
+            "18446744073709551617"
+        );
+    }
+
+    #[test]
+    fn observation_errors_keep_only_the_observation_signal() {
+        for (status, body, expected, requests) in [
+            (
+                403,
+                "API rate limit exceeded for secret",
+                "HTTP 403: API rate limit exceeded",
+                8,
+            ),
+            (
+                403,
+                "Secondary rate limit secret",
+                "HTTP 403: secondary rate limit",
+                8,
+            ),
+            (403, "denied secret", "HTTP 403", 1),
+            (429, "secret", "HTTP 429", 8),
+            (503, "secret", "HTTP 503", 1),
+        ] {
+            let mut calls = 0;
+            let failure = release_response(
+                "listing",
+                "",
+                Endpoint::Listing,
+                || Duration::from_secs(600),
+                |_, _| {
+                    calls += 1;
+                    let mut reply = Response::builder().status(status);
+                    if status == 403 && requests == 8 {
+                        reply = reply.header("Retry-After", "1");
+                    }
+                    Ok(reply.body(Body::builder().data(body)).unwrap())
+                },
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(failure.observation_error(), expected);
+            assert_eq!(calls, requests);
+        }
+        assert_eq!(
+            Failure::interrupted().observation_error(),
+            "GitHub connection interrupted"
+        );
+    }
+
+    #[test]
+    fn listing_quota_wait_must_fit_strictly_inside_the_deadline() {
+        let error = release_response(
+            "listing",
+            "",
+            Endpoint::Listing,
+            || Duration::from_secs(5),
+            |_, _| {
+                Ok(Response::builder()
+                    .status(429)
+                    .header("Retry-After", "5")
+                    .body(Body::builder().data("secret"))
+                    .unwrap())
+            },
+            |_| panic!("unexpected quota retry"),
+        )
+        .unwrap_err();
+        assert_eq!(error.status, Some(429));
+        assert_eq!(
+            error.observation_error(),
+            "GitHub rate limit requires 5s beyond the remaining Release budget"
+        );
+        assert!(error.retry_catalog(0).is_none());
+        assert_eq!(
+            crate::observation::response(&json!(["read", error.observation_error(), "", 0])),
+            Some(json!("propagate"))
+        );
+        assert_eq!(
+            crate::observation::response(&json!([
+                "read",
+                Failure::http(429).observation_error(),
+                "",
+                0
+            ])),
+            Some(json!("quota"))
+        );
+    }
+
+    #[test]
     fn truncated_denial_keeps_the_status_and_never_retries_a_catalog() {
         struct Cut;
         impl Read for Cut {
@@ -932,7 +1108,11 @@ mod tests {
             let err = release_response(
                 "release",
                 "",
-                authenticated,
+                if authenticated {
+                    Endpoint::Api
+                } else {
+                    Endpoint::Blob
+                },
                 || Duration::from_secs(600),
                 |_, timeout| {
                     assert_eq!(timeout, Duration::from_secs(120));

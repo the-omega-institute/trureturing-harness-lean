@@ -541,7 +541,7 @@ mod native {
                 Some(remote) => remote,
                 slot @ None => slot.insert(connect()?),
             };
-            let layout = ensure(
+            match ensure(
                 &mut owners,
                 remote,
                 source,
@@ -549,8 +549,16 @@ mod native {
                 plan,
                 &targets,
                 (workers, run, attempt),
-            )?;
-            layout.write_frame(&mut out)?;
+            ) {
+                Ok(layout) => layout.write_frame(&mut out)?,
+                Err(error) => {
+                    let Some(signal) = owners.read_error(error.as_ref()) else {
+                        return Err(error);
+                    };
+                    writeln!(out, "{}", json!(["read-error", signal]))?;
+                    out.flush()?;
+                }
+            }
         }
         Ok(())
     }
@@ -596,7 +604,7 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::{publish_frames, Result};
-        use crate::report_cache::owner_release_tests::{Call, Store, SOURCE};
+        use crate::report_cache::owner_release_tests::{Call, ReadTimeout, Store, ASSET, SOURCE};
         use serde_json::{json, Value};
 
         const MATHLIB: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -629,6 +637,88 @@ mod native {
                 },
                 || Ok(store.connect()),
             )
+        }
+
+        #[test]
+        fn publication_frames_recover_from_the_initial_get_timeout() -> Result<()> {
+            let store = Store::default();
+            let request = frame("D5.First", REPORT, 1) + &frame("D5.Later", REPORT, 2);
+            let mut output = Vec::new();
+            let mut connections = 0;
+            publish_frames(
+                request.as_bytes(),
+                &mut output,
+                SOURCE,
+                |_| Ok(()),
+                || {
+                    connections += 1;
+                    Ok(store.connect_with_timeout(ReadTimeout::Refresh(1)))
+                },
+            )?;
+            assert_eq!(connections, 1);
+            let mut lines = output.split_inclusive(|byte| *byte == b'\n');
+            assert_eq!(
+                lines.next(),
+                Some(b"[\"read-error\",\"HTTP 408\"]\n".as_slice())
+            );
+            let layout: Value = serde_json::from_slice(lines.next().unwrap())?;
+            assert_eq!(layout["compiler_parent"], json!({"run": 71, "attempt": 2}));
+            assert!(lines.next().is_none());
+            assert_eq!(
+                store.take_calls(),
+                [
+                    Call::Refresh,
+                    Call::Refresh,
+                    Call::Create,
+                    Call::Upload,
+                    Call::Refresh,
+                    Call::Fetch(ASSET)
+                ]
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn publication_frames_stop_after_a_read_timeout_following_a_write() {
+            use Call::{Create, Refresh, Remove, Upload};
+
+            let request = frame("D5.First", REPORT, 1).repeat(2);
+            let cases: [(Store, ReadTimeout, &[Call]); 3] = [
+                (
+                    Store::default(),
+                    ReadTimeout::RequiredRef,
+                    &[Refresh, Create],
+                ),
+                (
+                    Store::with_starter(),
+                    ReadTimeout::Refresh(3),
+                    &[Refresh, Refresh, Remove(ASSET), Refresh],
+                ),
+                (
+                    Store::existing(),
+                    ReadTimeout::Refresh(2),
+                    &[Refresh, Upload, Refresh],
+                ),
+            ];
+            for (store, timeout, calls) in cases {
+                let mut output = Vec::new();
+                let mut checked = 0;
+                let error = publish_frames(
+                    request.as_bytes(),
+                    &mut output,
+                    SOURCE,
+                    |_| {
+                        checked += 1;
+                        Ok(())
+                    },
+                    || Ok(store.connect_with_timeout(timeout)),
+                )
+                .unwrap_err();
+                assert_eq!(error.to_string(), "HTTP 408");
+                assert!(output.is_empty());
+                assert_eq!(checked, 1);
+                assert_eq!(store.take_calls(), calls);
+            }
         }
 
         #[test]

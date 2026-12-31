@@ -18,7 +18,7 @@ const TAG: &str = "lean-modules-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-report"
 const OTHER_SOURCE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const NAME: &str = "report-compiler-owners-v1.json";
 const RELEASE: u64 = 20;
-const ASSET: u64 = 42;
+pub(crate) const ASSET: u64 = 42;
 const REFRESH_NS: u64 = 300_000_000_000;
 const FIRST_LAYOUT: &str = concat!(
     r#"{"compiler_parent":{"attempt":1,"run":123},"#,
@@ -65,6 +65,12 @@ enum RefreshChange {
     Rebind,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadTimeout {
+    Refresh(usize),
+    RequiredRef,
+}
+
 #[derive(Default)]
 struct Release {
     rows: Option<Catalog>,
@@ -80,6 +86,7 @@ pub(crate) struct Store {
     release: Rc<RefCell<Release>>,
     cached: Option<Option<(u64, Catalog)>>,
     refreshes: usize,
+    read_timeout: Option<ReadTimeout>,
     change_on_second_refresh: Option<RefreshChange>,
     lose_create_response: bool,
     rebind_on_create: bool,
@@ -89,10 +96,16 @@ pub(crate) struct Store {
 }
 
 impl Store {
-    fn existing() -> Self {
+    pub(crate) fn existing() -> Self {
         let store = Self::default();
         store.release.borrow_mut().rows = Some(Catalog::default());
         store.release.borrow_mut().source_ref = Some(SOURCE);
+        store
+    }
+
+    pub(crate) fn with_starter() -> Self {
+        let mut store = Self::existing();
+        store.insert(NAME, starter(NAME, ASSET, 0));
         store
     }
 
@@ -103,6 +116,13 @@ impl Store {
             calls: Rc::clone(&self.calls),
             release: Rc::clone(&self.release),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn connect_with_timeout(&self, read: ReadTimeout) -> Self {
+        Self {
+            read_timeout: Some(read),
+            ..self.connect()
         }
     }
 
@@ -205,6 +225,9 @@ impl Releases for Store {
             self.calls
                 .borrow_mut()
                 .push(if refresh { Refresh } else { Lookup });
+            if refresh && self.read_timeout == Some(ReadTimeout::Refresh(self.refreshes)) {
+                return Err(Failure::http(408).into());
+            }
             self.cached = Some(self.current_volume());
         }
         Ok(self.cached.as_ref().unwrap().clone())
@@ -290,6 +313,9 @@ impl OwnerStore for Store {
         assert_eq!(tag, self.expected_tag.unwrap_or(TAG));
         assert_eq!(tag, format!("lean-modules-{source}-report"));
         self.calls.borrow_mut().push(CheckSource { allow_absent });
+        if !allow_absent && self.read_timeout == Some(ReadTimeout::RequiredRef) {
+            return Err(Failure::http(408).into());
+        }
         match self.release.borrow().source_ref {
             Some(bound) if bound == source => Ok(()),
             None if allow_absent => Ok(()),

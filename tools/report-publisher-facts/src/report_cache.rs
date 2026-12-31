@@ -31,9 +31,14 @@ mod service_tests;
 mod transport;
 mod unit_install;
 mod unit_owners;
+mod unit_packing;
+mod unit_plan;
 mod unit_restore;
+mod unit_writer;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use unit_restore::run as restore_units;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use unit_writer::run as save_units;
 mod write;
 
 #[cfg_attr(not(verus_keep_ghost), derive(Copy, Clone, Debug, PartialEq, Eq))]

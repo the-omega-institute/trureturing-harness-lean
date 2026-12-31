@@ -168,6 +168,7 @@ mod cases {
             "report-read-catalog",
             "report-resolve-catalog",
             "report-restore-units",
+            "report-save-units",
             "report-publish-catalog",
             "report-compiler-inventory",
             "report-merge-catalog",
@@ -342,6 +343,16 @@ mod cases {
         assert_eq!(deny.status.code(), Some(1));
         assert!(deny.stdout.is_empty());
         assert!(String::from_utf8_lossy(&deny.stderr).contains("protected report publisher"));
+        let save = invoke(
+            install,
+            "report-save-units",
+            json!({"source":rev,"units":[],"modules":{},"available":[],"prepared_facts":[]})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(save.status.code(), Some(1));
+        assert!(save.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&save.stderr).contains("protected report publisher"));
         let empty = catalog(json!({"mode":"history","mathlib":rev,"sources":[]}));
         assert!(empty.status.success() && empty.stdout.is_empty());
         for request in [

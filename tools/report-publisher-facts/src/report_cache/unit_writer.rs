@@ -22,7 +22,20 @@ use std::{
     time::Duration,
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Error = Box<dyn std::error::Error>;
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug)]
+enum SaveError {
+    Batch(Error),
+    Other(Error),
+}
+
+impl<E: Into<Error>> From<E> for SaveError {
+    fn from(error: E) -> Self {
+        Self::Other(error.into())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +97,7 @@ impl Request {
         mut pack: impl FnMut(&Path, &Value) -> Result<Value>,
         attempt: &mut batch::Attempt<'_>,
         mut wait: impl FnMut(Duration),
-    ) -> Result<Saved> {
+    ) -> Result<Saved, SaveError> {
         request::authorize("put-unit", false, environment)?;
         bindings::require_unit_writer(&environment("INPUT_OPERATION"))?;
         commit(&self.source)?;
@@ -143,8 +156,10 @@ impl Request {
                 entries: Value::Array(rows),
                 source: None,
             };
-            let saved: BTreeSet<String> =
-                serde_json::from_value(batch.execute(attempt, &mut wait, environment)?)?;
+            let receipt = batch
+                .execute(attempt, &mut wait, environment)
+                .map_err(SaveError::Batch)?;
+            let saved: BTreeSet<String> = serde_json::from_value(receipt)?;
             for index in unit_plan::acknowledged(&saved, &batch_ids) {
                 confirmed.push(self.units[index].0.clone());
             }
@@ -181,12 +196,18 @@ pub(crate) fn run() -> Result<()> {
         &mut batch::invoke,
         std::thread::sleep,
     );
-    let mut out = io::stdout().lock();
-    // Keep machine-readable worker errors separate from diagnostics. No
-    // confirmation record is emitted when an archive could not be prepared.
-    let result = match result {
+    write_reply(result, io::stdout().lock())
+}
+
+fn write_reply(result: Result<Saved, SaveError>, mut out: impl Write) -> Result<()> {
+    let saved = match result {
         Ok(saved) => saved,
-        Err(error) => {
+        Err(SaveError::Batch(error)) => {
+            // Preserve the batch diagnostic even if stdout is unavailable.
+            let _ = out.write_all(b"{\"batch_error\":true}\n");
+            return Err(error);
+        }
+        Err(SaveError::Other(error)) => {
             if let Some(detail) = error
                 .downcast_ref::<unit_packing::PackFailure>()
                 .and_then(|failure| failure.detail.as_ref())
@@ -196,7 +217,7 @@ pub(crate) fn run() -> Result<()> {
             return Err(error);
         }
     };
-    serde_json::to_writer(&mut out, &result)?;
+    serde_json::to_writer(&mut out, &saved)?;
     writeln!(out)?;
     Ok(())
 }
@@ -261,7 +282,7 @@ mod tests {
         let mut calls = 0;
         let mut sleeps = Vec::new();
         let mut dir = PathBuf::new();
-        let saved = req.save(
+        let result = req.save(
             Path::new("/source"),
             &env,
             pack,
@@ -283,12 +304,19 @@ mod tests {
                 Ok(Outcome::Interrupted)
             },
             |delay| sleeps.push(delay),
-        )?;
+        );
+        let mut out = Vec::new();
+        write_reply(result, &mut out)?;
         assert_eq!(calls, 3);
         assert_eq!(sleeps.len(), 2);
         assert!(!dir.exists());
-        assert_eq!(saved.confirmed, ["slot-0", "slot-2"]);
-        assert_eq!(saved.expected.unwrap(), ["slot-0", "slot-1", "slot-2"]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out)?,
+            json!({
+                "confirmed": ["slot-0", "slot-2"],
+                "expected": ["slot-0", "slot-1", "slot-2"],
+            })
+        );
         Ok(())
     }
 
@@ -325,14 +353,119 @@ mod tests {
             &mut send,
             |_| panic!(),
         );
-        assert_eq!(failed.err().unwrap().to_string(), "bad trace");
+        let mut out = Vec::new();
+        assert_eq!(
+            write_reply(failed, &mut out).unwrap_err().to_string(),
+            "bad trace"
+        );
+        assert!(out.is_empty());
         assert_ne!(directories[0], directories[16]);
         assert!(directories.iter().all(|p| !p.exists()));
-        let saved = req.save(root, &env, pack, &mut send, |_| panic!())?;
+        let saved = req.save(root, &env, pack, &mut send, |_| panic!());
+        write_reply(saved, &mut out)?;
         assert_eq!(counts, [16, 16, 2]);
-        assert_eq!(saved.confirmed.len(), 18);
-        assert_eq!(saved.expected, Some(saved.confirmed));
+        let slots: Vec<_> = req.units.iter().map(|(slot, _)| slot).collect();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out)?,
+            json!({"confirmed": slots, "expected": slots})
+        );
         Ok(())
+    }
+
+    #[test]
+    fn packer_failure_details_reach_the_caller_without_a_batch_marker() {
+        use std::os::unix::process::ExitStatusExt;
+        for detail in [
+            json!({"trace_bytes":[255,0,123]}),
+            json!({"errno":13,"filename":"stage","filename2":"out"}),
+            json!({"bad_zip_file":"File is not a zip file"}),
+        ] {
+            let failed = input(1).save(
+                Path::new("/source"),
+                &env,
+                |program, row| {
+                    unit_packing::pack_with(program, row, |_, _, mut out, mut err| {
+                        writeln!(out, "{detail}")?;
+                        writeln!(err, "packing failed")?;
+                        Ok(std::process::ExitStatus::from_raw(1 << 8))
+                    })
+                },
+                &mut |_, _| panic!("submitted a failed pack"),
+                |_| panic!(),
+            );
+            let mut out = Vec::new();
+            assert_eq!(
+                write_reply(failed, &mut out).unwrap_err().to_string(),
+                "packing failed"
+            );
+            assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), detail);
+        }
+    }
+
+    #[test]
+    fn invalid_batch_receipts_hide_earlier_confirmations() {
+        let req = input(17);
+        let id = &req.units[16].1["id"];
+        let rejected = "Unexpected Report cache write acknowledgement";
+        for (receipt, diagnostic) in [
+            (json!([req.units[0].1["id"]]).to_string(), rejected.into()),
+            (json!([id, id]).to_string(), rejected.into()),
+            (
+                "[".into(),
+                serde_json::from_str::<Vec<String>>("[")
+                    .unwrap_err()
+                    .to_string(),
+            ),
+        ] {
+            let mut calls = 0;
+            let result = req.save(
+                Path::new("/source"),
+                &env,
+                pack,
+                &mut |args, timeout| {
+                    assert_eq!((&args[0][..], timeout), ("put-unit", 180));
+                    let rows: Vec<Value> = serde_json::from_slice(&fs::read(&args[1])?)?;
+                    calls += 1;
+                    if calls == 1 {
+                        assert_eq!(rows.len(), 16);
+                        let ids: Vec<_> = rows.iter().map(|row| &row["id"]).collect();
+                        fs::write(&args[2], json!(ids).to_string())?;
+                    } else {
+                        assert_eq!(rows.len(), 1);
+                        assert_eq!(&rows[0]["id"], id);
+                        fs::write(&args[2], &receipt)?;
+                    }
+                    Ok(Outcome::Complete)
+                },
+                |_| panic!("invalid receipts must fail without retrying"),
+            );
+            let mut out = Vec::new();
+            let error = write_reply(result, &mut out).unwrap_err();
+            assert_eq!(calls, 2);
+            assert_eq!(error.to_string(), diagnostic);
+            assert_eq!(out, b"{\"batch_error\":true}\n");
+        }
+    }
+
+    #[test]
+    fn batch_attempt_errors_keep_the_original_io_diagnostic() {
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::PermissionDenied] {
+            let result = input(1).save(
+                Path::new("/source"),
+                &env,
+                pack,
+                &mut |args, timeout| {
+                    assert_eq!((&args[0][..], timeout), ("put-unit", 180));
+                    Err(io::Error::new(kind, "upload failed").into())
+                },
+                |_| panic!("batch errors must fail without retrying"),
+            );
+            let mut out = Vec::new();
+            let error = write_reply(result, &mut out).unwrap_err();
+            assert_eq!(error.to_string(), "upload failed");
+            assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+            assert_eq!(out, b"{\"batch_error\":true}\n");
+        }
     }
 
     #[test]
@@ -375,7 +508,7 @@ mod tests {
                 |_| panic!(),
             );
             assert_eq!(
-                failed.err().unwrap().to_string(),
+                write_reply(failed, io::sink()).unwrap_err().to_string(),
                 "Invalid report upload address"
             );
         }
@@ -396,8 +529,13 @@ mod tests {
             |_, _| panic!(),
             &mut |_, _| panic!(),
             |_| panic!(),
-        )?;
-        assert!(saved.confirmed.is_empty() && saved.expected.unwrap().is_empty());
+        );
+        let mut out = Vec::new();
+        write_reply(saved, &mut out)?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out)?,
+            json!({"confirmed": [], "expected": []})
+        );
         Ok(())
     }
 }

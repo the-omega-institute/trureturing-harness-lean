@@ -7172,6 +7172,10 @@
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_bytes.rs"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         }
@@ -8889,6 +8893,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/observer_io.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/unique_json.rs"
         }
       ],
       "verification": {

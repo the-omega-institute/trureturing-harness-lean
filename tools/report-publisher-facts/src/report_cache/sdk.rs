@@ -107,6 +107,124 @@ pub(super) fn module(
     })
 }
 
+// Like the Actions SDK, archive a single relative payload and bind the
+// compression method into the version. The input is already a Report tar.gz.
+#[cfg(not(verus_keep_ghost))]
+fn envelope(
+    codec: Compression,
+    member: &str,
+    file: &mut std::fs::File,
+    bytes: u64,
+) -> Result<std::fs::File> {
+    use std::io::Seek;
+    fn append(
+        out: &mut impl Write,
+        member: &str,
+        file: &mut std::fs::File,
+        bytes: u64,
+    ) -> io::Result<()> {
+        let mut tar = tar::Builder::new(out);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o600);
+        header.set_size(bytes);
+        tar.append_data(&mut header, member, file)?;
+        tar.finish()
+    }
+    file.rewind()?;
+    let mut stage = tempfile::tempfile()?;
+    match codec {
+        Compression::Zstd => {
+            let mut out = zstd::Encoder::new(&stage, 3)?;
+            append(&mut out, member, file, bytes)?;
+            out.finish()?;
+        }
+        Compression::Gzip => {
+            let mut out = flate2::write::GzEncoder::new(&stage, flate2::Compression::fast());
+            append(&mut out, member, file, bytes)?;
+            out.finish()?;
+        }
+    }
+    stage.rewind()?;
+    Ok(stage)
+}
+
+// A reservation, upload or finalization can lose its reply. The only positive
+// result is an exact-key readback of the original payload, never an RPC ID.
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn save_module(
+    remote: &impl super::transport::Remote,
+    codec: Compression,
+    key: &str,
+    sha: &str,
+    bytes: u64,
+    file: &mut std::fs::File,
+    read: bool,
+    write: bool,
+) -> Result<()> {
+    use super::{
+        blob::lookup,
+        transport::{https, module_request},
+    };
+    use serde_json::json;
+    use std::io::Seek;
+    if !available(
+        read || write,
+        key.encode_utf16().count(),
+        bytes,
+        key.as_bytes(),
+        sha.as_bytes(),
+    ) || !key.ends_with("-report")
+    {
+        return Err(Failure::invalid("invalid module cache address"));
+    }
+    let member = format!("build/lean-cache/modules/{sha}/payload");
+    let version = codec.version(&member);
+    let locate = || lookup(remote, key, &version, None);
+    let existing = read && module_request(remote, locate)?.is_some_and(|loc| loc.key == key);
+    if !existing && write {
+        let mut frame = envelope(codec, &member, file, bytes)?;
+        let size = frame.metadata()?.len();
+        let result = module_request(remote, || {
+            let reserve = remote.rpc("CreateCacheEntry", json!({"key":key,"version":version}))?;
+            if reserve["ok"] != true {
+                return Err(Failure::invalid("module reservation declined"));
+            }
+            let url = reserve["signed_upload_url"]
+                .as_str()
+                .or_else(|| reserve["signedUploadUrl"].as_str())
+                .ok_or_else(|| Failure::invalid("missing module upload destination"))?;
+            https(url)?;
+            frame.rewind()?;
+            remote.put(url, size, &mut frame)?;
+            let receipt = remote.rpc(
+                "FinalizeCacheEntryUpload",
+                json!({"key":key,"version":version,"size_bytes":size.to_string()}),
+            )?;
+            if receipt["ok"] != true {
+                return Err(Failure::invalid("module finalization declined"));
+            }
+            Ok(())
+        });
+        if !read {
+            result?;
+            return Err(Failure::invalid("module readback disabled"));
+        }
+    }
+    module_request(remote, || {
+        let location = locate()?
+            .filter(|loc| loc.key == key)
+            .ok_or_else(|| Failure::invalid("module cache entry unavailable"))?;
+        unpack(
+            codec,
+            remote.get(&location.url)?,
+            &member,
+            sha,
+            bytes,
+            &mut io::sink(),
+        )
+    })
+}
+
 enum Action {
     Skip,
     Reject,

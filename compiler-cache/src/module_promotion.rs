@@ -332,13 +332,6 @@ fn owns_shard(lane: usize, count: usize, assigned: bool, unique: bool) -> bool {
     lane < count && assigned && unique
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
-    skip == (starter || (!exists && count >= 900))
-))]
-fn occupied_part(exists: bool, starter: bool, count: usize) -> bool {
-    starter || (!exists && count >= 900)
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(optional => ensures
     (optional is Some) == (coherent && (!fallback || candidate)),
     optional is Some ==> optional->Some_0 == candidate
@@ -435,7 +428,7 @@ pub mod runtime {
     use crate::compiler_workers::runtime::Layout;
     use crate::module_publication::runtime::check_publisher;
     use crate::publication_policy::{
-        Release, addressed_tag, commit_id, release_matches, verified_index,
+        Release, addressed_tag, commit_id, occupied_part, release_matches, verified_index,
     };
     use crate::staged_compiler::confirmation;
     use serde_json::{Value, json};
@@ -2747,6 +2740,7 @@ pub mod runtime {
             |files, traces| crate::compiler_archive::runtime::readings(&scratch.0, files, traces),
             || verify_checkout(&resolved.source),
             || Ok(()),
+            |_, _| Ok(()),
         )
     }
 

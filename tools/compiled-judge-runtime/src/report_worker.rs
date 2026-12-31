@@ -72,14 +72,16 @@ fn facet_stage(full: bool, own_git: bool, own_python: bool) -> bool {
 }
 
 // The protected publisher supplies the target reader for these two commands.
-// Leave all operand validation and diagnostics to report_progress.py.
+// The native publisher consumes only the five original final-lane operands.
 #[cfg_attr(verus_keep_ghost, verus_spec(native => ensures
-    native == (paired && full && targets && script@ == "report_progress.py".spec_bytes()
-        && ((operation@ == "publish".spec_bytes() && args.len() == 11
+    native == (paired && full && targets
+        && ((script@ == "report_progress.py".spec_bytes() && operation@ == "publish".spec_bytes() && args.len() == 11
             && args@[0]@ == "work".spec_bytes() && args@[1]@ == "--plan".spec_bytes()
             && args@[3]@ == "--compiler-plan".spec_bytes() && args@[5]@ == "--lane".spec_bytes()
             && args@[7]@ == "--parent-run".spec_bytes() && args@[9]@ == "--parent-attempt".spec_bytes())
-        || (operation@ == "finalize-lane".spec_bytes() && args.len() == 5
+        || ((script@ == "report_progress.py".spec_bytes()
+            || script@ == "trureturing-compiled-judge-runtime".spec_bytes())
+            && operation@ == "finalize-lane".spec_bytes() && args.len() == 5
             && args@[0]@ == "cache-final-lane".spec_bytes() && args@[1]@ == "--plan".spec_bytes()
             && args@[3]@ == "--lane".spec_bytes()))),
 ))]
@@ -92,10 +94,12 @@ fn native_lane(
     args: &[&[u8]],
 ) -> bool {
     use crate::byte_match::same_bytes;
-    if !paired || !full || !targets || !same_bytes(script, "report_progress.py".as_bytes()) {
+    if !paired || !full || !targets {
         return false;
     }
-    (args.len() == 11
+    let python = same_bytes(script, "report_progress.py".as_bytes());
+    (python
+        && args.len() == 11
         && same_bytes(operation, "publish".as_bytes())
         && same_bytes(args[0], "work".as_bytes())
         && same_bytes(args[1], "--plan".as_bytes())
@@ -103,7 +107,8 @@ fn native_lane(
         && same_bytes(args[5], "--lane".as_bytes())
         && same_bytes(args[7], "--parent-run".as_bytes())
         && same_bytes(args[9], "--parent-attempt".as_bytes()))
-        || (args.len() == 5
+        || ((python || same_bytes(script, "trureturing-compiled-judge-runtime".as_bytes()))
+            && args.len() == 5
             && same_bytes(operation, "finalize-lane".as_bytes())
             && same_bytes(args[0], "cache-final-lane".as_bytes())
             && same_bytes(args[1], "--plan".as_bytes())
@@ -765,31 +770,62 @@ mod native {
         ) {
             return Err("expected a bound Report publisher command".into());
         }
-        let Some(python) = executable(root, &path, "python3") else {
-            // Search only the filtered PATH. Like execvp, skip entries
-            // that cannot contain a program, including non-directories.
-            use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-            let error =
-                path.iter()
-                    .find_map(|dir| match fs::metadata(root.join(dir).join("python3")) {
+        let mut child = if script
+            .file_name()
+            .is_some_and(|n| n == "trureturing-compiled-judge-runtime")
+        {
+            use std::os::fd::AsRawFd;
+            let publisher = env::var_os("TRURETURING_REPORT_PUBLICATION")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute() && is_executable(p))
+                .ok_or("missing pinned final Report publisher")?;
+            if publisher.canonicalize()? != script || script == exe {
+                return Err("unbound final Report publisher".into());
+            }
+            let plan = Path::new(&tail[2]);
+            require_file(plan)?;
+            let mut child = command(&script);
+            child
+                .arg("report-final-lane")
+                .stdin(File::open(plan)?)
+                .env("MODULE_LANE", &tail[4])
+                .env("TRURETURING_REPORT_WORKER_RUNTIME", exe)
+                .env(
+                    "TRURETURING_REPORT_INSTALL_FD",
+                    guard.as_raw_fd().to_string(),
+                )
+                .env_remove(WORKER_PYTHON);
+            child
+        } else {
+            let Some(python) = executable(root, &path, "python3") else {
+                // Search only the filtered PATH. Like execvp, skip entries
+                // that cannot contain a program, including non-directories.
+                use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+                let error = path.iter().find_map(|dir| {
+                    match fs::metadata(root.join(dir).join("python3")) {
                         Err(e) if matches!(e.kind(), NotFound | NotADirectory) => None,
                         Err(e) => Some(e),
                         Ok(_) => Some(PermissionDenied.into()),
-                    });
-            return Ok(exec_error(
-                "Report worker",
-                error.unwrap_or_else(|| NotFound.into()),
-            ));
+                    }
+                });
+                return Ok(exec_error(
+                    "Report worker",
+                    error.unwrap_or_else(|| NotFound.into()),
+                ));
+            };
+            let mut child = command(&python);
+            child
+                .arg("-B")
+                .arg(&script)
+                .args(tail)
+                .env(WORKER_PYTHON, python);
+            child
         };
         for tool in ["git", "dotnet", "python3", "bash"] {
             symlink(exe, stage.path().join(tool))?;
         }
-        let mut child = command(&python);
         child
             .current_dir(root)
-            .arg("-B")
-            .arg(&script)
-            .args(tail)
             .env(PRODUCER_DLL, &dll)
             .env(READER_DLL, &dll)
             .env(READER_HOST, root)
@@ -797,7 +833,6 @@ mod native {
             .env_remove(crate::lake::git::STAGE)
             .env_remove("TRURETURING_SHARD_READER_DOTNET")
             .env(READER_GIT, git)
-            .env(WORKER_PYTHON, python)
             .env(WORKER_STAGE, stage.path());
         child.env(
             "PATH",

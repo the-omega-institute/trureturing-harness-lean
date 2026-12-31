@@ -891,6 +891,7 @@ pub(crate) mod runtime {
         modules: &Value,
         verify: impl FnOnce() -> Result<()>,
         checkpoint: impl Fn() -> io::Result<()>,
+        mut accepted: impl FnMut(&str, &Value) -> Result<()>,
     ) -> Result<Installed> {
         let mut install = BTreeSet::new();
         let mut restored = BTreeSet::new();
@@ -934,6 +935,11 @@ pub(crate) mod runtime {
         for (target, source) in overlays {
             checkpoint()?;
             copy_overlay(dest, dest, &source, &target, &checkpoint)?;
+        }
+        // Only selected files that passed local comparison and installation
+        // are eligible for the final worker's cumulative cleanup.
+        for name in &restored {
+            accepted(name, &selection.files[name])?;
         }
         Ok(Installed {
             restored,
@@ -1087,6 +1093,7 @@ pub(crate) mod runtime {
             read: impl FnOnce(&[&PathBuf], &[&PathBuf]) -> Result<Vec<String>>,
             verify: impl FnOnce() -> Result<()>,
             checkpoint: impl Fn() -> io::Result<()>,
+            accepted: impl FnMut(&str, &Value) -> Result<()>,
         ) -> Result<Installed> {
             let checked = inspect_archive(self.row, archive, true)?;
             if self.dest.is_symlink() {
@@ -1128,6 +1135,7 @@ pub(crate) mod runtime {
                 modules,
                 verify,
                 checkpoint,
+                accepted,
             )
         }
     }

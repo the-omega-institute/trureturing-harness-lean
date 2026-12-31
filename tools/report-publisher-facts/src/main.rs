@@ -11,6 +11,8 @@ mod cache;
 mod catalog;
 #[path = "../../../compiler-cache/src/catalog_rate.rs"]
 mod catalog_rate;
+#[path = "../../compiled-judge-runtime/src/lake/guard.rs"]
+mod checkout_guard;
 mod child;
 #[path = "../../compiled-judge-runtime/src/child_group.rs"]
 mod child_group;
@@ -95,7 +97,7 @@ fn main() -> std::process::ExitCode {
         Cache,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 24] = [
+    let entries: [(&[u8], Entry); 25] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
@@ -108,6 +110,7 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::restore_units),
         ),
         (b"report-restore-base", Entry::Run(final_report::run)),
+        (b"report-final-lane", Entry::Run(final_report::publish)),
         (b"report-save-units", Entry::Run(report_cache::save_units)),
         (b"report-publish-catalog", Entry::Run(report_cache::publish)),
         (

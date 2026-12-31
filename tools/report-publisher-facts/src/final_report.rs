@@ -7,7 +7,7 @@ use vstd::prelude::*;
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (lane < count && count <= 256),
 ))]
-fn report_lane(lane: usize, count: usize) -> bool {
+pub(crate) fn report_lane(lane: usize, count: usize) -> bool {
     lane < count && count <= 256
 }
 
@@ -309,7 +309,7 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{publish, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -318,6 +318,7 @@ mod native {
     use crate::report_cache::base::{outstanding, Checkpoints, Publications, Reader};
     use crate::report_cache::catalog_checkout::{self, Projection, Sources};
     use crate::report_cache::lane_restore::{Facets, Imports};
+    use crate::report_cache::{final_group, final_outputs};
     use crate::report_pair::runtime::{CompilerIndex, Groups, Target};
     use crate::{inputs, report_shard, report_source, report_trace};
     use serde::Deserialize;
@@ -584,7 +585,7 @@ mod native {
         shard: String,
     }
 
-    type Queue = VecDeque<(String, Modules)>;
+    type Queue = VecDeque<(String, Modules, Value)>;
 
     fn publication(root: &Path, start: &Start) -> Result<()> {
         let plan = &start.plan;
@@ -791,10 +792,15 @@ mod native {
                 .collect();
             let pending = super::positions(&groups, &pending_groups, true);
             let mut assigned = self.assigned;
-            Ok(pending
+            let mut shards = self.shards;
+            pending
                 .into_iter()
-                .map(|i| std::mem::take(&mut assigned[i]))
-                .collect())
+                .map(|i| {
+                    let (name, modules) = std::mem::take(&mut assigned[i]);
+                    let planned = shards.remove(&name).ok_or("missing planned Report group")?;
+                    Ok((name, modules, planned))
+                })
+                .collect()
         }
     }
 
@@ -1289,6 +1295,7 @@ mod native {
         imports: Imports,
         ambiguous: Names,
         installed: Names,
+        verified: Option<Names>,
     }
 
     impl Prerequisites {
@@ -1313,6 +1320,7 @@ mod native {
                 imports,
                 ambiguous,
                 installed: Names::new(),
+                verified: None,
             }
         }
 
@@ -1348,7 +1356,7 @@ mod native {
             reports: &Names,
             remote: &mut impl Publications,
             reader: &mut Option<report_trace::Reader>,
-        ) -> Result<Option<Facets<'_>>> {
+        ) -> Result<Option<Facets>> {
             let Some(facets) = Facets::pending(names, reports, &self.projection)? else {
                 return Ok(None);
             };
@@ -1366,7 +1374,7 @@ mod native {
         }
 
         fn install(
-            &self,
+            &mut self,
             root: &Path,
             owner: &str,
             members: Vec<String>,
@@ -1465,6 +1473,18 @@ mod native {
                     self.projection.recheck(root)
                 },
                 || mask.check(),
+                |_, files| {
+                    if let Some(verified) = &mut self.verified {
+                        for path in files.as_array().ok_or("missing verified compiler files")? {
+                            verified.insert(
+                                path.as_str()
+                                    .ok_or("invalid verified compiler file")?
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    Ok(())
+                },
             );
             drop(scratch);
             if let Err(error) = mask.check() {
@@ -1534,8 +1554,8 @@ mod native {
             root: &Path,
             request: Selected,
             reader: &mut Option<report_trace::Reader>,
-        ) -> Result<(Names, Option<Facets<'_>>)> {
-            let (name, modules) = self.queue.front().ok_or("no pending Report group")?;
+        ) -> Result<(Names, Option<Facets>)> {
+            let (name, modules, _) = self.queue.front().ok_or("no pending Report group")?;
             if name != &request.shard {
                 return Err("Report request differs from next pending group".into());
             }
@@ -1565,6 +1585,94 @@ mod native {
             self.queue.pop_front();
             Ok(result)
         }
+    }
+
+    impl<R: Publications + Checkpoints + final_group::Releases> Lane<R> {
+        fn publish_groups(
+            &mut self,
+            root: &Path,
+            worker: &final_group::Worker,
+            destination: &final_group::Destination,
+        ) -> Result<Value> {
+            let mut reader = None;
+            let mut generated = 0;
+            let mut saved = 0;
+            let mut outputs = final_outputs::Outputs::default();
+            while let Some((name, _, _)) = self.queue.front() {
+                let name = name.clone();
+                self.compiler.verified = Some(Names::new());
+                let guard = final_outputs::lock(root)?;
+                let (restored, facets) = self.prepare_group(
+                    root,
+                    Selected {
+                        shard: name.clone(),
+                    },
+                    &mut reader,
+                )?;
+                outputs.capture(
+                    &guard,
+                    self.compiler
+                        .verified
+                        .take()
+                        .ok_or("missing compiler inventory")?,
+                )?;
+                outputs.reports(&guard, restored.iter())?;
+                // The Lake shim acquires this same lock in the child.
+                drop(guard);
+                let count = facets.as_ref().map_or(0, Facets::count);
+                // Keep the same validated assignment across restoration, generation
+                // and packing. Never expand an inherited group into a new write.
+                let (_, modules, planned) = self.queue.front().ok_or("missing assigned group")?;
+                let group = final_group::Group {
+                    name: &name,
+                    planned,
+                    sources: &self.compiler.sources,
+                    modules,
+                };
+                let physical = worker.publish(root, group, facets, &mut outputs, |archive| {
+                    self.compiler.projection.recheck(root)?;
+                    destination.save(&mut self.remote, planned, archive)
+                })?;
+                eprintln!("Final Report group {name} saved in {physical}");
+                // Leave the private packing directory before measuring space.
+                if outputs.after_save(root)? {
+                    self.compiler.installed.clear();
+                }
+                generated += count;
+                saved += 1usize;
+                self.queue.pop_front();
+            }
+            Ok(json!({"compiled_modules":0,"saved_shards":saved,"prepared_reports":generated}))
+        }
+    }
+
+    // The launcher feeds the selected plan through an already opened file.
+    // Neither format accepted by report-restore-base can invoke this driver.
+    pub(crate) fn publish() -> Result<()> {
+        let root = env::current_dir()?;
+        let worker = final_group::Worker::installed(&root)?;
+        let lane = env::var("MODULE_LANE")?.parse::<usize>()?;
+        let mut raw = Vec::new();
+        io::Read::read_to_end(&mut io::stdin().lock(), &mut raw)?;
+        let plan = crate::unique_json::decode(&raw)?;
+        drop(raw);
+        let destination = final_group::Destination {
+            source: crate::compiler_install::runtime::field(&plan, "source")?.to_owned(),
+            version: crate::compiler_install::runtime::field(&plan, "version")?.to_owned(),
+            lane,
+            width: plan["lanes"]
+                .as_array()
+                .ok_or("missing Report lanes")?
+                .len(),
+        };
+        let mut work = Lane::open(
+            Start { plan, lane },
+            |start| checkout(&root, start),
+            Reader::new,
+        )?;
+        let counts = work.publish_groups(&root, &worker, &destination)?;
+        writeln!(io::stdout().lock(), "{counts}")?;
+        Ok(())
     }
 
     pub(crate) fn run() -> Result<()> {
@@ -1641,7 +1749,7 @@ mod native {
         let start = lane_request(&first)?;
         drop(first);
         let mut lane = Lane::open(start, |start| read(root, start), connect)?;
-        let pending: Vec<_> = lane.queue.iter().map(|(name, _)| name).collect();
+        let pending: Vec<_> = lane.queue.iter().map(|(name, _, _)| name).collect();
         writeln!(output, "{}", json!({"pending":pending}))?;
         output.flush()?;
         for line in lines {

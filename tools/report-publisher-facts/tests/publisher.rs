@@ -171,6 +171,7 @@ mod cases {
             "report-resolve-catalog",
             "report-restore-units",
             "report-restore-base",
+            "report-final-lane",
             "report-save-units",
             "report-publish-catalog",
             "report-compiler-inventory",
@@ -956,6 +957,29 @@ mod cases {
     }
 
     fn base_restore(root: &Path, install: &Path) {
+        for authorized in [false, true] {
+            let mut call = Command::new(install.join(NAME));
+            call.arg("report-final-lane").env_clear().current_dir(root);
+            if authorized {
+                call.env("GITHUB_REPOSITORY","the-omega-institute/trureturing")
+                    .env("GITHUB_REF","refs/heads/dev").env("GITHUB_REF_PROTECTED","true")
+                    .env("GITHUB_EVENT_NAME","schedule").env("STRATALINT_CACHE_WRITES","true")
+                    .env("GITHUB_WORKFLOW_REF","the-omega-institute/trureturing/.github/workflows/report-release-publish.yml@refs/heads/dev")
+                    .env("GITHUB_RUN_ID","1").env("GITHUB_RUN_ATTEMPT","1")
+                    .env("INPUT_OPERATION","finalize-lane").env("TRURETURING_REPORT_INSTALL_FD","1");
+            }
+            let denial = call.output().unwrap();
+            let diagnostic = String::from_utf8_lossy(&denial.stderr);
+            assert!(!denial.status.success() && denial.stdout.is_empty());
+            assert!(
+                diagnostic.contains(if authorized {
+                    "invalid installation guard"
+                } else {
+                    "only the protected generation publisher"
+                }),
+                "{diagnostic}"
+            );
+        }
         let dir = root.join("final checkout");
         fs::create_dir(&dir).unwrap();
         let key = "e".repeat(64);

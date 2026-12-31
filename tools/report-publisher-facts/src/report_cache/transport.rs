@@ -562,6 +562,48 @@ impl Http {
         Ok(time)
     }
 
+    // All destinations are fixed here. A signed blob URL must never receive
+    // the publisher credential. A lost response is reconciled by the caller.
+    pub(super) fn create_report_volume(&self, credential: &str, page: &Value) -> Result<Value> {
+        decoded(
+            self.agent
+                .post("https://api.github.com/repos/the-omega-institute/trureturing/releases")
+                .config()
+                .timeout_global(Some(self.timeout(REQUEST_TIMEOUT)?))
+                .build()
+                .header("Authorization", credential)
+                .content_type("application/json")
+                .send(page.to_string().as_bytes())
+                .map_err(|_| Failure::invalid("Report Release creation failed"))?,
+        )
+    }
+
+    pub(super) fn upload_report(
+        &self,
+        credential: &str,
+        id: u64,
+        name: &str,
+        bytes: u64,
+        file: &mut std::fs::File,
+    ) -> Result<Value> {
+        if !crate::asset_policy::segment(name) || id == 0 {
+            return Err(Failure::invalid("invalid Report upload address"));
+        }
+        let url=format!("https://uploads.github.com/repos/the-omega-institute/trureturing/releases/{id}/assets?name={name}");
+        decoded(
+            self.agent
+                .post(&url)
+                .config()
+                .timeout_global(Some(self.timeout(self.remaining())?))
+                .build()
+                .header("Authorization", credential)
+                .content_type("application/octet-stream")
+                .header("Content-Length", bytes.to_string())
+                .send(SendBody::from_reader(file))
+                .map_err(|_| Failure::invalid("Report asset upload failed"))?,
+        )
+    }
+
     pub(super) fn catalog(&self, url: &str, credential: &str) -> Result<Value> {
         release_get(
             "Module Release",

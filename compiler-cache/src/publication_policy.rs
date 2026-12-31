@@ -10,6 +10,13 @@ use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 pub(crate) use crate::publication_bytes::{equal_bytes, joined, lowercase_hex, report_digest};
 
+#[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
+    skip == (starter || (!exists && count >= 900))
+))]
+pub(crate) fn occupied_part(exists: bool, starter: bool, count: usize) -> bool {
+    starter || (!exists && count >= 900)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (members && fingerprint),
 ))]

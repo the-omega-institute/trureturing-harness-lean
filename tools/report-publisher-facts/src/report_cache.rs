@@ -23,6 +23,8 @@ pub(crate) use catalog_reader::run as catalogs;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use catalog_writer::run as publish;
 mod compiler_input;
+pub(crate) mod final_group;
+pub(crate) mod final_outputs;
 mod inventory;
 pub(crate) mod lane_restore;
 #[cfg(not(verus_keep_ghost))]

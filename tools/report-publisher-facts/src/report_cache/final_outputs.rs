@@ -1,0 +1,225 @@
+//! Retain only the files verified by the final worker in this checkout.
+//! The compiler may restore a strict subset of a portable shard. A declared
+//! path alone is never evidence that a pre-existing local file is ours.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(evict => ensures
+    evict == (available < 4294967296),
+))]
+fn low(available: u128) -> bool {
+    available < 4 * 1024 * 1024 * 1024u128
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::{lock, Outputs};
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use crate::{checkout_guard, compiler_install::runtime::clean_path, report_shard};
+    use rustix::fs::{openat, unlinkat, AtFlags, Mode, OFlags};
+    use std::{
+        collections::BTreeMap,
+        fs::File,
+        io,
+        os::unix::fs::MetadataExt,
+        path::{Path, PathBuf},
+    };
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    pub(crate) fn lock(root: &Path) -> Result<File> {
+        checkout_guard::checkout(root).map_err(|err| match err {
+            checkout_guard::Failure::Busy(e) => e.into(),
+            checkout_guard::Failure::Failed(message) => message.into(),
+        })
+    }
+
+    // Use the locked checkout descriptor as anchor. Never follow a link in
+    // .lake, a nested build path or the final component, even during eviction.
+    fn inspect(root: &File, path: &Path) -> io::Result<(File, Identity)> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut parent = root.try_clone()?;
+        for part in Path::new(".lake/build")
+            .iter()
+            .chain(path.parent().unwrap().iter())
+        {
+            parent = openat(&parent, part, flags | OFlags::DIRECTORY, Mode::empty())?.into();
+        }
+        let file: File = openat(
+            &parent,
+            path.file_name().unwrap(),
+            flags | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?
+        .into();
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("expected a regular Report worker output"));
+        }
+        // HFS+ timestamps can have one-second granularity.
+        let digest = if meta.ctime_nsec() == 0 && meta.mtime_nsec() == 0 {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            io::copy(&mut &file, &mut hash)?;
+            Some(hash.finalize().into())
+        } else {
+            None
+        };
+        Ok((
+            parent,
+            Identity(
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                digest,
+            ),
+        ))
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct Identity(u64, u64, u64, i64, i64, i64, i64, Option<[u8; 32]>);
+
+    #[derive(Default)]
+    pub(crate) struct Outputs(BTreeMap<PathBuf, Identity>);
+
+    impl Outputs {
+        pub(crate) fn capture(
+            &mut self,
+            root: &File,
+            paths: impl IntoIterator<Item = String>,
+        ) -> Result<()> {
+            for path in paths {
+                let relative = PathBuf::from(path);
+                clean_path(&relative)?;
+                let (_, current) = inspect(root, &relative)?;
+                if self.0.get(&relative).is_some_and(|prior| *prior != current) {
+                    return Err(format!("Report output changed: {}", relative.display()).into());
+                }
+                self.0.insert(relative, current);
+            }
+            Ok(())
+        }
+        pub(crate) fn reports<'a>(
+            &mut self,
+            root: &File,
+            names: impl Iterator<Item = &'a String>,
+        ) -> Result<()> {
+            for name in names {
+                self.capture(root, report_shard::report_outputs(name))?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn after_save(&mut self, root: &Path) -> Result<bool> {
+            let stat = rustix::fs::statvfs(root)?;
+            if stat.f_frsize == 0 {
+                return Err("unknown checkout allocation unit".into());
+            }
+            self.evict(root, stat.f_bavail as u128 * stat.f_frsize as u128)
+        }
+
+        fn evict(&mut self, root: &Path, available: u128) -> Result<bool> {
+            if !super::low(available) {
+                return Ok(false);
+            }
+            let guard = lock(root)?;
+            // Validate the entire prefix before any removal. Reopen each
+            // parent immediately before unlinking without holding N fds.
+            for remove in [false, true] {
+                for (file, prior) in &self.0 {
+                    let (parent, current) = match inspect(&guard, file) {
+                        Ok(found) => found,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    if *prior != current {
+                        return Err(format!("Report output changed: {}", file.display()).into());
+                    }
+                    if remove {
+                        unlinkat(parent, file.file_name().unwrap(), AtFlags::empty())?;
+                    }
+                }
+            }
+            self.0.clear();
+            Ok(true)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{fs, os::unix::fs::symlink};
+
+        #[test]
+        fn evict_only_saved_outputs_under_pressure_and_reset_the_prefix() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let build = root.join(".lake/build");
+            let dir = build.join("lean-inspector/modules");
+            fs::create_dir_all(&dir)?;
+            let mut outputs = Outputs::default();
+            for name in ["A", "B"] {
+                for path in report_shard::report_outputs(name) {
+                    fs::write(build.join(path), name)?;
+                }
+                outputs.reports(&lock(root)?, std::iter::once(&name.to_owned()))?;
+            }
+            fs::write(build.join("A.olean"), b"known")?;
+            fs::write(build.join("B.olean"), b"unrelated")?;
+            outputs.capture(&lock(root)?, ["A.olean".into()])?;
+            assert!(!outputs.evict(root, 1u128 << 32)?);
+            assert_eq!(outputs.0.len(), 7);
+            let guard = lock(root)?;
+            assert!(outputs.evict(root, 1).is_err());
+            drop(guard);
+            fs::remove_file(dir.join("B.zip.trace"))?;
+            assert!(outputs.evict(root, (1u128 << 32) - 1)?);
+            assert!(outputs.0.is_empty());
+            assert_eq!(dir.read_dir()?.count(), 0);
+            assert!(!build.join("A.olean").exists());
+            assert_eq!(fs::read(build.join("B.olean"))?, b"unrelated");
+            Ok(())
+        }
+
+        #[test]
+        fn changed_outputs_block_the_entire_cleanup_before_any_unlink() -> Result<()> {
+            for fault in ["overwrite", "replace", "symlink", "parent"] {
+                let tmp = tempfile::tempdir()?;
+                let root = tmp.path();
+                let build = root.join(".lake/build");
+                fs::create_dir_all(build.join("sub"))?;
+                let file = build.join("sub/z");
+                let first = build.join("a");
+                fs::write(&first, b"old")?;
+                fs::write(&file, b"old")?;
+                let mut outputs = Outputs::default();
+                outputs.capture(&lock(root)?, ["a".into(), "sub/z".into()])?;
+                match fault {
+                    "overwrite" => {
+                        fs::write(&file, b"new")?;
+                    }
+                    "replace" => {
+                        fs::rename(&file, build.join("previous"))?;
+                        fs::write(&file, b"old")?;
+                    }
+                    "symlink" => {
+                        fs::remove_file(&file)?;
+                        symlink(&first, &file)?;
+                    }
+                    _ => {
+                        fs::rename(build.join("sub"), build.join("other"))?;
+                        symlink("other", build.join("sub"))?;
+                    }
+                }
+                assert!(outputs.evict(root, 0).is_err(), "{fault}");
+                assert!(first.is_file() && file.is_file());
+            }
+            Ok(())
+        }
+    }
+}

@@ -345,6 +345,10 @@ mod native {
         Ok(())
     }
 
+    pub(crate) fn report_outputs(name: &str) -> Names {
+        member_paths(name).triplet()
+    }
+
     fn member_paths(name: &str) -> super::MemberPaths<String> {
         let archive = format!("lean-inspector/modules/{name}.zip");
         super::MemberPaths {
@@ -702,7 +706,7 @@ mod native {
             };
             // Validate every compiler path and account for its archive entry,
             // but never extract it into a Report worker's staging directory.
-            let report = (keep && combined.is_some()).then(|| member_paths(name).triplet());
+            let report = (keep && combined.is_some()).then(|| report_outputs(name));
             for file in &files {
                 let stage_file = keep && report.as_ref().is_none_or(|paths| paths.contains(file));
                 if all.insert(file.clone(), stage_file).is_some() {

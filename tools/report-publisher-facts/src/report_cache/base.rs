@@ -18,6 +18,17 @@ fn module_reads(flag: &[u8], mode: &[u8]) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (flag@ == "1".spec_bytes() &&
+        mode@ != "none".spec_bytes() && mode@ != "read".spec_bytes()),
+))]
+fn module_writes(flag: &[u8], mode: &[u8]) -> bool {
+    use crate::publication_policy::equal_bytes;
+    equal_bytes(flag, "1".as_bytes())
+        && !equal_bytes(mode, "none".as_bytes())
+        && !equal_bytes(mode, "read".as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (uploaded && valid && size > 0 && (!index || size <= 134217728)),
 ))]
 fn complete(index: bool, uploaded: bool, valid: bool, size: u64) -> bool {
@@ -119,7 +130,7 @@ fn report_volume(part: u64) -> bool {
     2 <= part && part < 10_000_000
 }
 
-#[cfg(all(test, not(verus_keep_ghost)))]
+#[cfg(not(verus_keep_ghost))]
 pub(crate) use native::Catalog;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{outstanding, Checkpoints, Publications, Reader};
@@ -320,6 +331,8 @@ mod native {
         deadline: Instant,
         codec: Option<Compression>,
         catalogs: HashMap<String, Catalog>,
+        release_ids: HashMap<String, u64>,
+        absent: HashSet<String>,
     }
 
     fn decode_catalog(mut page: Value, tag: &str, compiler: bool) -> Result<(Catalog, bool)> {
@@ -368,13 +381,33 @@ mod native {
         }
     }
 
-    fn cache_enabled(flag: &str, mode: &str) -> bool {
+    fn normalized(mode: &str) -> String {
         // Match JS trim(): BOM is whitespace, NEXT LINE is not. Both
         // recognized exclusions are ASCII. The module flag is literal.
-        let normalized = mode
-            .trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
-            .to_ascii_lowercase();
-        super::module_reads(flag.as_bytes(), normalized.as_bytes())
+        mode.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
+            .to_ascii_lowercase()
+    }
+    fn cache_enabled(flag: &str, mode: &str) -> bool {
+        super::module_reads(flag.as_bytes(), normalized(mode).as_bytes())
+    }
+
+    fn compression(deadline: Instant) -> Compression {
+        // Same method choice as @actions/cache getCompressionMethod.
+        let has_zstd = operation_budget::output_until(
+            Command::new("zstd").args(["--quiet", "--version"]),
+            deadline,
+        )
+        .is_ok_and(|o| {
+            o.stdout
+                .iter()
+                .chain(&o.stderr)
+                .any(|b| !b.is_ascii_whitespace())
+        });
+        if has_zstd {
+            Compression::Zstd
+        } else {
+            Compression::Gzip
+        }
     }
 
     impl Reader {
@@ -418,22 +451,7 @@ mod native {
                 &env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap_or_default(),
                 &env::var("ACTIONS_CACHE_MODE").unwrap_or_default(),
             ) {
-                // Same method choice as @actions/cache getCompressionMethod.
-                let has_zstd = operation_budget::output_until(
-                    Command::new("zstd").args(["--quiet", "--version"]),
-                    deadline,
-                )
-                .is_ok_and(|o| {
-                    o.stdout
-                        .iter()
-                        .chain(&o.stderr)
-                        .any(|b| !b.is_ascii_whitespace())
-                });
-                Some(if has_zstd {
-                    Compression::Zstd
-                } else {
-                    Compression::Gzip
-                })
+                Some(compression(deadline))
             } else {
                 None
             };
@@ -444,6 +462,8 @@ mod native {
                 deadline,
                 codec,
                 catalogs: HashMap::new(),
+                release_ids: HashMap::new(),
+                absent: HashSet::new(),
             })
         }
 
@@ -466,7 +486,11 @@ mod native {
         }
 
         fn store_catalog(&mut self, page: Value, tag: &str, compiler: bool) -> Result<Catalog> {
+            let id = page["id"].as_u64().filter(|n| *n > 0);
             let (assets, regular) = decode_catalog(page, tag, compiler)?;
+            if let Some(id) = id.filter(|_| regular) {
+                self.release_ids.insert(tag.into(), id);
+            }
             // A Report prerelease can be inspected, but is still changing.
             // Its next miss must consult GitHub again, even in this lane.
             if regular {
@@ -534,6 +558,95 @@ mod native {
         }
     }
 
+    use super::super::final_group::{Archive, Releases};
+
+    impl Reader {
+        fn writable(&mut self, tag: &str, page: Value) -> Result<(u64, Catalog)> {
+            let id = page["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or("missing Report Release ID")?;
+            let (assets, regular) = decode_catalog(page, tag, false)?;
+            if !regular {
+                return Err("unexpected module Release".into());
+            }
+            self.catalogs.insert(tag.into(), Rc::clone(&assets));
+            self.release_ids.insert(tag.into(), id);
+            Ok((id, assets))
+        }
+    }
+
+    impl Releases for Reader {
+        fn volume(&mut self, tag: &str, refresh: bool) -> Result<Option<(u64, Catalog)>> {
+            version_source(tag, true, true)?;
+            if !refresh {
+                if let (Some(id), Some(rows)) = (self.release_ids.get(tag), self.catalogs.get(tag))
+                {
+                    return Ok(Some((*id, Rc::clone(rows))));
+                }
+                if self.absent.contains(tag) {
+                    return Ok(None);
+                }
+            }
+            self.absent.remove(tag);
+            self.release_ids.remove(tag);
+            self.catalogs.remove(tag);
+            match self.api(&format!("releases/tags/{tag}")) {
+                Ok(v) => self.writable(tag, v).map(Some),
+                Err(e) if e.status == Some(404) => {
+                    self.absent.insert(tag.into());
+                    Ok(None)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        fn create(&mut self, tag: &str, page: Value) -> Result<(u64, Catalog)> {
+            let release = self.http.create_report_volume(&self.credential, &page)?;
+            self.absent.remove(tag);
+            self.writable(tag, release)
+        }
+        fn upload(&mut self, release: u64, name: &str, archive: &mut Archive) -> Result<Value> {
+            archive.file.rewind()?;
+            let response = self.http.upload_report(
+                &self.credential,
+                release,
+                name,
+                archive.bytes,
+                &mut archive.file,
+            )?;
+            if response["name"] == name && response["state"] == "uploaded" {
+                if let Some((tag, _)) = self.release_ids.iter().find(|(_, id)| **id == release) {
+                    if let Some(rows) = self.catalogs.get_mut(tag) {
+                        Rc::make_mut(rows).insert(name.to_owned(), response.clone());
+                    }
+                }
+            }
+            Ok(response)
+        }
+        fn cache(&self, key: &str, archive: &mut Archive) {
+            let flag = env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap_or_default();
+            let mode = normalized(&env::var("ACTIONS_CACHE_MODE").unwrap_or_default());
+            let read = super::module_reads(flag.as_bytes(), mode.as_bytes());
+            let write = super::module_writes(flag.as_bytes(), mode.as_bytes());
+            if !read && !write {
+                return;
+            }
+            let codec = self.codec.unwrap_or_else(|| compression(self.deadline));
+            if let Err(err) = sdk::save_module(
+                &self.http,
+                codec,
+                key,
+                &archive.sha,
+                archive.bytes,
+                &mut archive.file,
+                read,
+                write,
+            ) {
+                eprintln!("Actions cache put unavailable for {key}: {err}");
+            }
+        }
+    }
+
     impl Checkpoints for Reader {
         fn volumes(&self, version: &str) -> Result<Value> {
             Ok(self.api(&format!("git/matching-refs/tags/{version}-part-"))?)
@@ -541,10 +654,15 @@ mod native {
 
         fn fresh(&mut self, version: &str) -> Result<Option<Catalog>> {
             // These catalogs are mutable, even for a regular Release.
+            self.absent.remove(version);
+            self.release_ids.remove(version);
             self.catalogs.remove(version);
             match self.api(&format!("releases/tags/{version}")) {
                 Ok(page) => Ok(Some(self.store_catalog(page, version, false)?)),
-                Err(e) if e.status == Some(404) => Ok(None),
+                Err(e) if e.status == Some(404) => {
+                    self.absent.insert(version.into());
+                    Ok(None)
+                }
                 Err(e) => Err(e.into()),
             }
         }

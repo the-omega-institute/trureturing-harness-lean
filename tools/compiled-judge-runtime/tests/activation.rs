@@ -2992,6 +2992,39 @@ mod controls {
     }
 
     fn mock_report_child(name: &str, args: &[String]) {
+        if name == RUNTIME && env::var_os("FINAL_PUBLISHER").is_some() {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(args, ["report-final-lane"]);
+            assert_eq!(env::current_dir().unwrap(), host());
+            env_assert("MODULE_LANE", FINAL[4]);
+            assert!(env::var_os("TRURETURING_REPORT_WORKER_PYTHON").is_none());
+            let stage = PathBuf::from(env::var_os("TRURETURING_REPORT_WORKER_STAGE").unwrap());
+            let runtime = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(RUNTIME);
+            env_assert("TRURETURING_REPORT_WORKER_RUNTIME", &runtime);
+            assert_eq!(fs::read_link(stage.join("bash")).unwrap(), runtime);
+            let fd = env::var("TRURETURING_REPORT_INSTALL_FD")
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+            assert!(fd > 2);
+            let lock = File::open(host().join(CACHE).join("install.lock")).unwrap();
+            let meta = lock.metadata().unwrap();
+            // SAFETY: fcntl duplicates an inherited descriptor or reports failure.
+            let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+            assert!(copy >= 3);
+            use std::os::fd::FromRawFd;
+            let inherited = unsafe { File::from_raw_fd(copy) };
+            assert_eq!(inherited.metadata().unwrap().ino(), meta.ino());
+            inherited.try_lock_shared().unwrap();
+            assert!(lock.try_lock().is_err());
+            assert_eq!(io::read_to_string(io::stdin()).unwrap(), "opened plan");
+            fs::write(
+                host().join("private-stage"),
+                stage.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            process::exit(37);
+        }
         if env::var_os("NESTED_INVENTORY").is_some() {
             match name {
                 "mise" => return mock_mise(args),
@@ -3336,6 +3369,46 @@ mod controls {
     const UNBOUND: &str = "expected a bound Report publisher command";
 
     fn native_report_lanes() {
+        {
+            let f = Fixture::worker();
+            let publisher = f.bin.join(RUNTIME);
+            fs::copy(env::current_exe().unwrap(), &publisher).unwrap();
+            fs::remove_file(f.bin.join("python3")).unwrap();
+            let plan = f.host.parent().unwrap().join(FINAL[2]);
+            fs::create_dir_all(plan.parent().unwrap()).unwrap();
+            fs::write(&plan, "opened plan").unwrap();
+            let native = |tail: &[&str]| {
+                let mut cmd = f.runtime();
+                cmd.env("REPORT_CHILD", "1")
+                    .env("FINAL_PUBLISHER", "1")
+                    .env("FULL_BUILD", "1")
+                    .env("INPUT_OPERATION", "finalize-lane")
+                    .env("TRURETURING_REPORT_TARGETS", f.bin.join("targets"))
+                    .env("TRURETURING_REPORT_PUBLICATION", &publisher)
+                    .args(["report-worker", "run"])
+                    .arg(&publisher)
+                    .args(tail);
+                cmd
+            };
+            f.refuse(
+                native(FINAL).env_remove("TRURETURING_REPORT_PUBLICATION"),
+                "missing pinned final Report publisher",
+            );
+            f.refuse(
+                native(FINAL).env("TRURETURING_REPORT_PUBLICATION", f.bin.join("targets")),
+                "unbound final Report publisher",
+            );
+            f.refuse(native(FINAL).env("INPUT_OPERATION", "publish"), UNBOUND);
+            f.refuse(&mut native(WORK), UNBOUND);
+            f.refuse(&mut native(&FINAL[..4]), UNBOUND);
+            Fixture::assert_run(native(FINAL).output().unwrap(), 37, "");
+            let stage = fs::read_to_string(f.host.join("private-stage")).unwrap();
+            assert!(!Path::new(&stage).exists());
+            File::open(f.host.join(CACHE).join("install.lock"))
+                .unwrap()
+                .try_lock()
+                .unwrap();
+        }
         let f = Fixture::worker();
         let proxy = f.bin.join("dotnet");
         let reader = f.bin.join("targets");

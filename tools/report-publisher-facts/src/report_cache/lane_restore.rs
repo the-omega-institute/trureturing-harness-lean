@@ -196,22 +196,29 @@ mod native {
     }
 
     // The worker companion consumes [reports, direct inputs]. Keep the
-    // borrowed inputs tied to this checkout, never the compiler closure.
+    // direct inputs separate from the compiler closure.
     #[derive(Debug, serde::Serialize)]
-    pub(crate) struct Facets<'a>(Vec<String>, BTreeSet<&'a str>);
+    pub(crate) struct Facets(Vec<String>, BTreeSet<String>);
 
-    impl<'a> Facets<'a> {
+    impl Facets {
+        pub(crate) fn count(&self) -> usize {
+            self.0.len()
+        }
+
         pub(crate) fn pending(
             names: &[String],
             restored: &Names,
-            projection: &'a Projection,
+            projection: &Projection,
         ) -> Result<Option<Self>> {
             let missing = final_report::positions(names, restored, false);
             if missing.is_empty() {
                 return Ok(None);
             }
             let reports: Vec<_> = missing.into_iter().map(|i| names[i].clone()).collect();
-            let inputs = direct_inputs(reports.iter().map(String::as_str), projection)?;
+            let inputs = direct_inputs(reports.iter().map(String::as_str), projection)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             Ok(Some(Self(reports, inputs)))
         }
     }
@@ -262,11 +269,11 @@ mod native {
             })
         }
 
-        pub(crate) fn scope(&self, facets: &Facets<'_>) -> Result<Vec<String>> {
+        pub(crate) fn scope(&self, facets: &Facets) -> Result<Vec<String>> {
             let ids = facets
                 .1
                 .iter()
-                .copied()
+                .map(String::as_str)
                 .map(|name| {
                     self.names
                         .binary_search_by(|n| n.as_str().cmp(name))

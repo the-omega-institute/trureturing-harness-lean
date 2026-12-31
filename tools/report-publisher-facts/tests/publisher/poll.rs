@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(super) const MOCK: &str = "REPORT_POLL_TEST_FIXTURE";
+const BLOCK_STEP: &str = "REPORT_POLL_TEST_BLOCK_STEP";
 const REPO: &str = "the-omega-institute/trureturing";
 const WORKFLOW: &str = "report-release-publish.yml";
 const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -30,14 +31,19 @@ pub(super) fn mock(tool: &str, args: &[String]) {
     let index = fs::read_to_string(&log).unwrap().lines().count();
     let mut calls = fs::OpenOptions::new().append(true).open(log).unwrap();
     let input = io::read_to_string(io::stdin().lock()).unwrap();
-    writeln!(calls, "{}", json!([tool, args, input])).unwrap();
+    let call = json!([tool, args, input]);
+    writeln!(calls, "{call}").unwrap();
     assert_eq!(env::var("GH_TOKEN").unwrap(), "fixture-token");
     let replies: Vec<(Value, i32, String, String)> =
         serde_json::from_slice(&fs::read(dir.join("replies")).unwrap()).unwrap();
-    let Some((_, code, stdout, stderr)) = replies.get(index) else {
+    let Some((expected, code, stdout, stderr)) = replies.get(index) else {
         eprintln!("unexpected read (HTTP 403)");
         process::exit(1);
     };
+    if env::var(BLOCK_STEP).is_ok_and(|step| step.parse::<usize>() == Ok(index)) {
+        assert_eq!(&call, expected);
+        super::session::block_request(&dir);
+    }
     io::stdout().write_all(stdout.as_bytes()).unwrap();
     io::stdout().flush().unwrap();
     io::stderr().write_all(stderr.as_bytes()).unwrap();
@@ -88,14 +94,17 @@ fn exercise(
     input: &str,
     overrides: &[(&str, &str)],
     steps: &[Step],
+    interrupt_at: Option<usize>,
 ) -> Output {
     let temp = tempfile::tempdir_in(bin).unwrap();
     let dir = temp.path();
-    fs::write(dir.join("calls"), "").unwrap();
+    let calls = dir.join("calls");
+    fs::write(&calls, "").unwrap();
     fs::write(dir.join("replies"), serde_json::to_vec(steps).unwrap()).unwrap();
     let job_output = dir.join("job outputs");
     fs::write(&job_output, "previous=value\n").unwrap();
-    let mut child = Command::new(install.join(NAME))
+    let mut command = Command::new(install.join(NAME));
+    command
         .arg("report-poll-workers")
         .current_dir(dir)
         .env_clear()
@@ -120,24 +129,39 @@ fn exercise(
         .envs(overrides.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    let check_calls = |expected: &[Step], output: &Output| {
+        let observed: Vec<Value> = fs::read_to_string(&calls)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let expected: Vec<_> = expected.iter().map(|step| step.0.clone()).collect();
+        assert_eq!(observed, expected, "{input}: {output:?}");
+        assert_eq!(fs::read_to_string(&job_output).unwrap(), "previous=value\n");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+    };
+    if let Some(index) = interrupt_at {
+        let mut child = command.env(BLOCK_STEP, index.to_string()).spawn().unwrap();
+        command.env_remove(BLOCK_STEP);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = super::session::cancel_request(child, dir, rustix::process::Signal::TERM);
+        check_calls(&steps[..=index], &output);
+        fs::write(&calls, "").unwrap();
+    }
+    let mut child = command.spawn().unwrap();
     let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
     let output = child.wait_with_output().unwrap();
     if let Err(error) = sent {
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert!(!output.status.success());
     }
-    let calls: Vec<Value> = fs::read_to_string(dir.join("calls"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let expected: Vec<_> = steps.iter().map(|step| step.0.clone()).collect();
-    assert_eq!(calls, expected, "{input}: {output:?}");
-    assert_eq!(fs::read_to_string(job_output).unwrap(), "previous=value\n");
-    assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+    check_calls(steps, &output);
     output
 }
 
@@ -182,8 +206,9 @@ pub(super) fn check(root: &Path, install: &Path) {
     for tool in ["gh", "compiler-publication"] {
         symlink(env::current_exe().unwrap(), bin.join(tool)).unwrap();
     }
-    let run =
-        |input: &Value, steps: &[Step]| exercise(&bin, install, &input.to_string(), &[], steps);
+    let run = |input: &Value, steps: &[Step]| {
+        exercise(&bin, install, &input.to_string(), &[], steps, None)
+    };
 
     let mut foreign = worker(81, PENDING);
     foreign["actor"]["login"] = json!("other-bot");
@@ -294,10 +319,10 @@ pub(super) fn check(root: &Path, install: &Path) {
         ("SOURCE", "0123456789ABCDEF0123456789abcdef01234567"),
         ("SOURCE", "abcd"),
     ] {
-        reject(exercise(&bin, install, "null", &[(key, wrong)], &[]));
+        reject(exercise(&bin, install, "null", &[(key, wrong)], &[], None));
     }
     for input in ["", "null\nnull", "{}", "[]"] {
-        reject(exercise(&bin, install, input, &[], &[]));
+        reject(exercise(&bin, install, input, &[], &[], None));
     }
     let extra_arg = Command::new(install.join(NAME))
         .env_clear()
@@ -339,4 +364,30 @@ pub(super) fn check(root: &Path, install: &Path) {
     denied.1 = 1;
     denied.3 = "forbidden (HTTP 403)";
     reject(run(&idle, &[denied]));
+
+    let request = json!({
+        "maximum":1, "published":false, "active":[[52, [["D5.B"], FIRST]]],
+        "pending":{}, "cooldown":{}
+    });
+    let steps = [
+        listing(SINCE, json!([{"workflow_runs":[]}])),
+        detail(52, json!({"status":"queued"})),
+        compiler(json!(true)),
+    ];
+    for index in [1, 2] {
+        let recovered = exercise(
+            &bin,
+            install,
+            &request.to_string(),
+            &[],
+            &steps,
+            Some(index),
+        );
+        assert_eq!(
+            reply(recovered),
+            json!({"published":true,"active":request["active"],"pending":{},"cooldown":{},
+                   "confirmed":{},"completed":[],"free":0,"occupied":["D5.B"],"done":false}),
+            "recovery after cancellation at step {index}"
+        );
+    }
 }

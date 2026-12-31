@@ -252,6 +252,20 @@ pub(super) fn run(name: &str, args: &[&str], case: &str) {
         "actions/workflows/cache-release-publish.yml/runs?branch=dev&status=in_progress&per_page=100"
             if case != "ended" =>
         {
+            if case == "cancelled-get" {
+                use std::time::{Duration, Instant};
+
+                record("blocked-get");
+                fs::write("blocked-get.tmp", process::id().to_string()).unwrap();
+                fs::rename("blocked-get.tmp", "blocked-get.pid").unwrap();
+                // Hold the GET open through cancellation, with a backstop if the test fails.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < deadline && std::path::Path::new("blocked-get.pid").exists()
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                process::exit(1);
+            }
             json!({"workflow_runs":[row]})
         }
         "actions/workflows/cache-release-publish.yml/runs?branch=dev&status=in_progress&per_page=100"

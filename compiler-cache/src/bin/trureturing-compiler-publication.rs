@@ -38,6 +38,10 @@ mod module_promotion;
 #[path = "../assigned_units.rs"]
 mod assigned_units;
 
+#[allow(dead_code)]
+#[path = "../../../tools/compiled-judge-runtime/src/child_group.rs"]
+mod child_group;
+
 #[path = "../operation_budget.rs"]
 mod operation_budget;
 

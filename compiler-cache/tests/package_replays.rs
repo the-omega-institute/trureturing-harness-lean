@@ -3,6 +3,11 @@
 
 #[cfg(not(verus_keep_ghost))]
 #[allow(dead_code)]
+#[path = "../../tools/compiled-judge-runtime/src/child_group.rs"]
+mod child_group;
+
+#[cfg(not(verus_keep_ghost))]
+#[allow(dead_code)]
 #[path = "../src/operation_budget.rs"]
 mod operation_budget;
 
@@ -677,6 +682,76 @@ mod installed {
         );
     }
 
+    fn report_follow_get(
+        cmd: &mut Command,
+        root: &std::path::Path,
+        cancel: bool,
+    ) -> std::process::Output {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+        use std::io;
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+
+        let ready = root.join("blocked-get.pid");
+        let stdout = root.join("follow.stdout");
+        let stderr = root.join("follow.stderr");
+        // A leaked descendant must not keep the test waiting for pipe EOF.
+        let mut child = cmd
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let waited = (|| -> io::Result<_> {
+            let mut gh = None;
+            while Instant::now() < deadline {
+                if let Some(status) = child.try_wait()? {
+                    return Ok((status, gh));
+                }
+                if cancel && gh.is_none() {
+                    match fs::read_to_string(&ready) {
+                        Ok(raw) => {
+                            let pid = Pid::from_raw(raw.parse().map_err(io::Error::other)?)
+                                .ok_or_else(|| io::Error::other("invalid mock gh PID"))?;
+                            test_kill_process(pid)?;
+                            // Signal only the publication process while its GET is blocked.
+                            kill_process(Pid::from_child(&child), Signal::TERM)?;
+                            gh = Some(pid);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "follow-compiler-plan did not exit",
+            ))
+        })();
+        if waited.is_err() {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+        let (status, gh) = waited.unwrap();
+        if cancel {
+            let gh = gh.expect("follow-compiler-plan exited before the blocked GET");
+            assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+            assert_eq!(
+                test_kill_process(gh),
+                Err(Errno::SRCH),
+                "mock gh was not reaped"
+            );
+            fs::remove_file(ready).unwrap();
+        }
+        std::process::Output {
+            status,
+            stdout: fs::read(stdout).unwrap(),
+            stderr: fs::read(stderr).unwrap(),
+        }
+    }
+
     #[test]
     #[ignore = "requires the installed compiler and staged replay commands"]
     fn report_follow() {
@@ -732,7 +807,11 @@ mod installed {
                 if case == "split-reader" {
                     cmd.env("TRURETURING_REPORT_PLAN", root.join("bin/gh"));
                 }
-                cmd.output().unwrap()
+                match case {
+                    "cancelled-get" => report_follow_get(&mut cmd, root, true),
+                    "recovery" => report_follow_get(&mut cmd, root, false),
+                    _ => cmd.output().unwrap(),
+                }
             } else {
                 // The coordinator must regain control even before publication.
                 cmd.args(["compiler-published", &source]);
@@ -743,7 +822,9 @@ mod installed {
             if let Ok(error) = fs::read_to_string(root.join("unexpected")) {
                 panic!("{case}: {reads}: {error}");
             }
-            assert!(out.status.code().is_some(), "{case}: {out:?}");
+            if case != "cancelled-get" {
+                assert!(out.status.code().is_some(), "{case}: {out:?}");
+            }
             assert_eq!(
                 out.status.success(),
                 expected.is_some(),
@@ -755,6 +836,8 @@ mod installed {
                     expected,
                     "{case}: {reads}"
                 );
+            } else if case == "cancelled-get" {
+                assert!(out.stdout.is_empty(), "{case}: {out:?}");
             } else {
                 assert!(
                     out.stdout.is_empty() && !out.stderr.is_empty(),
@@ -795,6 +878,7 @@ mod installed {
                 "source",
                 "latest-error",
                 "refused",
+                "blocked-get",
             ] {
                 assert_eq!(
                     count(event),
@@ -908,6 +992,7 @@ mod installed {
         }
         let accepted = [&checked[..], &["active"]].concat();
         run("reader-failed", Some(&first), None, &accepted);
+        run("cancelled-get", Some(&first), None, &["blocked-get"]);
         run(
             "recovery",
             Some(&first),

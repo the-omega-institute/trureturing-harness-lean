@@ -20,6 +20,7 @@ use std::{
 pub(super) const MOCK: &str = "REPORT_SESSION_TEST_FIXTURE";
 const RATE_LIMIT: &str = "REPORT_SESSION_TEST_RATE_LIMIT";
 const BLOCK_QUOTA: &str = "REPORT_SESSION_TEST_BLOCK_QUOTA";
+const BLOCK_FOLLOW: &str = "REPORT_SESSION_TEST_BLOCK_FOLLOW";
 const FIXTURE_POLL: Duration = Duration::from_millis(10);
 const COMMAND: &str = "report-compiler-session";
 const REPO: &str = "the-omega-institute/trureturing";
@@ -102,6 +103,9 @@ pub(super) fn mock(tool: &str, args: &[String]) {
                 std::process::exit(1);
             }
             fs::write(dir.join("request"), request).unwrap();
+            if let Some(probe) = env::var_os(BLOCK_FOLLOW) {
+                block_request(Path::new(&probe));
+            }
             fs::read_to_string(dir.join("reply")).unwrap()
         }
         ("gh", "api") => {
@@ -119,9 +123,7 @@ pub(super) fn mock(tool: &str, args: &[String]) {
                 wait_for("missing quota helper", || {
                     probe.join("ready").exists().then_some(())
                 });
-                let ready = probe.join("pid");
-                fs::write(probe.join("pid.tmp"), std::process::id().to_string()).unwrap();
-                fs::rename(probe.join("pid.tmp"), &ready).unwrap();
+                record_pid(&probe);
                 // A successful leader deliberately leaves its helper to the publisher.
                 if !probe.join("complete").exists() {
                     helper.wait().unwrap();
@@ -214,6 +216,53 @@ fn wait_for<T>(timeout: &str, mut observe: impl FnMut() -> Option<T>) -> T {
         thread::sleep(FIXTURE_POLL);
     }
     panic!("{timeout}");
+}
+
+fn record_pid(dir: &Path) {
+    fs::write(dir.join("pid.tmp"), std::process::id().to_string()).unwrap();
+    fs::rename(dir.join("pid.tmp"), dir.join("pid")).unwrap();
+}
+
+// Hold the command at the first request until the parent stops the group.
+// Bound the wait even if the publisher fails to clean up on regression.
+pub(super) fn block_request(dir: &Path) -> ! {
+    record_pid(dir);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while dir.exists() && Instant::now() < deadline {
+        thread::sleep(FIXTURE_POLL);
+    }
+    std::process::exit(1);
+}
+
+pub(super) fn cancel_request(mut child: Child, dir: &Path, signal: Signal) -> Output {
+    let ready = dir.join("pid");
+    {
+        let guard = ReapPublisher(&mut child);
+        let publisher = &mut *guard.0;
+        let request = wait_for("request did not start", || {
+            assert_eq!(
+                publisher.try_wait().unwrap(),
+                None,
+                "publisher exited before request"
+            );
+            match fs::read_to_string(&ready) {
+                Ok(pid) => Some(Pid::from_raw(pid.parse().unwrap()).unwrap()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => panic!("could not read request pid: {error}"),
+            }
+        });
+        assert_eq!(test_kill_process_group(request), Ok(()));
+        kill_process(Pid::from_child(publisher), signal).unwrap();
+        let status = wait_for("publisher did not stop during request", || {
+            publisher.try_wait().unwrap()
+        });
+        assert_eq!(status.signal(), Some(signal.as_raw()), "{status:?}");
+        assert_eq!(test_kill_process(request), Err(Errno::SRCH));
+    }
+    fs::remove_file(ready).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.stdout.is_empty(), "{output:?}");
+    output
 }
 
 fn stopped_helper(probe: &Path) {
@@ -377,6 +426,22 @@ pub(super) fn installed(install: &Path) {
     }
     assert_eq!(fs::read_dir(staged.parent().unwrap()).unwrap().count(), 1);
 
+    {
+        prepare(&accepted);
+        let probe = tempfile::tempdir_in(&dir).unwrap();
+        let mut child = command()
+            .env("PARENT_RUN", "71")
+            .env(BLOCK_FOLLOW, probe.path())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"null\n").unwrap();
+        cancel_request(child, probe.path(), Signal::TERM);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), FOLLOW);
+        assert_eq!(request(), json!({"preferred_run":71,"session":null}));
+        assert_eq!(fs::read(&staged).unwrap(), b"previous plan\n");
+    }
+
+    // Retry the interrupted follow against the same staged plan.
     prepare(&accepted);
     let mut child = command().env("PARENT_RUN", "71").spawn().unwrap();
     let mut input = child.stdin.take().unwrap();
@@ -422,45 +487,15 @@ pub(super) fn installed(install: &Path) {
     for signal in [Signal::TERM, Signal::INT] {
         prepare(&accepted);
         let probe = tempfile::tempdir_in(&dir).unwrap();
-        let ready = probe.path().join("pid");
         let mut child = command()
             .env("PARENT_RUN", "71")
             .env(RATE_LIMIT, "1")
             .env(BLOCK_QUOTA, probe.path())
             .spawn()
             .unwrap();
-        {
-            let guard = ReapPublisher(&mut child);
-            let publisher = &mut *guard.0;
-            publisher
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(b"null\n")
-                .unwrap();
-            let quota = wait_for("quota mock did not start", || {
-                assert_eq!(
-                    publisher.try_wait().unwrap(),
-                    None,
-                    "publisher exited before quota"
-                );
-                match fs::read_to_string(&ready) {
-                    Ok(pid) => Some(Pid::from_raw(pid.parse().unwrap()).unwrap()),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                    Err(error) => panic!("could not read quota pid: {error}"),
-                }
-            });
-            assert_eq!(test_kill_process_group(quota), Ok(()));
-            kill_process(Pid::from_child(publisher), signal).unwrap();
-            let status = wait_for("publisher did not stop during quota probe", || {
-                publisher.try_wait().unwrap()
-            });
-            assert_eq!(status.signal(), Some(signal.as_raw()), "{status:?}");
-            assert_eq!(test_kill_process(quota), Err(Errno::SRCH));
-            stopped_helper(probe.path());
-        }
-        let output = child.wait_with_output().unwrap();
-        assert!(output.stdout.is_empty(), "{output:?}");
+        child.stdin.take().unwrap().write_all(b"null\n").unwrap();
+        cancel_request(child, probe.path(), signal);
+        stopped_helper(probe.path());
         assert_eq!(
             fs::read_to_string(&calls).unwrap(),
             format!("{FOLLOW}{QUOTA}")

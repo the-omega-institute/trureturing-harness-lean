@@ -156,23 +156,6 @@ impl Installation {
     }
 }
 
-// A checkpoint after the last journaled link is the commit decision.
-// Previously masked or ignored signals belong to the caller.
-struct InstallSignal {
-    blocked: bool,
-    ignored: bool,
-    pending: bool,
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == ((!interrupt.pending || interrupt.blocked || interrupt.ignored)
-        && (!terminate.pending || terminate.blocked || terminate.ignored)),
-))]
-fn install_allowed(interrupt: InstallSignal, terminate: InstallSignal) -> bool {
-    !(interrupt.pending && !interrupt.blocked && !interrupt.ignored
-        || terminate.pending && !terminate.blocked && !terminate.ignored)
-}
-
 // The path formatter supplies four distinct names. Manifest order is free,
 // but a repeated path must never replace one of the required files.
 struct MemberPaths<K> {
@@ -271,11 +254,13 @@ impl<K: Ord> MemberPaths<K> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(crate) use crate::child_group::InterruptMask as InstallMask;
+#[cfg(not(verus_keep_ghost))]
 pub(crate) use native::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{LocalFile, Names};
+    use super::{InstallMask, LocalFile, Names};
     use crate::{inputs, policy};
     use flate2::read::GzDecoder;
     use serde_json::{json, Value};
@@ -462,85 +447,6 @@ mod native {
             if live[..n] != staged[..n] {
                 return Ok(false);
             }
-        }
-    }
-
-    // Both archive readers are single-threaded. Defer delivery on this thread
-    // through mkdir/link, journal updates and any rollback. Never consume a signal.
-    pub(crate) struct InstallMask(libc::sigset_t);
-
-    impl InstallMask {
-        pub(crate) fn block() -> io::Result<Self> {
-            // SAFETY: initialized sets, valid POSIX signals, separate old mask.
-            unsafe {
-                let mut set = std::mem::zeroed();
-                let mut old = std::mem::zeroed();
-                if libc::sigemptyset(&mut set) != 0
-                    || libc::sigaddset(&mut set, libc::SIGINT) != 0
-                    || libc::sigaddset(&mut set, libc::SIGTERM) != 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                let code = libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
-                if code != 0 {
-                    return Err(io::Error::from_raw_os_error(code));
-                }
-                Ok(Self(old))
-            }
-        }
-
-        pub(crate) fn restore_in_child(&self, command: &mut std::process::Command) {
-            use std::os::unix::process::CommandExt;
-            let previous = self.0;
-            // SAFETY: the child restores its inherited signal mask with
-            // an async-signal-safe call, without touching the parent.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
-
-        pub(crate) fn check(&self) -> io::Result<()> {
-            // SAFETY: query only. A blocked, ignored signal may still be pending.
-            let allowed = unsafe {
-                let mut pending = std::mem::zeroed();
-                if libc::sigpending(&mut pending) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let state = |signal| -> io::Result<super::InstallSignal> {
-                    let blocked = libc::sigismember(&self.0, signal) != 0;
-                    let pending = libc::sigismember(&pending, signal) != 0;
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    if pending && libc::sigaction(signal, std::ptr::null(), &mut action) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(super::InstallSignal {
-                        blocked,
-                        ignored: action.sa_sigaction == libc::SIG_IGN,
-                        pending,
-                    })
-                };
-                super::install_allowed(state(libc::SIGINT)?, state(libc::SIGTERM)?)
-            };
-            if allowed {
-                Ok(())
-            } else {
-                Err(io::ErrorKind::Interrupted.into())
-            }
-        }
-    }
-
-    impl Drop for InstallMask {
-        fn drop(&mut self) {
-            // SAFETY: restore on the installing thread, after commit or rollback.
-            // Do not let a long-lived reader acknowledge with a broken mask.
-            let code =
-                unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
-            assert_eq!(code, 0, "could not restore report installer signal mask");
         }
     }
 

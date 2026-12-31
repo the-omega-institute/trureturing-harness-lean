@@ -247,7 +247,9 @@ mod native {
                         env::var_os("TRURETURING_REPORT_COMPILER")
                             .ok_or("missing TRURETURING_REPORT_COMPILER")?,
                     );
-                    compiler_published(&compiler, &source, Command::output)
+                    compiler_published(&compiler, &source, |command| {
+                        crate::operation_budget::compiler_output(command, &[])
+                    })
                 },
                 monotonic_ns,
             )?,

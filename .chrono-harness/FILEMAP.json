@@ -1709,6 +1709,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/child_group.rs"
         }
       ],
       "verification": {
@@ -3727,6 +3731,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/child.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-cache.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "compile",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         }
       ],
       "verification": {
@@ -3743,6 +3759,10 @@
           {
             "path": "tools/report-publisher-facts/src/main.rs",
             "operation": "verify.report-publisher-facts-policy"
+          },
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
           }
         ]
       }
@@ -10741,6 +10761,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/child_group.rs"
         }
       ],
       "verification": {
@@ -11552,6 +11576,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/tests/fixtures/layer_replay.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/compiled-judge-runtime/src/child_group.rs"
         }
       ],
       "verification": {
@@ -13563,6 +13591,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_submit.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
         }
       ],
       "verification": {
@@ -13616,6 +13648,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/assignment.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
         }
       ],
       "verification": {
@@ -13721,11 +13757,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/report_shard.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/child.rs"
+          "to": "file:compiler-cache/src/operation_budget.rs"
         },
         {
           "kind": "runtime-input",
@@ -14192,6 +14224,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/tests/publisher.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/tests/publisher/session.rs"
         }
       ],
       "verification": {
@@ -14352,6 +14388,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/tests/publisher.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/tests/publisher/session.rs"
         }
       ],
       "verification": {

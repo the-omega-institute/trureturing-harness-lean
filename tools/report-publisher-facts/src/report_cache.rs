@@ -32,7 +32,7 @@ pub(crate) use inventory::run as inventory;
 mod read;
 mod receipt;
 mod release;
-mod request;
+pub(crate) mod request;
 mod sdk;
 #[cfg(any(test, verus_keep_ghost))]
 mod service_tests;

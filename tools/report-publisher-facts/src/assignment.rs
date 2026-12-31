@@ -6,7 +6,7 @@ use crate::{inspector_rows::equal_bytes, policy::report_hex};
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn source_sha(sha: Seq<u8>) -> bool {
+    pub(crate) open spec fn source_sha(sha: Seq<u8>) -> bool {
         sha.len() == 40 && forall|i: int| 0 <= i < sha.len() ==>
             (48 <= #[trigger] sha[i] <= 57 || 97 <= sha[i] <= 102)
     }
@@ -20,7 +20,7 @@ verus! {
             None => !counts,
         })),
 ))]
-fn valid_request(
+pub(crate) fn valid_request(
     phase: &[u8],
     attempt: u64,
     batch: u64,
@@ -146,7 +146,7 @@ pub(crate) fn sample_label(name: &str) -> Option<(u64, &str, [u64; 4])> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn write_name(
+pub(crate) fn write_name(
     input: impl std::io::Read,
     mut output: impl std::io::Write,
 ) -> Result<(), Box<dyn std::error::Error>> {

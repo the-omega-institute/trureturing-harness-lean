@@ -11,6 +11,9 @@ mod cache;
 mod catalog;
 #[path = "../../../compiler-cache/src/catalog_rate.rs"]
 mod catalog_rate;
+#[allow(dead_code)]
+#[path = "../../../compiler-cache/src/catalog_transport.rs"]
+mod catalog_transport;
 #[path = "../../compiled-judge-runtime/src/lake/guard.rs"]
 mod checkout_guard;
 mod child;
@@ -20,6 +23,9 @@ mod child_group;
 mod compiler_install;
 #[path = "../../../compiler-cache/src/compiler_paths.rs"]
 mod compiler_paths;
+#[allow(dead_code)]
+#[path = "../../../compiler-cache/src/compiler_transport.rs"]
+mod compiler_transport;
 #[path = "../../compiled-judge-runtime/src/composition.rs"]
 mod composition;
 mod deployment;
@@ -29,6 +35,7 @@ mod dispatch_read;
 mod final_report;
 #[path = "../../compiled-judge-runtime/src/frontier.rs"]
 mod frontier;
+mod handoff;
 #[path = "../../compiled-judge-runtime/src/inputs.rs"]
 mod inputs;
 #[path = "../../compiled-judge-runtime/src/inspector_directory.rs"]
@@ -44,6 +51,11 @@ mod interface_binding;
 #[path = "../../compiled-judge-runtime/src/lane_distribution.rs"]
 mod lane_distribution;
 mod observation;
+#[allow(dead_code, unused_imports)]
+#[path = "../../../compiler-cache/src/observer_io.rs"]
+mod observer_io;
+mod report_submit;
+mod stage;
 // The compiler also uses the subprocess helpers in this shared budget module.
 #[allow(dead_code)]
 #[path = "../../../compiler-cache/src/operation_budget.rs"]
@@ -119,6 +131,7 @@ fn main() -> std::process::ExitCode {
             b"report-compiler-inventory",
             Entry::Run(report_cache::inventory),
         ),
+        (b"report-dispatch-batch", Entry::Run(handoff::run)),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),

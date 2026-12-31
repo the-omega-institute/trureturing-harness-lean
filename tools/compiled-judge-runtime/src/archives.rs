@@ -282,7 +282,7 @@ fn wave_lane(count: usize, all_available: bool, owners_unique: bool) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid <==> (count <= 256 && all_nonempty),
 ))]
-fn progress_layout(count: usize, all_nonempty: bool) -> bool {
+pub(crate) fn progress_layout(count: usize, all_nonempty: bool) -> bool {
     count <= 256 && all_nonempty
 }
 
@@ -920,7 +920,7 @@ mod native {
         })
     }
 
-    fn owner_lanes(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn owner_lanes(request: Value) -> Result<Value, Box<dyn Error>> {
         let (workers, groups): (usize, BTreeMap<String, u64>) = serde_json::from_value(request)?;
         let weights = groups
             .into_iter()
@@ -931,7 +931,7 @@ mod native {
         )?))
     }
 
-    fn progress_lanes(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn progress_lanes(request: Value) -> Result<Value, Box<dyn Error>> {
         let (known, lanes): (BTreeSet<String>, Vec<Vec<String>>) = serde_json::from_value(request)?;
         if !super::progress_layout(lanes.len(), lanes.iter().all(|lane| !lane.is_empty())) {
             return Ok(json!("layout"));

@@ -152,12 +152,31 @@ hash these originals, including C# sources and scripts. Preparation copies
 them as data and checks the entire plan for conflicts before installation.
 The eight-file Actions package alone cannot supply these inputs.
 
-With the paired worker and companion on a checkout without a tools pin,
-the publisher runs `report_progress.py` for `publish` (`work`) and
-`finalize-lane` (`cache-final-lane`). These exact calls require
-`FULL_BUILD=1` and an absolute executable `TRURETURING_REPORT_TARGETS`
-as selected by the protected publisher. Unbound calls fail before the
-driver starts. The private `dotnet` shim
+The paired worker and companion require a checkout without a tools pin,
+`FULL_BUILD=1` and an absolute executable `TRURETURING_REPORT_TARGETS`.
+The current host selects `report_progress.py` for `publish` (`work`) and
+`finalize-lane` (`cache-final-lane`).
+
+For native final publication, the protected caller sets
+`INPUT_OPERATION=finalize-lane` and supplies the absolute path to the
+pinned publisher in `TRURETURING_REPORT_PUBLICATION`. Pass that executable
+as the script operand to the full worker selected by
+`TRURETURING_REPORT_WORKER_RUNTIME`.
+
+```sh
+"$TRURETURING_REPORT_WORKER_RUNTIME" --host-root "$GITHUB_WORKSPACE" report-worker run \
+  "$TRURETURING_REPORT_PUBLICATION" cache-final-lane \
+  --plan "$RUNNER_TEMP/module-plan.json" --lane "$MODULE_LANE"
+```
+
+The worker checks that the executable resolves to the selected publisher,
+opens the plan and passes it on stdin to `report-final-lane` with the lane
+and installation guard. A failed native invocation stops the worker.
+Only the publisher prepares the lane, repairs prerequisites and resumes
+from confirmed groups. Keep the [read protocol](../report-publisher-facts/README.md)
+separate from publication.
+
+Unbound calls fail before the driver starts. The private `dotnet` shim
 rejects all calls with exit 1 and never forwards to a system .NET host.
 Package checks still require the managed reader files.
 

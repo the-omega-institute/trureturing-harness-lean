@@ -20,11 +20,14 @@ const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
 const PROFILE: &str = "report-workflow/Meta/publisher-dispatch";
 const UPLOADER: &str = "report-workflow-uploader/dist/upload/index.js";
 const PLAN: &str = "report-plan.json";
+const POSTS: &str = "posts.cfg";
 const JOB_OUTPUT: &str = "job outputs";
 const ACCEPTED: &str = "HTTP/2 200 OK\r\n\r\n";
 const REJECTED: &str = "HTTP/2 422 Unprocessable Entity\r\n\r\n";
 const LOST: &str = "HTTP/2 502 Bad Gateway\r\n\r\n{\"workflow_run_id\":";
 const BACKLOG_TITLE: &str = "Report worker 700/2 backlog/1/0";
+const PENDING_TITLE: &str = "Report worker 700/2 current/6/0";
+const RETRY_POSTS: &[Post] = &[Post::Lost, Post::Accepted(92)];
 
 // The extra fields and deliberately unordered keys must survive staging.
 const EXECUTION: &str = r#"{"parent":{"run":42,"attempt":6},"layout":{"source":"0123456789abcdef0123456789abcdef01234567"},"observation":[7,4,11,3],"lanes":[{"modules":["D5.B","D5.A"],"inputs":{"z":null,"a":"é 🦉\u007f"}},{"modules":["D5.C"]}],"extra":{"z":false,"a":true}}"#;
@@ -35,7 +38,7 @@ const PLAN_BYTES: &str = concat!(
 const SECOND_LANE: &str = r#",{"modules":["D5.C"]}"#;
 const FIRST_MODULES: &[&str] = &["D5.B", "D5.A"];
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Post {
     Accepted(u64),
     Rejected,
@@ -56,13 +59,24 @@ fn dispatch_endpoint(suffix: &str) -> String {
     format!("repos/{REPO}/actions/workflows/{WORKFLOW}/{suffix}")
 }
 
-fn listing() -> Value {
+fn listing(retried_upload: bool) -> Value {
     let row = |id, title, actor, repository| {
         json!({
             "id": id, "display_title": title, "status": "queued", "conclusion": null,
             "actor": {"login": actor}, "head_repository": {"full_name": repository},
         })
     };
+    if retried_upload {
+        return json!([
+            {"workflow_runs": [
+                row(801, "Report worker 700/2 current/5/0", "github-actions[bot]", REPO),
+                row(802, "Report worker 700/2 current/6/1", "github-actions[bot]", REPO),
+            ]},
+            {"workflow_runs": [
+                row(803, "Report worker 700/3 current/6/0", "github-actions[bot]", REPO),
+            ]},
+        ]);
+    }
     json!([
         {"workflow_runs": [
             row(801, BACKLOG_TITLE, "someone", REPO),
@@ -76,14 +90,28 @@ fn listing() -> Value {
     ])
 }
 
+fn recorded_calls(dir: &Path) -> Vec<Value> {
+    fs::read_to_string(dir.join("calls"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 pub(super) fn mock(tool: &str, args: &[String]) {
     let dir = PathBuf::from(env::var_os(MOCK).unwrap());
-    let log = dir.join("calls");
-    let mut calls = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    let mut calls = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("calls"))
+        .unwrap();
+    let posts: Vec<Post> = serde_json::from_slice(&fs::read(dir.join(POSTS)).unwrap()).unwrap();
+    let retried_upload = posts.as_slice() == RETRY_POSTS;
     let mut record = |details: Value| writeln!(calls, "{}", json!([tool, args, details])).unwrap();
     let var = |key| env::var(key).ok();
     match tool {
         "node" => {
+            let failed =
+                retried_upload && !recorded_calls(&dir).iter().any(|call| call[0] == "node");
             let path = PathBuf::from(env::var_os("INPUT_PATH").unwrap());
             record(json!({
                 "name": var("INPUT_NAME"), "path": path,
@@ -101,12 +129,18 @@ pub(super) fn mock(tool: &str, args: &[String]) {
                 .starts_with(&dir));
             assert!(!output.starts_with(path));
             assert_ne!(output, dir.join(JOB_OUTPUT));
+            assert!(fs::read(&output).unwrap().is_empty());
+            let id = if failed { 999 } else { 123 };
             fs::write(
                 output,
-                "artifact-id<<fixture_delimiter\n123\nfixture_delimiter\n",
+                format!("artifact-id<<fixture_delimiter\n{id}\nfixture_delimiter\n"),
             )
             .unwrap();
             println!("upload action output");
+            io::stdout().flush().unwrap();
+            if failed {
+                process::exit(1);
+            }
         }
         "mise" => {
             record(json!({
@@ -120,16 +154,12 @@ pub(super) fn mock(tool: &str, args: &[String]) {
             let mut input = String::new();
             io::stdin().lock().read_to_string(&mut input).unwrap();
             let post = args.get(4).is_some_and(|arg| arg == "POST");
-            let exchange = fs::read_to_string(&log)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            let exchange = recorded_calls(&dir)
+                .iter()
                 .filter(|call| call[0] == "gh" && (call[1][4] == "POST") == post)
                 .count();
             let payload = serde_json::from_str::<Value>(&input).unwrap_or(json!(input));
             record(json!({"token": var("GH_TOKEN"), "payload": payload}));
-            let posts: Vec<Post> =
-                serde_json::from_slice(&fs::read(dir.join("posts")).unwrap()).unwrap();
             if post {
                 let reply = posts.get(exchange).copied().unwrap_or(Post::Rejected);
                 let (code, stdout, stderr) = reply.response();
@@ -138,12 +168,17 @@ pub(super) fn mock(tool: &str, args: &[String]) {
                 eprint!("{stderr}");
                 process::exit(code);
             }
-            if exchange != 0 || !matches!(posts.as_slice(), [Post::Lost]) {
+            let reads = match posts.as_slice() {
+                _ if retried_upload => 5,
+                [Post::Lost] => 1,
+                _ => 0,
+            };
+            if exchange >= reads {
                 // End an unexpected reconciliation promptly, even on a regression.
                 eprintln!("gh: unexpected fixture GET (HTTP 403)");
                 process::exit(1);
             }
-            println!("{}", listing());
+            println!("{}", listing(retried_upload));
         }
         "chrono-ci" => {
             let observed: Value = serde_json::from_reader(io::stdin().lock()).unwrap();
@@ -191,7 +226,7 @@ fn exercise(
     fs::create_dir_all(action.parent().unwrap()).unwrap();
     fs::write(&action, "").unwrap();
     fs::write(dir.join("calls"), "").unwrap();
-    fs::write(dir.join("posts"), serde_json::to_vec(posts).unwrap()).unwrap();
+    fs::write(dir.join(POSTS), serde_json::to_vec(posts).unwrap()).unwrap();
     let job_output = dir.join(JOB_OUTPUT);
     fs::write(&job_output, "previous=value\n").unwrap();
     let mut stdin = tempfile::tempfile_in(&scratch).unwrap();
@@ -226,11 +261,7 @@ fn exercise(
         .output()
         .unwrap();
     assert_eq!(fs::read_to_string(job_output).unwrap(), "previous=value\n");
-    let calls = fs::read_to_string(dir.join("calls"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let calls = recorded_calls(&dir);
     let file = runner.join("report-progress").join(PLAN);
     let plan = file
         .try_exists()
@@ -283,44 +314,58 @@ impl Run {
         );
     }
 
-    fn succeeded(&self, batch: u64, assignments: &[(u64, &[&str])]) {
+    fn succeeded(
+        &self,
+        batch: u64,
+        assignments: &[(u64, &[&str])],
+        pending: Option<(&str, &[&str])>,
+    ) {
         assert!(self.output.status.success(), "{:?}", self.output);
         let line = self.output.stdout.strip_suffix(b"\n").unwrap();
         assert!(!line.iter().any(|&byte| matches!(byte, b'\n' | b'\r')));
         let reply: Value = serde_json::from_slice(line).unwrap();
+        let start = reply["active"][0][1][1].as_str().unwrap();
+        timestamp(start);
         let expected: Vec<_> = assignments
             .iter()
-            .zip(reply["active"].as_array().unwrap())
-            .map(|((id, modules), row)| {
-                let start = row[1][1].as_str().unwrap();
-                timestamp(start);
-                json!([id, [modules, start]])
-            })
+            .map(|(id, modules)| json!([id, [modules, start]]))
             .collect();
-        assert_eq!(expected.len(), assignments.len());
+        let pending = match pending {
+            Some((title, modules)) => json!({(title): [modules, start]}),
+            None => json!({}),
+        };
         assert_eq!(
             reply,
-            json!({"batch": batch, "active": expected, "pending": {}})
+            json!({"batch": batch, "active": expected, "pending": pending})
         );
     }
 
-    fn dispatched(mut self, phase: &str, batch: u64, plan: &str, posts: &[Post]) {
+    fn dispatched(
+        mut self,
+        phase: &str,
+        batches: &[u64],
+        plan: &str,
+        posts: &[Post],
+        polls: usize,
+    ) {
         assert_eq!(self.plan.as_deref(), Some(plan), "{:?}", self.dir);
+        let batch = batches.last().unwrap();
         let profile = self.dir.join(PROFILE);
-        let mut expected = vec![
-            json!(["node", [self.dir.join("workspace").join(UPLOADER)], {
+        let mut expected = Vec::new();
+        for batch in batches {
+            expected.push(json!(["node", [self.dir.join("workspace").join(UPLOADER)], {
                 "name": format!("report-work-{phase}-2-{batch}-source-{SOURCE}-ready-7-cached-4-modules-11-shards-3"),
                 "path": self.dir.join("runner temp/report-progress"),
                 "missing": "error", "days": "1", "compression": "3",
                 "overwrite": "false", "hidden": "false", "plan": plan,
-            }]),
-            json!(["mise", [
-                "-q", "-C", profile, "exec", "http:chrono-ci-dispatch", "--", "/usr/bin/which", "chrono-ci",
-            ], {
-                "config": "mise.toml", "ceiling": profile.parent().unwrap(),
-                "trusted": profile.join("mise.toml"),
-            }]),
-        ];
+            }]));
+        }
+        expected.push(json!(["mise", [
+            "-q", "-C", profile, "exec", "http:chrono-ci-dispatch", "--", "/usr/bin/which", "chrono-ci",
+        ], {
+            "config": "mise.toml", "ceiling": profile.parent().unwrap(),
+            "trusted": profile.join("mise.toml"),
+        }]));
         for (lane, post) in posts.iter().enumerate() {
             expected.push(json!(["gh", [
                 "api", "--allow-escape-sequences", "--include", "--method", "POST", "--input", "-",
@@ -347,9 +392,10 @@ impl Run {
                 );
                 let endpoint = self.calls[expected.len()][1][4].as_str().unwrap();
                 timestamp(endpoint.strip_prefix(&prefix).unwrap());
-                expected.push(json!(["gh", [
+                let read = json!(["gh", [
                     "api", "--allow-escape-sequences", "--paginate", "--slurp", endpoint,
-                ], {"token": "fixture-token", "payload": ""}]));
+                ], {"token": "fixture-token", "payload": ""}]);
+                expected.extend(std::iter::repeat_n(read, polls));
             }
         }
         assert_eq!(self.calls, expected, "{:?}", self.dir);
@@ -407,8 +453,8 @@ pub(super) fn check(root: &Path, install: &Path) {
 
     let posts = [Post::Accepted(91), Post::Accepted(92)];
     let accepted = run("accepted", &[], &input, &posts);
-    accepted.succeeded(5, &[(91, FIRST_MODULES), (92, &["D5.C"])]);
-    accepted.dispatched("current", 5, PLAN_BYTES, &posts);
+    accepted.succeeded(5, &[(91, FIRST_MODULES), (92, &["D5.C"])], None);
+    accepted.dispatched("current", &[5], PLAN_BYTES, &posts, 0);
 
     for (name, posts) in [
         ("active-id", &[Post::Accepted(90)][..]),
@@ -417,13 +463,18 @@ pub(super) fn check(root: &Path, install: &Path) {
     ] {
         let failed = run(name, &[], &input, posts);
         failed.failed();
-        failed.dispatched("current", 5, PLAN_BYTES, posts);
+        failed.dispatched("current", &[5], PLAN_BYTES, posts, 0);
     }
 
     let first_lane = request(0, &EXECUTION.replace(SECOND_LANE, ""));
     let first_plan = PLAN_BYTES.replace(SECOND_LANE, "");
     let posts = [Post::Lost];
     let reconciled = run("lost", &[("PHASE", "backlog")], &first_lane, &posts);
-    reconciled.succeeded(1, &[(93, FIRST_MODULES)]);
-    reconciled.dispatched("backlog", 1, &first_plan, &posts);
+    reconciled.succeeded(1, &[(93, FIRST_MODULES)], None);
+    reconciled.dispatched("backlog", &[1], &first_plan, &posts, 1);
+
+    // Run the full upload and reconciliation backoffs together once.
+    let retried = run("upload-retry-and-pending", &[], &input, RETRY_POSTS);
+    retried.succeeded(6, &[(92, &["D5.C"])], Some((PENDING_TITLE, FIRST_MODULES)));
+    retried.dispatched("current", &[5, 6], PLAN_BYTES, RETRY_POSTS, 5);
 }

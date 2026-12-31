@@ -83,7 +83,7 @@ mod native {
     use std::error::Error;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdout, Command, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -139,7 +139,7 @@ mod native {
     }
 
     pub fn read(reader: &mut Option<Reader>, request: Value) -> Result<Value> {
-        let (root, stage, live, expected, local, mut invalid): (
+        let (root, stage, live, expected, local, invalid): (
             PathBuf,
             PathBuf,
             PathBuf,
@@ -147,27 +147,43 @@ mod native {
             Vec<String>,
             Names,
         ) = serde_json::from_value(request)?;
+        let hashes: Vec<_> = expected.into_iter().collect();
+        Ok(json!(read_ordered(
+            reader, root, &stage, &live, &hashes, local, invalid
+        )?))
+    }
+
+    pub(crate) fn read_ordered(
+        reader: &mut Option<Reader>,
+        root: PathBuf,
+        stage: &Path,
+        live: &Path,
+        expected: &[(String, String)],
+        local: Vec<String>,
+        mut invalid: Names,
+    ) -> Result<Names> {
         if !root.is_absolute()
             || !stage.is_absolute()
             || !live.is_absolute()
             || !expected
-                .keys()
+                .iter()
+                .map(|(name, _)| name)
                 .chain(&local)
                 .all(|name| inputs::report_name(name))
         {
             return Err("invalid report hash request".into());
         }
         if expected.is_empty() && local.is_empty() {
-            return Ok(json!(invalid));
+            return Ok(invalid);
         }
-        let paths = |dir: &PathBuf, name: &str, suffix: &str| {
+        let paths = |dir: &Path, name: &str, suffix: &str| {
             dir.join("lean-inspector/modules")
                 .join(format!("{name}.zip{suffix}"))
         };
         let request = json!({
-            "files": expected.keys().map(|n|paths(&stage,n,"")).collect::<Vec<_>>(),
-            "traces": expected.keys().map(|n|paths(&stage,n,".trace")).collect::<Vec<_>>(),
-            "localTraces": local.iter().map(|n|paths(&live,n,".trace")).collect::<Vec<_>>()
+            "files": expected.iter().map(|(n,_)|paths(stage,n,"")).collect::<Vec<_>>(),
+            "traces": expected.iter().map(|(n,_)|paths(stage,n,".trace")).collect::<Vec<_>>(),
+            "localTraces": local.iter().map(|n|paths(live,n,".trace")).collect::<Vec<_>>()
         });
         // A failed exchange discards the stream. The next archive starts fresh.
         let mut stream = match reader.take() {
@@ -176,7 +192,7 @@ mod native {
         };
         let values = stream.readings(request)?;
         *reader = Some(stream);
-        let hashes: Vec<_> = expected.values().map(String::as_bytes).collect();
+        let hashes: Vec<_> = expected.iter().map(|(_, h)| h.as_bytes()).collect();
         let readings: Vec<_> = values.iter().map(String::as_bytes).collect();
         let bad = super::reconcile(&hashes, local.len(), &readings)
             .ok_or("Lake artifact hash mismatch")?;
@@ -185,7 +201,7 @@ mod native {
                 invalid.insert(name);
             }
         }
-        Ok(json!(invalid))
+        Ok(invalid)
     }
 
     // A plain JSON Value would discard repeated keys, including keys in nested diagnostics.
@@ -240,6 +256,42 @@ mod native {
         }
     }
 
+    pub(crate) fn staged_trace(
+        directory: &Path,
+        name: &str,
+        bytes: &[u8],
+        trusted: bool,
+    ) -> Result<(Value, Option<String>)> {
+        let Unique(published) = serde_json::from_slice(bytes)?;
+        let dep = published["depHash"]
+            .as_str()
+            .ok_or("invalid dependency hash")?;
+        if trusted {
+            return Ok((published, None));
+        }
+        let hash = published["outputs"]
+            .as_str()
+            .and_then(|v| v.strip_suffix(".zip"))
+            .ok_or("invalid trace output")?;
+        if !super::lake_hash(hash.as_bytes())
+            || !super::lake_hash(dep.as_bytes())
+            || hash.as_bytes() != fs::read(directory.join(format!("{name}.zip.hash")))?
+        {
+            return Err("invalid Lake report hash".into());
+        }
+        let hash = hash.to_owned();
+        Ok((published, Some(hash)))
+    }
+
+    pub(crate) fn identity(row: &Value) -> [Value; 3] {
+        ["schemaVersion", "depHash", "outputs"].map(|key| row[key].clone())
+    }
+
+    pub(crate) fn matches_trace(live: &[u8], published: &[Value; 3]) -> bool {
+        serde_json::from_slice::<Unique>(live)
+            .is_ok_and(|Unique(row)| row.is_object() && &identity(&row) == published)
+    }
+
     pub fn inspect(request: Value) -> Result<Value> {
         let (stage, root, names, trusted): (PathBuf, PathBuf, Names, bool) =
             serde_json::from_value(request)?;
@@ -265,34 +317,16 @@ mod native {
             }
             let staged = stage.join("lean-inspector/modules");
             let bytes = fs::read(staged.join(&trace))?;
-            let Unique(published) = serde_json::from_slice(&bytes)?;
-            let dep = published["depHash"]
-                .as_str()
-                .ok_or("invalid dependency hash")?;
-            if !trusted {
-                let hash = published["outputs"]
-                    .as_str()
-                    .and_then(|v| v.strip_suffix(".zip"))
-                    .ok_or("invalid trace output")?;
-                if !super::lake_hash(hash.as_bytes())
-                    || !super::lake_hash(dep.as_bytes())
-                    || hash.as_bytes() != fs::read(staged.join(format!("{name}.zip.hash")))?
-                {
-                    return Err("invalid Lake report hash".into());
-                }
-                hashes.insert(name.clone(), hash.to_owned());
+            let (published, hash) = staged_trace(&staged, &name, &bytes, trusted)?;
+            if let Some(hash) = hash {
+                hashes.insert(name.clone(), hash);
             }
             if exists {
                 let live = fs::read(path)?;
                 if !trusted || live != bytes {
                     local.push(name.clone());
                 }
-                if !serde_json::from_slice::<Unique>(&live).is_ok_and(|Unique(row)| {
-                    row.is_object()
-                        && ["schemaVersion", "depHash", "outputs"]
-                            .iter()
-                            .all(|k| row[*k] == published[*k])
-                }) {
+                if !matches_trace(&live, &identity(&published)) {
                     invalid.insert(name);
                 }
             }

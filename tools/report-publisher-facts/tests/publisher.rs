@@ -168,6 +168,7 @@ mod cases {
             "report-read-catalog",
             "report-resolve-catalog",
             "report-restore-units",
+            "report-restore-base",
             "report-save-units",
             "report-publish-catalog",
             "report-compiler-inventory",
@@ -808,6 +809,14 @@ mod cases {
     }
 
     fn binding(source: &[u8], claim: Option<&str>) -> Vec<u8> {
+        let materials = ZipWriter::new(Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        binding_with_materials(source, claim, materials)
+    }
+
+    fn binding_with_materials(source: &[u8], claim: Option<&str>, materials: Vec<u8>) -> Vec<u8> {
         let hash = format!("{:x}", Sha256::digest(source));
         let evidence = claim.map(|digest| format!(
             r#", "utility_refutation": {{"claim_gid": "c", "claim_source_path": "C.lean", "claim_source_sha256": "{digest}", "is_closed_negation": true, "result_gid": "r"}}"#
@@ -818,10 +827,6 @@ mod cases {
         let origin = json!({"module":"A","report_sha256":format!("{:x}",Sha256::digest(&raw)),
             "producer_sources_sha256":"a".repeat(64),"inspector_executable_sha256":"b".repeat(64),
             "input_projection":{"module":"A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
-        let materials = ZipWriter::new(Cursor::new(Vec::new()))
-            .finish()
-            .unwrap()
-            .into_inner();
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (suffix, bytes) in [
             ("", raw.into_bytes()),
@@ -838,31 +843,38 @@ mod cases {
         zip.finish().unwrap().into_inner()
     }
 
-    fn shard(root: &Path, paths: &[String; 3], zip: &[u8], key: &str, second: Value) -> Value {
-        let fingerprint = "f".repeat(64);
+    fn encode(fingerprint: &str, entries: &[(&str, &[u8])]) -> Vec<u8> {
         let encoder = flate2::GzBuilder::new()
             .filename(fingerprint.as_bytes())
             .write(Vec::new(), flate2::Compression::default());
         let mut tar = tar::Builder::new(encoder);
-        let manifest =
-            json!({"A":{"build":".","report":true,"paths":paths},"B":second}).to_string();
-        let trace = json!({"depHash":key,"outputs":format!("{key}.zip")}).to_string();
-        for (path, data) in [
-            ("shard-members.json", manifest.as_bytes()),
-            (&paths[0], zip),
-            (&paths[1], key.as_bytes()),
-            (&paths[2], trace.as_bytes()),
-            ("lean-inspector/modules/B.zip", zip),
-            ("lean-inspector/modules/B.zip.hash", key.as_bytes()),
-            ("lean-inspector/modules/B.zip.trace", trace.as_bytes()),
-            ("lean-inspector/report-facts/B.json.gz", b"facts".as_slice()),
-        ] {
+        for &(path, data) in entries {
             let mut header = tar::Header::new_ustar();
             header.set_mode(0o644);
             header.set_size(data.len() as u64);
             tar.append_data(&mut header, path, data).unwrap();
         }
-        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn shard(root: &Path, paths: &[String; 3], zip: &[u8], key: &str, second: Value) -> Value {
+        let fingerprint = "f".repeat(64);
+        let manifest =
+            json!({"A":{"build":".","report":true,"paths":paths},"B":second}).to_string();
+        let trace = json!({"depHash":key,"outputs":format!("{key}.zip")}).to_string();
+        let bytes = encode(
+            &fingerprint,
+            &[
+                ("shard-members.json", manifest.as_bytes()),
+                (&paths[0], zip),
+                (&paths[1], key.as_bytes()),
+                (&paths[2], trace.as_bytes()),
+                ("lean-inspector/modules/B.zip", zip),
+                ("lean-inspector/modules/B.zip.hash", key.as_bytes()),
+                ("lean-inspector/modules/B.zip.trace", trace.as_bytes()),
+                ("lean-inspector/report-facts/B.json.gz", b"facts".as_slice()),
+            ],
+        );
         let digest = format!("{:x}", Sha256::digest(&bytes));
         let path = root.join("A.tar.gz-report");
         fs::write(&path, &bytes).unwrap();
@@ -875,6 +887,161 @@ mod cases {
             ["A"],
             root.join("stage")
         ])
+    }
+
+    fn base_restore(root: &Path, install: &Path) {
+        let dir = root.join("final checkout");
+        fs::create_dir(&dir).unwrap();
+        let key = "e".repeat(64);
+        let hash = "0123456789abcdef";
+        let mathlib = "a".repeat(40);
+        let inputs = json!([
+            ["lean-module-shards-v1", "report"],
+            mathlib,
+            [["A", key], ["B", key]]
+        ]);
+        let fingerprint = format!("{:x}", Sha256::digest(inputs.to_string()));
+        let paths =
+            |n: &str| ["", ".hash", ".trace"].map(|s| format!("lean-inspector/modules/{n}.zip{s}"));
+        let [a, b] = ["A", "B"].map(paths);
+        let ma = json!({"build":".","report":true,"paths":a});
+        let mb = json!({"build":".","report":true,"paths":b});
+        let manifest = format!(r#"{{"B":{mb},"A":{ma}}}"#);
+        let source = b"theorem sample : True := True.intro\n";
+        let zip = binding(source, None);
+        let trace = json!({"depHash":hash,"outputs":format!("{hash}.zip")}).to_string();
+        let make_request = |manifest: &str, a_trace: &[u8], a_zip: &[u8]| {
+            let data = encode(
+                &fingerprint,
+                &[
+                    ("shard-members.json", manifest.as_bytes()),
+                    (&a[0], a_zip),
+                    (&a[1], hash.as_bytes()),
+                    (&a[2], a_trace),
+                    (&b[0], &zip),
+                    (&b[1], hash.as_bytes()),
+                    (&b[2], trace.as_bytes()),
+                ],
+            );
+            let archive = dir.join("group.tar.gz");
+            fs::write(&archive, &data).unwrap();
+            json!({"archive":archive,"mathlib":mathlib,"keys":{"A":key,"B":key},
+                "descriptor":{"bytes":data.len(),"sha256":format!("{:x}",Sha256::digest(&data)),
+                    "artifact_kind":"report","members":["A","B"],"fingerprint":fingerprint},
+                "modules":{"A":[key,"A.lean",null],"B":[key,"B.lean",null]}})
+        };
+        let request = |trace: &[u8]| make_request(&manifest, trace, &zip);
+        let run = |op: &str, stdin: &str, bad_lake: bool| {
+            let mut child = Command::new(install.join(NAME))
+                .arg("report-restore-base")
+                .current_dir(&dir)
+                .env_clear()
+                .env("PATH", root)
+                .env("INPUT_OPERATION", op)
+                .env("READER", install.join(READER))
+                .env("BAD_LAKE", if bad_lake { "1" } else { "0" })
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let call = |r: &Value| run("finalize-lane", &r.to_string(), false);
+        let rejected = |o: Output, reason: &str| {
+            assert!(!o.status.success() && o.stdout.is_empty(), "{o:?}");
+            assert!(String::from_utf8_lossy(&o.stderr).contains(reason), "{o:?}");
+        };
+        let live = dir.join(".lake/build");
+        fs::write(dir.join("A.lean"), source).unwrap();
+        fs::write(dir.join("B.lean"), source).unwrap();
+        // A bad source path takes precedence over a broken materials ZIP,
+        // but only once the member trace has passed.
+        let broken = binding_with_materials(source, None, b"truncated".to_vec());
+        let mut bad = make_request(&manifest, trace.as_bytes(), &broken);
+        bad["modules"].as_object_mut().unwrap().remove("B");
+        fs::remove_file(dir.join("A.lean")).unwrap();
+        symlink("B.lean", dir.join("A.lean")).unwrap();
+        rejected(call(&bad), "unsafe report source");
+        fs::remove_file(dir.join("A.lean")).unwrap();
+        fs::write(dir.join("A.lean"), source).unwrap();
+        let failure = call(&bad);
+        assert!(!failure.status.success() && failure.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&failure.stderr).contains("unsafe report source"));
+        assert!(!live.exists());
+        // Even malformed manifest rows are checked in wire order.
+        let malformed =
+            r#"{"B":{"report":true,"build":".","report_facts":false},"A":{"report":false}}"#;
+        rejected(
+            call(&make_request(malformed, trace.as_bytes(), &zip)),
+            "invalid report facts",
+        );
+        // B comes first in the manifest. Its ZIP refers to A. The next
+        // member's trace must not mask the first binding failure.
+        let mut r = request(b"{}");
+        rejected(
+            run("publish", &r.to_string(), false),
+            "requires finalize-lane",
+        );
+        rejected(
+            call(&r),
+            "report differs from the current module or source: B",
+        );
+        r["modules"].as_object_mut().unwrap().remove("B");
+        rejected(call(&r), "invalid Lake report trace");
+        let mut r = request(trace.as_bytes());
+        r["modules"].as_object_mut().unwrap().remove("B");
+        for change in 0..4 {
+            let mut altered = r.clone();
+            match change {
+                0 => altered["keys"]["B"] = json!("f".repeat(64)),
+                1 => altered["modules"]["A"][0] = json!("f".repeat(64)),
+                2 => altered["descriptor"]["artifact_kind"] = json!("combined"),
+                _ => altered["descriptor"]["sha256"] = json!("0".repeat(64)),
+            }
+            assert!(!call(&altered).status.success());
+        }
+        rejected(
+            run("finalize-lane", &r.to_string(), true),
+            "Lake report verification failed",
+        );
+        assert!(!live.exists());
+        fs::create_dir_all(live.join("lean-inspector/modules")).unwrap();
+        let sentinel = dir.join("sentinel");
+        fs::write(&sentinel, b"untouched").unwrap();
+        symlink(&sentinel, live.join(&a[2])).unwrap();
+        fs::write(dir.join("A.lean"), b"changed").unwrap();
+        rejected(
+            call(&r),
+            "report differs from the current module or source: A",
+        );
+        fs::write(dir.join("A.lean"), source).unwrap();
+        rejected(
+            run("finalize-lane", &r.to_string(), true),
+            "Lake report verification failed",
+        );
+        rejected(
+            call(&r),
+            "unsafe local compiler artifact: lean-inspector/modules/A.zip.trace",
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        assert!(!live.join(&a[0]).exists() && !live.join(&a[1]).exists());
+        fs::remove_file(live.join(&a[2])).unwrap();
+        // Keep an earlier successful response when the next request fails.
+        let o = run("finalize-lane", &format!("{r}\n{{}}\n"), false);
+        assert!(!o.status.success());
+        assert_eq!(o.stdout, b"[\"A\"]\n");
+        assert_eq!(fs::read(live.join(&a[0])).unwrap(), zip);
+        assert_eq!(fs::read(live.join(&a[1])).unwrap(), hash.as_bytes());
+        assert_eq!(fs::read(live.join(&a[2])).unwrap(), trace.as_bytes());
+        assert!(b.iter().all(|p| !live.join(p).exists()));
+        assert_eq!(fs::read_dir(dir.join(".lake")).unwrap().count(), 1);
     }
 
     fn mock_lean(args: &[String]) {
@@ -892,6 +1059,13 @@ mod cases {
             {
                 println!("null");
                 return;
+            }
+            if let Ok(bad) = env::var("BAD_LAKE") {
+                assert_eq!(request["localTraces"], json!([]));
+                if bad == "1" {
+                    println!("[]");
+                    continue;
+                }
             }
             assert!(request["files"][0].as_str().unwrap().ends_with("/A.zip"));
             println!("[\"0123456789abcdef\"]");
@@ -1498,6 +1672,7 @@ mod cases {
         for name in ["lean", "git"] {
             symlink(env::current_exe().unwrap(), root.join(name)).unwrap();
         }
+        base_restore(root, &install);
         replay(root, &install);
         assert_ne!(
             fs::metadata(install.join(NAME))

@@ -29,7 +29,7 @@ fn first_token(bytes: &[u8]) -> usize {
     ok <==> exists|i: int| 0 <= i < bytes.len() && #[trigger] bytes@[i] == 123 &&
         forall|j: int| 0 <= j < i ==> (#[trigger] bytes@[j] == 32 || bytes@[j] == 9 || bytes@[j] == 10 || bytes@[j] == 13),
 ))]
-pub(super) fn starts_object(bytes: &[u8]) -> bool {
+pub(crate) fn starts_object(bytes: &[u8]) -> bool {
     let i = first_token(bytes);
     i < bytes.len() && bytes[i] == 123
 }

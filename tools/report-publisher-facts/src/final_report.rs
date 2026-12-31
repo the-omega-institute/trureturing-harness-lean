@@ -1015,6 +1015,17 @@ mod native {
         )
     }
 
+    // Serde also deserializes a struct from a positional array. The lane
+    // protocol requires named fields. Keep the issued Local decoder intact.
+    fn lane_request<T: serde::de::DeserializeOwned>(line: &str) -> Result<T> {
+        if !crate::report_cache::starts_object(line.as_bytes()) {
+            return Err("expected a final Report request object".into());
+        }
+        Ok(serde_json::from_value(crate::unique_json::decode(
+            line.as_bytes(),
+        )?)?)
+    }
+
     fn serve<R: Publications + Checkpoints>(
         root: &Path,
         final_lane: bool,
@@ -1048,14 +1059,14 @@ mod native {
             return Err("base Report restoration requires finalize-lane".into());
         }
 
-        let start = serde_json::from_value(crate::unique_json::decode(first.as_bytes())?)?;
+        let start = lane_request(&first)?;
         drop(first);
         let mut lane = Lane::open(start, |start| read(root, start), connect)?;
         let pending: Vec<_> = lane.queue.iter().map(|(name, _)| name).collect();
         writeln!(output, "{}", json!({"pending":pending}))?;
         output.flush()?;
         for line in lines {
-            let request = serde_json::from_value(crate::unique_json::decode(line?.as_bytes())?)?;
+            let request = lane_request(&line?)?;
             let restored = lane.selected(root, request, &mut reader)?;
             writeln!(output, "{}", json!(restored))?;
             output.flush()?;
@@ -1571,6 +1582,7 @@ mod native {
                 request.to_string(),
                 local.to_string(),
                 forged.to_string(),
+                json!(["Z"]).to_string(),
                 y.to_string(),
             ] {
                 check(
@@ -1584,6 +1596,7 @@ mod native {
             complete["plan"]["inherited"] = start.plan["shards"].clone();
             let empty = json!({"pending":[]});
             check(complete.to_string(), true, std::slice::from_ref(&empty));
+            check(json!([complete["plan"], 0]).to_string(), false, &[]);
             check(format!("{complete}\n{z}"), false, &[empty]);
             let duplicate = format!(r#"{{"lane":0,"lane":1,"plan":{}}}"#, start.plan);
             check(duplicate, false, &[]);

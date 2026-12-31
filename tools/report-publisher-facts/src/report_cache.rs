@@ -10,6 +10,8 @@ pub(crate) use batch::run as batch;
 mod blob;
 pub(crate) mod catalog_checkout;
 mod catalog_policy;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use catalog_policy::starts_object;
 mod catalog_reader;
 mod catalog_resolver;
 #[cfg(not(verus_keep_ghost))]

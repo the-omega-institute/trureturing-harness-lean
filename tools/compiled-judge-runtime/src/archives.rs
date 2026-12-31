@@ -297,7 +297,7 @@ fn progress_coverage(assigned: usize, groups: usize, same_names: bool) -> bool {
     paired <==> ((exists|j: int| 0 <= j < members@.len() && #[trigger] members@[j].0)
         && (forall|j: int| 0 <= j < members@.len() ==> #[trigger] members@[j].1)),
 ))]
-fn paired_shard(members: &[(bool, bool)]) -> bool {
+pub(crate) fn paired_shard(members: &[(bool, bool)]) -> bool {
     let mut owned = false;
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(

@@ -1367,11 +1367,21 @@ mod controls {
         "input directory/members.json",
     ];
 
+    const EXTRACT_DOCUMENT: &str = r#"{"reports": ["A"], "inputs": ["A", "B"], "prebuilt": true}"#;
+
     fn wait_for_release(root: &Path) -> ! {
+        wait_then_read(root, None)
+    }
+
+    fn wait_then_read(root: &Path, request: Option<&Path>) -> ! {
         fs::write(root.join("ready"), "").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         while !root.join("release-lake").exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if let Some(file) = request {
+            assert!(root.join("release-lake").exists());
+            assert_eq!(fs::read_to_string(file).unwrap(), EXTRACT_DOCUMENT);
         }
         fs::write(root.join("lake-finished"), "").unwrap();
         process::exit(91);
@@ -1546,7 +1556,28 @@ mod controls {
             env::var_os("CONFLICT_STAMP").is_none(),
             "shard ran under a foreign stamp"
         );
-        assert_eq!(args, &SHARD[1..]);
+        if env::var_os("TEST_EXTRACT").is_some() {
+            assert_eq!(&args[..5], &SHARD[1..6]);
+            assert_eq!(args.len(), 6);
+            let request = Path::new(&args[5]);
+            let dir = request.parent().unwrap();
+            assert_eq!(request.file_name().unwrap(), "members.json");
+            assert_eq!(dir.parent().unwrap(), root.join("private requests"));
+            assert!(dir
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("module-reports-"));
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o077, 0);
+            fs::write(root.join("request-path"), "").unwrap();
+            if env::var("WAIT_FOR_SIGNAL").ok() == Some(libc::SIGKILL.to_string()) {
+                // The proxy dies before Lake opens the request.
+                wait_then_read(&root, Some(request));
+            }
+        } else {
+            assert_eq!(args, &SHARD[1..]);
+        }
         if env::var_os("CHECK_PRIVATE_GIT").is_some() {
             if let Some(git) = env::var_os("EXPECT_GIT") {
                 env_assert("STRATALINT_LEAN_READER_GIT", git);
@@ -1607,10 +1638,12 @@ mod controls {
             Fixture::assert_run(read(&["diff", "--exit-code", "HEAD"]), 19, "");
             assert_eq!(fs::read(index).unwrap(), b"original");
         }
-        assert_eq!(
-            fs::read_to_string(&args[5]).unwrap(),
+        let expected = if env::var_os("TEST_EXTRACT").is_some() {
+            EXTRACT_DOCUMENT
+        } else {
             r#"{"reports":["A"],"inputs":["A"],"prebuilt":true}"#
-        );
+        };
+        assert_eq!(fs::read_to_string(&args[5]).unwrap(), expected);
         for lock in [root.clone(), root.join(CACHE).join("install.lock")] {
             assert!(matches!(
                 File::open(lock).unwrap().try_lock(),
@@ -1747,6 +1780,51 @@ mod controls {
             }
             process::exit(0);
         }
+        run_writer(cmd)
+    }
+
+    fn invoke_extract(package: &Path, case: &str) -> ! {
+        let mut cmd = Command::new(package.join(RUNTIME));
+        cmd.arg("--host-root")
+            .arg(host())
+            .args(["report-worker", "extract"]);
+        match case {
+            "stage" => {
+                cmd.env_remove("TRURETURING_REPORT_WORKER_STAGE");
+            }
+            "targets" => {
+                cmd.env_remove("TRURETURING_REPORT_TARGETS");
+            }
+            "mode" => {
+                cmd.env_remove("FULL_BUILD");
+            }
+            "host" => {
+                cmd.env("TRURETURING_SHARD_READER_HOST", package);
+            }
+            "operation" => {
+                cmd.env("INPUT_OPERATION", "finalize-lane");
+            }
+            "pin" => {
+                fs::write(host().join("Meta/tools-release.json"), "{}").unwrap();
+            }
+            "extra" => {
+                cmd.arg("unexpected");
+            }
+            _ => {}
+        }
+        let (reader, mut writer) = io::pipe().unwrap();
+        let request = if case == "malformed" {
+            r#"{"reports":["A"],"inputs":null}"#
+        } else {
+            r#"{"reports":["A"],"inputs":["B"]}"#
+        };
+        writer.write_all(request.as_bytes()).unwrap();
+        drop(writer);
+        cmd.stdin(reader);
+        run_writer(cmd)
+    }
+
+    fn run_writer(mut cmd: Command) -> ! {
         if env::var_os("WAIT_FOR_SIGNAL").is_some() {
             let mut child = cmd.spawn().unwrap();
             let start = std::time::Instant::now();
@@ -2752,6 +2830,60 @@ mod controls {
                 .unwrap();
             Fixture::assert_run(out, 39, "lake diagnostic");
         }
+        let tmp = root.join("private requests");
+        let neighbor = tmp.join("module-reports-neighbor");
+        fs::create_dir_all(&neighbor).unwrap();
+        fs::write(neighbor.join("members.json"), "keep").unwrap();
+        let extract = |case: &str| {
+            let mut call = launch(WORK);
+            call.env("TEST_EXTRACT", case).env("TMPDIR", &tmp);
+            call
+        };
+        let called = root.join("companion-called");
+        let recorded = root.join("request-path");
+        let check_clean = || {
+            assert_eq!(fs::read_dir(&tmp).unwrap().count(), 1);
+            assert_eq!(fs::read(neighbor.join("members.json")).unwrap(), b"keep");
+            guard.try_lock().unwrap();
+            guard.unlock().unwrap();
+        };
+        for code in [0, 39, 0] {
+            let out = extract("ok")
+                .env("LAKE_EXIT", code.to_string())
+                .output()
+                .unwrap();
+            Fixture::assert_run(out, code, "lake diagnostic");
+            fs::remove_file(&called).unwrap();
+            fs::remove_file(&recorded).unwrap();
+            check_clean();
+        }
+        for (case, code, diagnostic) in [
+            ("fail", 42, "member encoder failed"),
+            ("signal", 256 - libc::SIGTERM, ""),
+            ("invalid", 1, "invalid Report member document"),
+        ] {
+            Fixture::assert_run(extract(case).output().unwrap(), code, diagnostic);
+            fs::remove_file(&called).unwrap();
+            assert!(!recorded.exists());
+            check_clean();
+        }
+        for case in [
+            "stage",
+            "targets",
+            "mode",
+            "host",
+            "operation",
+            "extra",
+            "malformed",
+            "pin",
+        ] {
+            let out = extract(case).output().unwrap();
+            assert!(out.stdout.is_empty());
+            Fixture::assert_run(out, 1, "report-worker:");
+            assert!(!called.exists() && !recorded.exists());
+            check_clean();
+        }
+        fs::remove_file(root.join("Meta/tools-release.json")).unwrap();
         let old = products.join("A.zip");
         fs::write(&old, "original").unwrap();
         let (reader, writer) = io::pipe().unwrap();
@@ -2763,7 +2895,7 @@ mod controls {
             .output()
             .unwrap();
         Fixture::assert_run(closed, 39, "lake diagnostic");
-        for mut entry in [launch(WORK), launch(FINAL)] {
+        for mut entry in [launch(WORK), launch(FINAL), extract("ok")] {
             for signal in [libc::SIGINT, libc::SIGTERM] {
                 let out = entry
                     .env("WAIT_FOR_SIGNAL", signal.to_string())
@@ -2772,14 +2904,14 @@ mod controls {
                 fs::remove_file(root.join("ready")).unwrap();
                 let code = 128 + signal;
                 Fixture::assert_run(out, code, &format!("LEAN_CACHE_INTERRUPTED exit={code}"));
-                guard.try_lock().unwrap();
-                guard.unlock().unwrap();
+                check_clean();
             }
         }
+        fs::remove_file(&recorded).unwrap();
         // Kill only the Report proxy. Its live Lake process must still
         // exclude a build with a different HOME until the last write.
-        for inventory in [false, true] {
-            let mut writer = launch(WORK);
+        for (inventory, native) in [(false, false), (true, false), (false, true)] {
+            let mut writer = if native { extract("ok") } else { launch(WORK) };
             if inventory {
                 writer
                     .env("NESTED_INVENTORY", "1")
@@ -3163,6 +3295,27 @@ mod controls {
         let bin = PathBuf::from(env::var_os("FAKE_BIN").unwrap());
         let package = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap());
         if name == REPORT_COMPANION {
+            if let Ok(case) = env::var("TEST_EXTRACT") {
+                assert_eq!(args, ["report-facet-members"]);
+                let members: serde_json::Value = serde_json::from_reader(io::stdin()).unwrap();
+                assert_eq!(members, serde_json::json!([["A"], ["B"]]));
+                fs::write(host().join("companion-called"), "").unwrap();
+                if case == "fail" {
+                    eprintln!("member encoder failed");
+                    process::exit(42);
+                }
+                if case == "signal" {
+                    // SAFETY: this sends TERM only to the mock companion.
+                    unsafe { libc::raise(libc::SIGTERM) };
+                    unreachable!();
+                }
+                if case == "invalid" {
+                    io::stdout().write_all(&[0xff]).unwrap();
+                    return;
+                }
+                print!("{EXTRACT_DOCUMENT}");
+                return;
+            }
             if env::var_os("CHECK_OPERANDS").is_some() {
                 println!("{args:?}");
                 process::exit(39);
@@ -3231,6 +3384,9 @@ mod controls {
             fs::read_link(stage.join("python3")).unwrap(),
             package.join(RUNTIME)
         );
+        if let Ok(case) = env::var("TEST_EXTRACT") {
+            invoke_extract(&package, &case);
+        }
         if env::var_os("TEST_WRITER").is_some() {
             invoke_writer();
         }

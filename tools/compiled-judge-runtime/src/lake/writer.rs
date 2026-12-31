@@ -93,14 +93,61 @@ pub(super) fn shard_reader(args: &[OsString]) -> Option<&[OsString]> {
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn shard(root: &Path, argv: &[OsString]) -> u8 {
+    with_signals(|| run(root, argv))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn members(root: &Path, document: &[u8]) -> u8 {
+    with_signals(|| {
+        // Keep this outside the launcher's PATH stage. A surviving Lake
+        // process may open it after the proxy has been killed.
+        let directory = tempfile::Builder::new()
+            .prefix("module-reports-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let file = directory.path().join("members.json");
+        fs::write(&file, document)?;
+        let command = [
+            crate::report_inputs::CACHE_LAUNCHER.into(),
+            "lake".into(),
+            "-d".into(),
+            "tools/lean-inspector-reg".into(),
+            "script".into(),
+            "run".into(),
+            "leanInspector/shardModuleReports".into(),
+            file.into_os_string(),
+        ];
+        let args = shard_reader(&command).ok_or("invalid Report shard command")?;
+        let status = run(root, args);
+        directory.close()?;
+        status
+    })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    interrupted.is_some() ==> code == Ok::<u8, E>(interrupted.unwrap()),
+    interrupted.is_none() ==> code == status,
+))]
+fn completion<E>(
+    interrupted: Option<u8>,
+    status: std::result::Result<u8, E>,
+) -> std::result::Result<u8, E> {
+    match interrupted {
+        Some(code) => Ok(code),
+        None => status,
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn with_signals(write: impl FnOnce() -> Result<u8>) -> u8 {
     let result = (|| -> Result<u8> {
         let signals = crate::interrupt::start(crate::interrupt::record)?;
-        let status = run(root, argv);
+        let status = write();
         let interrupted = signals.finish();
         if let Some(code) = interrupted {
             eprintln!("LEAN_CACHE_INTERRUPTED exit={code}");
         }
-        interrupted.map_or(status, Ok)
+        completion(interrupted, status)
     })();
     result.unwrap_or_else(|e| {
         eprintln!("LEAN_PRODUCER_FAILED {e}");

@@ -43,6 +43,16 @@ use std::{
 #[cfg(not(verus_keep_ghost))]
 pub(super) fn launch_shard(root: &Path, stage: &Path, args: &[OsString]) -> Option<u8> {
     let request = writer::shard_reader(args)?;
+    Some(launch(root, stage, || writer::shard(root, request)))
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn launch_members(root: &Path, stage: &Path, document: &[u8]) -> u8 {
+    launch(root, stage, || writer::members(root, document))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn launch(root: &Path, stage: &Path, write: impl FnOnce() -> u8) -> u8 {
     // The issued launcher reopens the installation before inspecting Git
     // settings. Keep that failure order even if the worker still holds the
     // original descriptor and the path has since been replaced.
@@ -60,7 +70,7 @@ pub(super) fn launch_shard(root: &Path, stage: &Path, args: &[OsString]) -> Opti
                 eprintln!(
                     "lean-cache-run: tools installation guard is busy or unavailable: {error}"
                 );
-                return Some(2);
+                return 2;
             }
         }
     } else {
@@ -68,9 +78,9 @@ pub(super) fn launch_shard(root: &Path, stage: &Path, args: &[OsString]) -> Opti
     };
     if let Err(error) = git::configure_report(stage) {
         eprintln!("lean-cache-run: {error}");
-        return Some(2);
+        return 2;
     }
-    Some(writer::shard(root, request))
+    write()
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -613,7 +613,7 @@ mod cases {
             (
                 "publish",
                 format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout {facts} report-worker-owner \
-                         report-verify-worker report-wave report-compose-facts report-select-units"),
+                         report-verify-worker report-wave report-compose-facts report-select-units report-prebuilt-misses"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
                 false,

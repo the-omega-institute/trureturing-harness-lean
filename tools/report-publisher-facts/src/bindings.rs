@@ -250,6 +250,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     if r.lanes {
         required.push("report-select-units");
     }
+    // Only ordinary workers split Inspector batches on a prebuilt miss.
+    if r.wave {
+        required.push("report-prebuilt-misses");
+    }
     let names: Vec<_> = required.iter().map(|s| s.as_bytes()).collect();
     let reply: Value = match first_missing(&names, &words) {
         Some(i) => json!({"missing": required[i]}),

@@ -11,6 +11,60 @@ fn low(available: u128) -> bool {
     available < 4 * 1024 * 1024 * 1024u128
 }
 
+// A successful group contributes its counters only after post-save cleanup.
+// A failed upload is returned untouched and cannot initiate eviction.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires
+        cleanup.requires(()),
+        *old(saved) < usize::MAX,
+        *old(generated) as int + count as int <= usize::MAX,
+    ensures
+        result is Ok ==> {
+            &&& receipt is Ok
+            &&& cleanup.ensures((),Ok(result->Ok_0))
+            &&& *saved as int == *old(saved) as int + 1
+            &&& *generated as int == *old(generated) as int + count
+        },
+        result is Err ==> {
+            &&& *saved == *old(saved)
+            &&& *generated == *old(generated)
+            &&& match receipt {
+                Err(e) => result == Err::<bool,E>(e),
+                Ok(_) => cleanup.ensures((),result),
+            }
+        },
+))]
+pub(crate) fn commit<T, E>(
+    receipt: Result<T, E>,
+    count: usize,
+    saved: &mut usize,
+    generated: &mut usize,
+    cleanup: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    receipt?;
+    let evicted = cleanup()?;
+    *saved += 1;
+    *generated += count;
+    Ok(evicted)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires
+        validate.requires(()),
+        remove.requires(()),
+    ensures
+        result is Ok ==> validate.ensures((),Ok(())) && remove.ensures((),result),
+        result is Err ==> validate.ensures((),result) ||
+            (validate.ensures((),Ok(())) && remove.ensures((),result)),
+))]
+fn retire<E>(
+    validate: impl FnOnce() -> Result<(), E>,
+    remove: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    validate()?;
+    remove()
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{lock, Outputs};
 
@@ -134,8 +188,8 @@ mod native {
             let guard = lock(root)?;
             // Validate the entire prefix before any removal. Reopen each
             // parent immediately before unlinking without holding N fds.
-            let mut unlinked = BTreeMap::new();
-            for remove in [false, true] {
+            let pass = |remove: bool| -> Result<()> {
+                let mut unlinked = BTreeMap::new();
                 for (file, prior) in &self.0 {
                     let (parent, handle, current) = match inspect(&guard, file) {
                         Ok(found) => found,
@@ -160,7 +214,9 @@ mod native {
                         }
                     }
                 }
-            }
+                Ok(())
+            };
+            super::retire(|| pass(false), || pass(true))?;
             self.0.clear();
             Ok(true)
         }
@@ -170,6 +226,49 @@ mod native {
     mod tests {
         use super::*;
         use std::{fs, os::unix::fs::symlink};
+
+        #[test]
+        fn failure_never_acknowledges_a_group_or_initiates_the_next_step() {
+            use super::super::{commit, retire};
+            let (mut saved, mut prepared) = (2, 9);
+            let result = commit::<(), _>(Err("upload"), 3, &mut saved, &mut prepared, || {
+                panic!("early cleanup")
+            });
+            assert_eq!(result, Err("upload"));
+            assert_eq!((saved, prepared), (2, 9));
+            for step in ["preflight", "unlink"] {
+                let result = commit(Ok(()), 3, &mut saved, &mut prepared, || {
+                    retire(
+                        || {
+                            if step == "preflight" {
+                                Err(step)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        || {
+                            assert_eq!(step, "unlink");
+                            Err("unlink")
+                        },
+                    )?;
+                    Ok(true)
+                });
+                assert_eq!(result, Err(step));
+                assert_eq!((saved, prepared), (2, 9));
+            }
+            assert_eq!(
+                commit(Ok::<_, &str>(()), 3, &mut saved, &mut prepared, || Ok(true)),
+                Ok(true)
+            );
+            assert_eq!((saved, prepared), (3, 12));
+            assert_eq!(
+                commit(Ok::<_, &str>(()), 0, &mut saved, &mut prepared, || Ok(
+                    false
+                )),
+                Ok(false)
+            );
+            assert_eq!((saved, prepared), (4, 12));
+        }
 
         #[test]
         fn evict_only_saved_outputs_under_pressure_and_reset_the_prefix() -> Result<()> {

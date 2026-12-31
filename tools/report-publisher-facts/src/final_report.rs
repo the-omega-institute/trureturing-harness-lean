@@ -1636,27 +1636,27 @@ mod native {
                     sources: &self.compiler.sources,
                     modules,
                 };
-                let physical =
-                    worker.publish(root, guard, group, facets, &mut outputs, |archive| {
-                        let identity = &self.compiler.identity;
-                        crate::archives::publication(json!([
-                            root,
-                            identity[0],
-                            identity[1],
-                            identity[2],
-                            [destination.lane, destination.width]
-                        ]))?;
-                        self.compiler.projection.recheck(root)?;
-                        destination.save(&mut self.remote, planned, archive)
-                    })?;
-                eprintln!("Final Report group {name} saved in {physical}");
-                // Leave the private packing directory before measuring space.
-                if outputs.after_save(root)? {
+                let receipt = worker.publish(root, guard, group, facets, &mut outputs, |archive| {
+                    let identity = &self.compiler.identity;
+                    crate::archives::publication(json!([
+                        root,
+                        identity[0],
+                        identity[1],
+                        identity[2],
+                        [destination.lane, destination.width]
+                    ]))?;
+                    self.compiler.projection.recheck(root)?;
+                    let physical = destination.save(&mut self.remote, planned, archive)?;
+                    eprintln!("Final Report group {name} saved in {physical}");
+                    Ok(())
+                });
+                // Each planned group has unique members and enters this prefix once.
+                if final_outputs::commit(receipt, count, &mut saved, &mut generated, || {
+                    outputs.after_save(root)
+                })? {
                     self.compiler.installed.clear();
                     self.compiler.verified = Some(BTreeMap::new());
                 }
-                generated += count;
-                saved += 1usize;
                 self.queue.pop_front();
             }
             Ok(json!({"compiled_modules":0,"saved_shards":saved,"prepared_reports":generated}))

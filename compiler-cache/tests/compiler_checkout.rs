@@ -12,7 +12,9 @@ use fixture_dir::Fixture;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{self, Read, Write},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
@@ -91,7 +93,7 @@ fn command(d: &Fixture, op: &str) -> Command {
     program_command(d, op, PUBLISHER)
 }
 
-fn program_command(d: &Fixture, op: &str, program: &str) -> Command {
+fn program_command(d: &Fixture, op: &str, program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(&d.0)
         .arg(op)
@@ -369,7 +371,7 @@ fn publication(d: &Fixture, op: &str, kind: &str) -> Command {
     publication_with(d, op, kind, PUBLISHER)
 }
 
-fn publication_with(d: &Fixture, op: &str, kind: &str, program: &str) -> Command {
+fn publication_with(d: &Fixture, op: &str, kind: &str, program: impl AsRef<OsStr>) -> Command {
     let workflow = if kind == "compiler" {
         "cache"
     } else {
@@ -1093,7 +1095,7 @@ fn compiler_checkout_with_history(mode: &str) {
     }
 }
 
-fn pending_compiler_lanes() {
+fn pending_compiler_lanes(program: &Path) {
     let dir = fixture("pending-compiler");
     dir.file("Trureturing.lean", "");
     let source = SOURCE;
@@ -1103,7 +1105,7 @@ fn pending_compiler_lanes() {
         json!({"tag_name":tag,"draft":false,"assets":[]}).to_string(),
     );
     let run = |plan: &Value, resume: bool, success: bool| {
-        let mut cmd = command(&dir, "compiler-pending-shards");
+        let mut cmd = program_command(&dir, "compiler-pending-shards", program);
         cmd.arg(dir.file("plan", plan.to_string()));
         if resume {
             cmd.arg("--resume");
@@ -1137,7 +1139,7 @@ fn pending_compiler_lanes() {
     let batch = |input: &Value, assignment: Value, expected: bool| {
         let receipt = dir.0.join("batch-result.json");
         let prior = fs::read(&receipt).ok();
-        let out = command(&dir, "run-compiler-shard-batch")
+        let out = program_command(&dir, "run-compiler-shard-batch", program)
             .arg(dir.file("batch-plan", input.to_string()))
             .arg(dir.file("batch-assignment", assignment.to_string()))
             .arg(dir.file("receipts", "{}"))
@@ -1215,18 +1217,321 @@ fn pending_compiler_lanes() {
     let owner = format!("{tag}/mathlib-B.tar.gz");
     assert_eq!(dag["seeds"]["owners"]["B"], owner);
     assert_eq!(dag["seeds"]["rows"][owner], warm);
+    let historical = plan.clone();
     plan["compiler_dag"]["coherent"] = json!(true);
     let resumed = run(&plan, true, true);
     assert_eq!(resumed["resume_plan"], plan);
     let mut coherent = pending;
     coherent["receipts"] = json!({});
     assert_eq!(resumed["pending"], coherent);
+    prepare_compiler_resume(&dir, program, historical, &plan);
     plan["compiler_dag"]["units"]["A"]["deps"] = json!(["C"]);
     run(&plan, true, false);
     plan["compiler_dag"]["coherent"] = json!(false);
     run(&plan, true, false);
     plan["source"] = json!("b".repeat(40));
     run(&plan, false, false);
+}
+
+fn prepare_compiler_resume(dir: &Fixture, program: &Path, mut historical: Value, coherent: &Value) {
+    let runner = dir.0.join("runner");
+    let resume = runner.join("compiler-resume");
+    let input = runner.join("module-plan.json");
+    let resumed_plan = resume.join("module-plan.json");
+    let pending = resume.join("pending.json");
+    let calls = dir.0.join("resume-calls");
+    fs::create_dir(&runner).unwrap();
+    // The runner directory is separate from the source checkout and its Rust mocks.
+    dir.file("module-plan.json", historical.to_string());
+    let prepare = || {
+        let mut cmd = publication_with(dir, "prepare-compiler-resume", "compiler", program);
+        cmd.env("RUNNER_TEMP", &runner);
+        cmd
+    };
+    let invoke = |cmd: &mut Command| {
+        fs::write(&calls, "").unwrap();
+        cmd.env("TRACE_COMPILER_RESUME", "1").output().unwrap()
+    };
+    let reject = |cmd: &mut Command| {
+        let out = invoke(cmd);
+        assert_eq!(out.status.code(), Some(1), "{cmd:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{cmd:?}: {out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for (key, value) in [
+        ("GITHUB_REPOSITORY", ""),
+        ("GITHUB_REF", "refs/heads/topic"),
+        ("GITHUB_REF_PROTECTED", "false"),
+        ("STRATALINT_CACHE_WRITES", "false"),
+        ("GITHUB_EVENT_NAME", "workflow_run"),
+        ("GITHUB_EVENT_NAME", "pull_request"),
+        (
+            "GITHUB_WORKFLOW_REF",
+            concat!(
+                "the-omega-institute/trureturing/",
+                ".github/workflows/report-release-publish.yml@refs/heads/dev"
+            ),
+        ),
+    ] {
+        let reason = reject(prepare().env(key, value).env_remove("RUNNER_TEMP"));
+        assert!(
+            reason.contains("protected dev Release publisher"),
+            "{reason}"
+        );
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "");
+        assert!(!resume.exists());
+    }
+    reject(&mut prepare()); // Missing runner input, even with a valid plan in the checkout.
+    fs::write(&input, historical.to_string()).unwrap();
+    for runner_temp in [None, Some(""), Some("runner")] {
+        let mut cmd = prepare();
+        match runner_temp {
+            Some(path) => cmd.env("RUNNER_TEMP", path),
+            None => cmd.env_remove("RUNNER_TEMP"),
+        };
+        reject(&mut cmd);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "");
+    }
+    reject(prepare().arg(&input));
+    for (field, value) in [
+        ("kind", "report"),
+        ("schema", "lean-module-shards-v0"),
+        ("version", "unexpected-release"),
+        ("source", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+    ] {
+        let mut invalid = historical.clone();
+        invalid[field] = json!(value);
+        if field == "source" {
+            invalid["version"] = json!(format!("lean-modules-{value}"));
+        }
+        fs::write(&input, invalid.to_string()).unwrap();
+        reject(&mut prepare());
+    }
+    fs::write(&input, "{").unwrap();
+    reject(&mut prepare());
+    fs::write(&input, historical.to_string()).unwrap();
+    dir.file("Trureturing.lean", "changed");
+    assert!(reject(&mut prepare()).contains("compiler inputs differ"));
+    dir.file("Trureturing.lean", "");
+    assert!(!resumed_plan.exists() && !pending.exists());
+
+    let unicode = "é雪😀\u{7f}";
+    let units = historical["compiler_dag"]["units"].as_object_mut().unwrap();
+    let last = units.remove("C").unwrap();
+    units.insert(unicode.into(), last);
+    let prior_version = format!("lean-modules-{}", "a".repeat(40));
+    historical["inherited"]["B"]["version"] = json!(prior_version);
+    let fingerprint = "d".repeat(64);
+    historical["shards"]["A"]["key"] = json!("v4-A.tar.gz");
+    historical["shards"]["A"]["asset"] = json!(format!("compiler-shard-{fingerprint}.tar.gz"));
+    historical["shards"]["A"]["fingerprint"] = json!(fingerprint);
+
+    let query = |resume: bool| {
+        let mut cmd = program_command(dir, "compiler-pending-shards", program);
+        cmd.arg(&input).env("RUNNER_TEMP", &runner);
+        if resume {
+            cmd.arg("--resume");
+        }
+        let out = invoke(&mut cmd);
+        assert!(out.status.success(), "{cmd:?}: {out:?}");
+        let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.stdout, serde_json::to_vec(&data).unwrap());
+        data
+    };
+    let assert_files = |expected: &Value| {
+        for (path, field) in [(&resumed_plan, "resume_plan"), (&pending, "pending")] {
+            // The historical coordinator used compact Python JSON with ensure_ascii enabled.
+            let bytes = expected[field]
+                .to_string()
+                .replace('é', r"\u00e9")
+                .replace('雪', r"\u96ea")
+                .replace('😀', r"\ud83d\ude00")
+                .replace('\u{7f}', r"\u007f");
+            assert_eq!(fs::read(path).unwrap(), bytes.as_bytes(), "{path:?}");
+        }
+    };
+    let prepare_once = |event: &str, selection_calls: &str| {
+        let out = invoke(prepare().env("GITHUB_EVENT_NAME", event));
+        assert!(
+            out.status.success() && out.stdout.is_empty(),
+            "{event}: {out:?}"
+        );
+        let actual = fs::read_to_string(&calls).unwrap();
+        assert_eq!(actual, selection_calls, "{event} selection calls");
+    };
+    let producer = runner.join("compiler-producer");
+    fs::create_dir(&producer).unwrap();
+    fs::write(producer.join("marker"), "producer").unwrap();
+    let source = format!("{}\n", serde_json::to_string_pretty(&historical).unwrap());
+    fs::write(&input, &source).unwrap();
+    assert_eq!(
+        query(false),
+        json!({"lanes":[0,2],"units":["A","B",unicode],"lane_units":{"0":["A"],"2":["A","B",unicode]}})
+    );
+    let legacy = query(true);
+    let selection_calls = fs::read_to_string(&calls).unwrap();
+    assert!(selection_calls.lines().any(|name| name == "gh"));
+    assert_eq!(
+        legacy["pending"],
+        json!({"lanes":[0,2],"units":["A",unicode],"lane_units":{"0":["A"],"2":["A",unicode]}})
+    );
+    let seeds = &legacy["resume_plan"]["compiler_dag"]["seeds"];
+    let inherited_owner = format!("{prior_version}/mathlib-B.tar.gz");
+    assert!(seeds["owners"].get("A").is_none());
+    assert_eq!(seeds["owners"]["B"], inherited_owner);
+    assert_eq!(
+        seeds["rows"][&inherited_owner],
+        historical["inherited"]["B"]
+    );
+
+    prepare_once("schedule", &selection_calls);
+    assert_files(&legacy);
+
+    // The current Release advertises the legacy archive name for the planned shard.
+    let archive = resume_shard_archive(&fingerprint);
+    let archive_sha = digest(&archive);
+    let asset = "mathlib-A.tar.gz";
+    assert!(!source.contains(asset));
+    dir.file("asset-1", &archive);
+    let release_assets = dir.file(
+        "worker-assets",
+        json!([{"id":1,"name":asset,"state":"uploaded",
+            "size":archive.len(),"digest":format!("sha256:{archive_sha}")}])
+        .to_string(),
+    );
+    assert_eq!(
+        query(false),
+        json!({"lanes":[2],"units":["A","B",unicode],"lane_units":{"2":["A","B",unicode]}})
+    );
+    let legacy = query(true);
+    let selection_calls = fs::read_to_string(&calls).unwrap();
+    assert_eq!(
+        legacy["pending"],
+        json!({"lanes":[2],"units":[unicode],"lane_units":{"2":[unicode]}})
+    );
+    let dag = &legacy["resume_plan"]["compiler_dag"];
+    assert!(dag["units"].get("A").is_none() && dag["units"].get("B").is_none());
+    assert_eq!(dag["units"][unicode]["deps"], json!([]));
+    let current = &historical["version"];
+    let recovered_owner = format!("{}/{asset}", current.as_str().unwrap());
+    assert_eq!(
+        dag["seeds"],
+        json!({"owners":{"A":recovered_owner,"B":inherited_owner},"rows":{
+            (recovered_owner.clone()):{"asset":asset,"key":"mathlib-A","members":["A"],
+                "fingerprint":fingerprint,"version":current,"sha256":archive_sha,"bytes":archive.len()},
+            (inherited_owner):historical["inherited"]["B"]
+        }})
+    );
+    prepare_once("schedule", &selection_calls);
+    assert_files(&legacy);
+    assert_eq!(fs::read_to_string(&input).unwrap(), source);
+    assert_eq!(
+        fs::read_to_string(producer.join("marker")).unwrap(),
+        "producer"
+    );
+    assert!(!resume.join("compiler-producer").exists());
+
+    // Block each write in turn. A directory collision is deterministic even for root.
+    fs::remove_file(&resumed_plan).unwrap();
+    fs::create_dir(&resumed_plan).unwrap();
+    fs::write(&pending, "previous pending").unwrap();
+    reject(&mut prepare());
+    assert!(resumed_plan.is_dir());
+    assert_eq!(fs::read_to_string(&pending).unwrap(), "previous pending");
+    fs::remove_dir(&resumed_plan).unwrap();
+    fs::remove_file(&pending).unwrap();
+    fs::create_dir(&pending).unwrap();
+    reject(&mut prepare());
+    assert!(pending.is_dir());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&resumed_plan).unwrap()).unwrap(),
+        legacy["resume_plan"]
+    );
+    fs::remove_dir(&pending).unwrap();
+    prepare_once("workflow_dispatch", &selection_calls);
+    assert_files(&legacy);
+    fs::remove_file(release_assets).unwrap();
+
+    fs::write(&input, coherent.to_string()).unwrap();
+    let mut plain = query(false);
+    let with_receipts = query(true);
+    let selection_calls = fs::read_to_string(&calls).unwrap();
+    assert_eq!(
+        selection_calls
+            .lines()
+            .filter(|name| *name == "node")
+            .count(),
+        1
+    );
+    assert!(plain.get("receipts").is_none());
+    plain["receipts"] = json!({});
+    assert_eq!(
+        with_receipts,
+        json!({"pending":plain,"resume_plan":coherent})
+    );
+    prepare_once("push", &selection_calls);
+    assert_files(&with_receipts);
+
+    let mut cached = coherent.clone();
+    let context = "e".repeat(64);
+    let unit_key = digest(
+        json!([
+            "lean-compiler-unit-v3",
+            cached["mathlib"],
+            [["A", cached["targets"]["A"]["key"]]],
+            context
+        ])
+        .to_string()
+        .as_bytes(),
+    );
+    let cache_id = digest(
+        json!(["lean-compiler-checkpoint-v3", unit_key, []])
+            .to_string()
+            .as_bytes(),
+    );
+    let units = cached["compiler_dag"]["units"].as_object_mut().unwrap();
+    let mut unit = units.remove("A").unwrap();
+    unit["context"] = json!(context);
+    units.insert(unit_key.clone(), unit);
+    units.get_mut("B").unwrap()["deps"] = json!([unit_key]);
+    let cache_sha = "f".repeat(64);
+    let cache_bytes = 143;
+    dir.file(
+        "resume-cache-units",
+        json!([{"id":cache_id,"sha256":cache_sha,"bytes":cache_bytes}]).to_string(),
+    );
+    fs::write(&input, cached.to_string()).unwrap();
+    let mut pending_with_cache = query(false);
+    assert!(pending_with_cache.get("receipts").is_none());
+    let unit_asset = format!("compiler-unit-{unit_key}.tar.gz");
+    pending_with_cache["receipts"] = json!({(unit_key.clone()):{
+        "artifact_kind":"compiler","asset":unit_asset,"bytes":cache_bytes,"cache_id":cache_id,
+        "fingerprint":unit_key,"key":unit_asset,"members":["A"],"sha256":cache_sha,
+        "version":"actions-cache"
+    }});
+    let expected = json!({"pending":pending_with_cache,"resume_plan":cached});
+    assert_eq!(query(true), expected);
+    let selection_calls = fs::read_to_string(&calls).unwrap();
+    prepare_once("push", &selection_calls);
+    assert_files(&expected);
+}
+
+fn resume_shard_archive(fingerprint: &str) -> Vec<u8> {
+    let gzip = flate2::GzBuilder::new()
+        .filename(fingerprint)
+        .write(Vec::new(), flate2::Compression::fast());
+    let mut archive = tar::Builder::new(gzip);
+    let manifest = br#"{"A":{"build":".","paths":["lib/lean/A.olean"]}}"#;
+    for (path, data) in [
+        ("shard-members.json", &manifest[..]),
+        ("lib/lean/A.olean", &b"fixture compiler output"[..]),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(data.len() as u64);
+        archive.append_data(&mut header, path, data).unwrap();
+    }
+    archive.into_inner().unwrap().finish().unwrap()
 }
 
 fn compiler_unit_receipts() {
@@ -3219,8 +3524,13 @@ fn node(args: &[&str]) {
             "unit",
             path,
         ] => {
-            if Path::new("receipt-units").exists() {
-                fs::copy("receipt-units", path).unwrap();
+            let inventory = if env::var_os("TRACE_COMPILER_RESUME").is_some() {
+                "resume-cache-units"
+            } else {
+                "receipt-units"
+            };
+            if Path::new(inventory).exists() {
+                fs::copy(inventory, path).unwrap();
             } else {
                 fs::write(path, "[]").unwrap();
             }
@@ -3430,9 +3740,25 @@ fn gh(args: &[&str]) {
 }
 
 fn main() {
-    let argv: Vec<_> = env::args().collect();
-    let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
-    match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
+    let argv: Vec<_> = env::args_os().collect();
+    let name = Path::new(&argv[0]).file_name().unwrap().to_str().unwrap();
+    match &argv[1..] {
+        [option, program]
+            if name.starts_with("compiler_checkout-") && option == "--installed-resume" =>
+        {
+            let program = Path::new(program);
+            assert!(program.is_absolute() && program.is_file(), "{program:?}");
+            pending_compiler_lanes(program);
+            println!("Installed compiler pending lanes and resume preparation passed");
+            return;
+        }
+        _ => {}
+    }
+    let args: Vec<_> = argv[1..].iter().map(|arg| arg.to_str().unwrap()).collect();
+    if env::var_os("TRACE_COMPILER_RESUME").is_some() && matches!(name, "git" | "gh" | "node") {
+        append("resume-calls", name);
+    }
+    match name {
         "inspector" => inspector::inspector(&args),
         "git" if env::var_os("CATALOG_CASE").is_some() => {
             append("stages", "git");
@@ -3488,7 +3814,7 @@ fn main() {
             catalog_requires_no_python_and_never_creates_on_interruption();
             println!("Catalog interruption, refusal and creation passed");
             restore::exercise();
-            pending_compiler_lanes();
+            pending_compiler_lanes(Path::new(PUBLISHER));
             worker::exercise();
             compiler_unit_receipts();
             replay_saved_compiler_plan(PUBLISHER, "replay-compiler-plan");
@@ -3521,7 +3847,7 @@ fn main() {
                 compiler_checkout_with_history(mode);
             }
             println!(
-                "Module inventory, source keys, published compiler and Report restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, module plan action, shard batches, unit receipts and compiler workers passed",
+                "Module inventory, source keys, published compiler and Report restores, Inspector preparation, scoped workspace, target projection, report checkout, {} compiler history cases, 20 replay cases, module plan action, shard batches, compiler resume preparation, unit receipts and compiler workers passed",
                 cases.len()
             );
         }

@@ -22,17 +22,17 @@ type Local = BTreeMap<String, Option<String>>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    mathlib: String,
-    source: Option<String>,
-    wanted: BTreeSet<String>,
-    targets: Local,
-    runtime_files: Option<PathBuf>,
+pub(super) struct Request {
+    pub(super) mathlib: String,
+    pub(super) source: Option<String>,
+    pub(super) wanted: BTreeSet<String>,
+    pub(super) targets: Local,
+    pub(super) runtime_files: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
-struct Native {
-    keys: BTreeMap<String, String>,
+struct Native<K = String> {
+    keys: BTreeMap<String, K>,
     units: Ordered,
 }
 
@@ -43,12 +43,12 @@ struct History {
 }
 
 #[derive(Default, Serialize)]
-struct Resolved {
-    matches: BTreeSet<String>,
-    units: Units,
+pub(super) struct Resolved {
+    pub(super) matches: BTreeSet<String>,
+    pub(super) units: Units,
 }
 
-fn resolve(
+pub(super) fn resolve(
     request: Request,
     attempt: &mut batch::Attempt<'_>,
     environment: &impl Fn(&str) -> String,
@@ -69,7 +69,36 @@ fn resolve(
     let Some(hit) = reader.read(source.as_deref(), false)? else {
         return Ok(Resolved::default());
     };
-    let Native { keys, units } = serde_json::from_slice(&hit.body)?;
+    let Native { keys, units } = match serde_json::from_slice(&hit.body) {
+        Ok(value) => value,
+        Err(error) => {
+            // Only inspect failed decodes. Do not sort a successful catalog
+            // or change the first owner of overlapping Report members.
+            let body: serde_json::Value = serde_json::from_slice(&hit.body)?;
+            for field in ["keys", "units"] {
+                let Some(value) = body.get(field) else { break };
+                if !value.is_object() {
+                    return Err(super::catalog_reader::InvalidMapping.into());
+                }
+            }
+            // Non-string keys cannot match a checkout digest. An unrelated
+            // one must not discard a valid hit. A touched sibling without
+            // a string key still fails validation before any installation.
+            let raw: Native<serde_json::Value> =
+                serde_json::from_slice(&hit.body).map_err(|_| error)?;
+            Native {
+                keys: raw
+                    .keys
+                    .into_iter()
+                    .filter_map(|(name, key)| match key {
+                        serde_json::Value::String(key) => Some((name, key)),
+                        _ => None,
+                    })
+                    .collect(),
+                units: raw.units,
+            }
+        }
+    };
     let pinned = source.is_some();
     let mut groups = vec![units.0];
     // A pinned restore never examines inherited receipts, even when the
@@ -266,6 +295,25 @@ mod tests {
             read(&service, complete, 1, |_, _| panic!()).unwrap().units,
             result.units
         );
+    }
+
+    #[test]
+    fn unrelated_bad_keys_do_not_discard_valid_units() -> Result<()> {
+        for bad in [Value::Null, json!(["no"]), json!({"key":1})] {
+            let mut q = lookup(true);
+            q.targets.insert("B".into(), Some("2".repeat(64)));
+            let mut data = catalog();
+            data["keys"]["Z"] = bad.clone();
+            let selected = read(&shared(&data), q, 2, |_, _| panic!())?;
+            assert_eq!(selected.units.len(), 1);
+            assert_eq!(selected.matches, BTreeSet::from(["A".into()]));
+            data["keys"]["B"] = bad.clone();
+            assert!(read(&shared(&data), lookup(true), 2, |_, _| Ok(Local::new())).is_err());
+            data["keys"]["A"] = bad;
+            let missed = read(&shared(&data), lookup(true), 2, |_, _| panic!())?;
+            assert!(missed.matches.is_empty() && missed.units.is_empty());
+        }
+        Ok(())
     }
 
     #[test]

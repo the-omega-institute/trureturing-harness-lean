@@ -9,6 +9,51 @@
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 pub(crate) use crate::publication_bytes::{equal_bytes, joined, lowercase_hex, report_digest};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
+    skip == (starter || (!exists && count >= 900))
+))]
+pub(crate) fn occupied_part(exists: bool, starter: bool, count: usize) -> bool {
+    starter || (!exists && count >= 900)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (members && fingerprint),
+))]
+pub(crate) fn group_matches(members: bool, fingerprint: bool) -> bool {
+    members && fingerprint
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (members && fingerprint && assembly && (!report || key)),
+))]
+fn receipt_matches(
+    members: bool,
+    fingerprint: bool,
+    assembly: bool,
+    report: bool,
+    key: bool,
+) -> bool {
+    group_matches(members, fingerprint) && assembly && (!report || key)
+}
+
+// Physical identity is confirmed by the planner, independently of semantic
+// reuse. A carried row may live in a much older publication.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn matches_plan(
+    row: &serde_json::Value,
+    shard: &serde_json::Value,
+    report: bool,
+) -> bool {
+    receipt_matches(
+        row["members"] == shard["members"],
+        row["fingerprint"] == shard["fingerprint"],
+        shard.get("assembly").is_none() || row["assembly"] == shard["assembly"],
+        report,
+        shard["key"].is_string() && row["key"] == shard["key"],
+    )
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
     value@.len() == 40 && forall|j: int| 0 <= j < value@.len() ==>
         (('0' as u8) <= (#[trigger] value@[j]) <= ('9' as u8) || ('a' as u8) <= value@[j] <= ('f' as u8))

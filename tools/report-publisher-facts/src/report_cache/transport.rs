@@ -1,6 +1,8 @@
 #![cfg(not(verus_keep_ghost))]
 //! HTTP boundary for the Report cache. Blob requests carry no GitHub headers.
+use super::release::Asset;
 use super::{redirect_get, retry_ms, Phase};
+use crate::asset_policy::authorize;
 use serde_json::{json, Value};
 use std::{
     env, fmt,
@@ -17,7 +19,7 @@ use ureq::{
 #[derive(Clone, Debug)]
 pub(super) struct Failure {
     pub status: Option<u16>,
-    interrupted: bool,
+    pub(super) interrupted: bool,
     pub corrupt: bool,
     delay: Option<u64>,
     exhausted: bool,
@@ -25,7 +27,6 @@ pub(super) struct Failure {
     category: &'static str,
 }
 impl Failure {
-    #[cfg(test)]
     pub(super) fn http(status: u16) -> Self {
         Self {
             status: Some(status),
@@ -62,7 +63,17 @@ impl Failure {
         };
         println!("Report cache protected inventory page {page}{quota}{backoff} failed: {self}");
     }
-    fn interrupted() -> Self {
+    pub(super) fn retry_catalog(&self, attempt: u8) -> Option<Duration> {
+        super::catalog_delay(
+            self.status.unwrap_or_default(),
+            self.interrupted,
+            self.inventory_wait.is_some(),
+            attempt,
+        )
+        .map(|n| Duration::from_secs(u64::from(n)))
+    }
+
+    pub(super) fn interrupted() -> Self {
         Self {
             interrupted: true,
             ..Self::invalid("fetch failed")
@@ -92,6 +103,28 @@ impl From<io::Error> for Failure {
 }
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 
+// The caller supplies a private anonymous file. A cache retry or Release
+// fallback must start from an empty file, including after a short write.
+pub(super) fn write_verified(
+    mut file: &std::fs::File,
+    write: impl FnOnce(&mut &std::fs::File) -> Result<()>,
+) -> Result<()> {
+    use std::io::Seek;
+    if file.metadata()?.len() != 0 {
+        return Err(Failure::invalid("nonempty download destination"));
+    }
+    file.rewind()?;
+    match write(&mut file) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // A failed truncation leaves a nonempty file. The guard above
+            // will refuse any retry or fallback without masking this error.
+            let _ = file.set_len(0);
+            Err(error)
+        }
+    }
+}
+
 fn retry_after(value: &str, now: SystemTime) -> Option<u64> {
     if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
         return Some(
@@ -113,8 +146,44 @@ pub(super) trait Remote: Sync {
     fn rpc(&self, method: &'static str, args: Value) -> Result<Value>;
     fn get(&self, url: &str) -> Result<Box<dyn Read>>;
     fn put(&self, url: &str, size: u64, data: &mut dyn Read) -> Result<()>;
+    fn remaining(&self) -> Duration {
+        Duration::MAX
+    }
     fn wait(&self, delay: u64) {
         thread::sleep(Duration::from_millis(delay))
+    }
+}
+
+// A module lookup and its signed GET share the SDK retry window. Restart
+// at lookup after a transient GET failure. No retry diagnostics on stdout:
+// the owner is reading one JSON result per line.
+pub(super) fn module_request<T>(
+    remote: &impl Remote,
+    mut request: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    let start = Instant::now();
+    let mut backoff = 1000;
+    loop {
+        let err = match request() {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let remaining = Duration::from_secs(75)
+            .saturating_sub(start.elapsed())
+            .min(remote.remaining());
+        let Some(delay) = super::module_wait(
+            err.status.unwrap_or_default(),
+            err.interrupted,
+            err.delay,
+            backoff,
+            fastrand::u64(0..2000),
+            remaining.as_millis() as u64,
+        ) else {
+            return Err(err);
+        };
+        eprintln!("Retrying Actions Cache module read in {delay}ms");
+        remote.wait(delay);
+        backoff = (backoff * 2).min(16_000);
     }
 }
 
@@ -274,9 +343,20 @@ fn release_get(
     label: &str,
     url: &str,
     remaining: impl Fn() -> Duration,
+    get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
+    wait: impl FnMut(Duration),
+) -> Result<Value> {
+    decoded(release_response(label, url, true, remaining, get, wait)?)
+}
+
+fn release_response(
+    label: &str,
+    url: &str,
+    authenticated: bool,
+    remaining: impl Fn() -> Duration,
     mut get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
     mut wait: impl FnMut(Duration),
-) -> Result<Value> {
+) -> Result<Response<Body>> {
     let budget = || Failure {
         inventory_wait: Some(Duration::MAX),
         ..Failure::invalid("Release read deadline exhausted")
@@ -288,8 +368,8 @@ fn release_get(
         }
         let reply = get(url, timeout)?;
         let code = reply.status().as_u16();
-        if reply.status().is_success() {
-            return decoded(reply);
+        if reply.status().is_success() || code == 302 {
+            return Ok(reply);
         }
         let (parts, body) = reply.into_parts();
         let mut headers = std::collections::BTreeMap::new();
@@ -309,13 +389,12 @@ fn release_get(
                 .map_err(|_| Failure::invalid("invalid GitHub rate limit header"))
         };
         let mut suggested = delay_for("")?;
-        if code == 403 && suggested.is_none() {
+        if authenticated && code == 403 && suggested.is_none() {
             let mut message = Vec::new();
-            let read = body.into_reader().take(8192).read_to_end(&mut message);
+            // The body only supplies an optional quota hint. A disconnect
+            // here cannot turn an observed 403 into a retryable transport error.
+            let _ = body.into_reader().take(8192).read_to_end(&mut message);
             suggested = delay_for(&String::from_utf8_lossy(&message))?;
-            if suggested.is_none() {
-                read?;
-            }
         }
         let Some(seconds) = suggested else {
             return Err(Failure {
@@ -339,9 +418,80 @@ fn release_get(
 
 pub(super) struct Http {
     agent: Agent,
+    deadline: Option<Instant>,
     requests: [AtomicUsize; 4],
 }
 impl Http {
+    pub(super) fn release_asset(
+        &self,
+        asset: &Asset<'_>,
+        dest: &std::fs::File,
+        deadline: Instant,
+        credential: &str,
+    ) -> Result<()> {
+        asset.transfer(
+            dest,
+            deadline,
+            |req| self.asset_request(req, deadline, credential),
+            thread::sleep,
+        )
+    }
+
+    pub(super) fn release_header(
+        &self,
+        asset: &Asset<'_>,
+        deadline: Instant,
+        credential: &str,
+    ) -> Result<[u8; 75]> {
+        asset.header(
+            deadline,
+            |req| self.asset_request(req, deadline, credential),
+            thread::sleep,
+        )
+    }
+
+    fn asset_request(
+        &self,
+        req: super::release::Request<'_>,
+        deadline: Instant,
+        credential: &str,
+    ) -> Result<Response<Body>> {
+        release_response(
+            "Module Release asset",
+            req.url,
+            req.api,
+            || deadline.saturating_duration_since(Instant::now()),
+            |url, timeout| {
+                let mut get = self
+                    .agent
+                    .get(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build();
+                if req.api {
+                    if !authorize(
+                        req.api,
+                        url.starts_with("https://api.github.com/"),
+                        credential.len() > 7,
+                    ) {
+                        return Err(Failure::invalid("invalid Release API request"));
+                    }
+                    get = get
+                        .header("Authorization", credential)
+                        .header("Accept", "application/octet-stream");
+                }
+                if req.refresh {
+                    get = get.header("Cache-Control", "no-cache");
+                }
+                if let Some(range) = &req.range {
+                    get = get.header("Range", range);
+                }
+                get.call().map_err(|_| Failure::interrupted())
+            },
+            thread::sleep,
+        )
+    }
+
     // The compiler index comes from the Release reader. Its retry and timeout
     // policy differs from the Report action's own inventory.
     pub(super) fn compiler_page(&self, page: u64, deadline: Instant) -> Result<Vec<Value>> {
@@ -391,16 +541,118 @@ impl Http {
             .new_agent();
         Self {
             agent,
+            deadline: None,
             requests: Default::default(),
         }
     }
+    pub(super) fn bounded(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::new()
+        }
+    }
+
+    fn timeout(&self, limit: Duration) -> Result<Duration> {
+        let time = self.deadline.map_or(limit, |d| {
+            d.saturating_duration_since(Instant::now()).min(limit)
+        });
+        if time.is_zero() {
+            return Err(Failure::invalid("Release operation deadline exhausted"));
+        }
+        Ok(time)
+    }
+
+    // All destinations are fixed here. A signed blob URL must never receive
+    // the publisher credential. A lost response is reconciled by the caller.
+    pub(super) fn create_report_volume(&self, credential: &str, page: &Value) -> Result<Value> {
+        let bytes = page.to_string();
+        decoded(release_response(
+            "Create Report Release",
+            "https://api.github.com/repos/the-omega-institute/trureturing/releases",
+            true,
+            || self.remaining(),
+            |url, timeout| {
+                self.agent
+                    .post(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Authorization", credential)
+                    .content_type("application/json")
+                    .send(bytes.as_bytes())
+                    .map_err(|_| Failure::invalid("Report Release creation failed"))
+            },
+            thread::sleep,
+        )?)
+    }
+
+    pub(super) fn upload_report(
+        &self,
+        credential: &str,
+        id: u64,
+        name: &str,
+        bytes: u64,
+        file: &mut std::fs::File,
+    ) -> Result<Value> {
+        if !crate::asset_policy::segment(name) || id == 0 {
+            return Err(Failure::invalid("invalid Report upload address"));
+        }
+        let url=format!("https://uploads.github.com/repos/the-omega-institute/trureturing/releases/{id}/assets?name={name}");
+        use std::io::Seek;
+        decoded(release_response(
+            "Upload Report asset",
+            &url,
+            true,
+            || self.remaining(),
+            |url, timeout| {
+                file.rewind()?;
+                self.agent
+                    .post(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Authorization", credential)
+                    .content_type("application/octet-stream")
+                    .header("Content-Length", bytes.to_string())
+                    .send(SendBody::from_reader(&mut *file))
+                    .map_err(|_| Failure::invalid("Report asset upload failed"))
+            },
+            thread::sleep,
+        )?)
+    }
+
+    pub(super) fn catalog(&self, url: &str, credential: &str) -> Result<Value> {
+        release_get(
+            "Module Release",
+            url,
+            || self.remaining(),
+            |url, timeout| {
+                self.agent
+                    .get(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Accept", "application/vnd.github+json")
+                    .header("Authorization", credential)
+                    .call()
+                    .map_err(|error| match error {
+                        ureq::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                            Failure::interrupted()
+                        }
+                        _ => Failure::invalid("GitHub catalog request failed"),
+                    })
+            },
+            thread::sleep,
+        )
+    }
+
     fn read(&self, url: &str, inventory: bool) -> Result<Response<Body>> {
         follow_get(https(url)?, inventory, |uri, authorized, remaining| {
             let mut request = self
                 .agent
                 .get(uri)
                 .config()
-                .timeout_global(Some(remaining))
+                .timeout_global(Some(self.timeout(remaining)?))
                 .build();
             if inventory {
                 request = request.header("Accept", "application/vnd.github+json");
@@ -428,6 +680,11 @@ fn auth(name: &str) -> Result<String> {
     Ok(format!("Bearer {value}"))
 }
 impl Remote for Http {
+    fn remaining(&self) -> Duration {
+        self.deadline.map_or(Duration::MAX, |d| {
+            d.saturating_duration_since(Instant::now())
+        })
+    }
     fn page(&self, prefix: &str, page: u64) -> Result<Value> {
         // Prefixes have already passed the family and digest parser.
         self.requests[0].fetch_add(1, Relaxed);
@@ -446,6 +703,9 @@ impl Remote for Http {
         decoded(
             self.agent
                 .post(&dest)
+                .config()
+                .timeout_global(Some(self.timeout(REQUEST_TIMEOUT)?))
+                .build()
                 .header("Authorization", auth("ACTIONS_RUNTIME_TOKEN")?)
                 .content_type("application/json")
                 .send(args.to_string().as_bytes())
@@ -528,6 +788,107 @@ mod tests {
             assert_eq!(err.status, Some(status));
         }
         assert!(compiler_inventory(1, || Duration::ZERO, |_, _| panic!(), |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn retry_rewinds_an_empty_download_and_never_truncates_a_completed_one() {
+        use std::io::{Seek, Write};
+        let mut dest = tempfile::tempfile().unwrap();
+        let error = write_verified(&dest, |out| {
+            out.write_all(b"partial")?;
+            Err(Failure::interrupted())
+        })
+        .unwrap_err();
+        assert!(error.interrupted);
+        assert_eq!(dest.metadata().unwrap().len(), 0);
+        write_verified(&dest, |out| {
+            out.write_all(b"retry")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(write_verified(&dest, |_| panic!("overwrite")).is_err());
+        dest.rewind().unwrap();
+        let mut data = Vec::new();
+        dest.read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"retry");
+    }
+
+    #[test]
+    fn truncated_denial_keeps_the_status_and_never_retries_a_catalog() {
+        struct Cut;
+        impl Read for Cut {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+        let error = release_get(
+            "catalog",
+            "",
+            || Duration::from_secs(600),
+            |_, _| {
+                Ok(Response::builder()
+                    .status(403)
+                    .body(Body::builder().reader(Cut))
+                    .unwrap())
+            },
+            |_| panic!("denial must not wait"),
+        )
+        .unwrap_err();
+        assert_eq!(error.status, Some(403));
+        assert!(error.retry_catalog(0).is_none());
+    }
+
+    #[test]
+    fn only_api_denials_use_the_body_and_quota_can_outlast_one_attempt() {
+        for authenticated in [false, true] {
+            let mut waits = vec![];
+            let mut calls = 0;
+            let err = release_response(
+                "release",
+                "",
+                authenticated,
+                || Duration::from_secs(600),
+                |_, timeout| {
+                    assert_eq!(timeout, Duration::from_secs(120));
+                    calls += 1;
+                    let response = Response::builder().status(403);
+                    Ok(match calls {
+                        1 => response
+                            .header("Retry-After", "150")
+                            .body(Body::builder().data(""))
+                            .unwrap(),
+                        2 => response.body(Body::builder().data("rate limit")).unwrap(),
+                        _ => response.body(Body::builder().data("denied")).unwrap(),
+                    })
+                },
+                |d| waits.push(d.as_secs()),
+            )
+            .unwrap_err();
+            assert_eq!(err.status, Some(403));
+            assert_eq!(
+                waits,
+                if authenticated {
+                    vec![150, 120]
+                } else {
+                    vec![150]
+                }
+            );
+        }
+        for status in [500, 502, 503, 504] {
+            let error = Failure::http(status);
+            assert_eq!(
+                (0..5)
+                    .filter_map(|i| error.retry_catalog(i))
+                    .map(|d| d.as_secs())
+                    .collect::<Vec<_>>(),
+                [1, 2, 4]
+            );
+        }
+        assert_eq!(
+            Failure::interrupted().retry_catalog(0),
+            Some(Duration::from_secs(1))
+        );
+        assert!(Failure::http(404).retry_catalog(0).is_none());
     }
 
     fn redirect(status: u16, location: &str) -> Response<&'static str> {

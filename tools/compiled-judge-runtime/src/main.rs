@@ -2,6 +2,7 @@
 
 mod archives;
 mod bindonly;
+mod child_group;
 mod composition;
 mod frontier;
 #[path = "lake/guard.rs"]

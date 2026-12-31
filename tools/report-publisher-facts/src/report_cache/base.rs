@@ -1,0 +1,1005 @@
+//! Read the current compiler, base Report and its paired compiler exactly
+//! once per lane. Only the index has a 128 MiB limit. A shard can point to a
+//! much older physical Release, which is consulted only on a cache miss.
+#[cfg(verus_keep_ghost)]
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+// @actions/cache 5.3.0 permits reads in "write" and unrecognized modes.
+// Disabling a module lookup must leave its pinned Release available.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (flag@ == "1".spec_bytes() &&
+        mode@ != "none".spec_bytes() && mode@ != "write-only".spec_bytes()),
+))]
+fn module_reads(flag: &[u8], mode: &[u8]) -> bool {
+    use crate::publication_policy::equal_bytes;
+    equal_bytes(flag, "1".as_bytes())
+        && !equal_bytes(mode, "none".as_bytes())
+        && !equal_bytes(mode, "write-only".as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (flag@ == "1".spec_bytes() &&
+        mode@ != "none".spec_bytes() && mode@ != "read".spec_bytes()),
+))]
+fn module_writes(flag: &[u8], mode: &[u8]) -> bool {
+    use crate::publication_policy::equal_bytes;
+    equal_bytes(flag, "1".as_bytes())
+        && !equal_bytes(mode, "none".as_bytes())
+        && !equal_bytes(mode, "read".as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (uploaded && valid && size > 0 && (!index || size <= 134217728)),
+))]
+fn complete(index: bool, uploaded: bool, valid: bool, size: u64) -> bool {
+    uploaded && valid && size > 0 && (!index || size <= 128 * 1024 * 1024)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires release.requires(()),
+    ensures
+        hit ==> res is Ok,
+        !hit ==> release.ensures((), res),
+))]
+fn resolve<E>(hit: bool, release: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    if hit {
+        return Ok(());
+    }
+    release()
+}
+
+enum ProbeError<E> {
+    Read(E),
+    Conflict,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn reconciled<E, F: Fn(usize) -> Result<Option<Vec<u8>>, E>>(
+        read: F, i: usize, prior: Option<Vec<u8>>, current: Option<Vec<u8>>,
+    ) -> bool {
+        (read.ensures((i,), Ok(None)) && current == prior)
+        || (exists|digest: Vec<u8>| #[trigger] read.ensures((i,), Ok(Some(digest)))
+            && match prior {
+                None => current == Some(digest),
+                Some(first) => current == prior && first@ == digest@,
+            })
+    }
+}
+
+// One observation per missing group in this volume. Keep the first
+// digest across volumes. On failure the prefix is consistent and no
+// digest at or after the failing position has been committed.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires forall|i: usize| i < old(seen).len() ==> #[trigger] read.requires((i,)),
+    ensures
+        seen.len() == old(seen).len(),
+        match result {
+            Ok(()) => forall|j: usize| j < seen.len() ==>
+                #[trigger] reconciled(read,j,old(seen)@[j as int],seen@[j as int]),
+            Err((i, reason)) => {
+                i < seen.len()
+                && (forall|j: usize| j < i ==>
+                    #[trigger] reconciled(read,j,old(seen)@[j as int],seen@[j as int]))
+                && (forall|j: int| i <= j < seen.len() ==>
+                    #[trigger] seen@[j] == old(seen)@[j])
+                && match reason {
+                    ProbeError::Read(e) => read.ensures((i,), Err(e)),
+                    ProbeError::Conflict => old(seen)@[i as int] is Some &&
+                        exists|digest: Vec<u8>| #[trigger] read.ensures((i,), Ok(Some(digest)))
+                            && (old(seen)@[i as int]->Some_0)@ != digest@,
+                }
+            }
+        },
+))]
+fn scan<E>(
+    seen: &mut Vec<Option<Vec<u8>>>,
+    read: impl Fn(usize) -> Result<Option<Vec<u8>>, E>,
+) -> Result<(), (usize, ProbeError<E>)> {
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= seen.len() == old(seen).len(),
+            forall|j: usize| j < seen.len() ==> #[trigger] read.requires((j,)),
+            forall|j: usize| j < i ==>
+                #[trigger] reconciled(read,j,old(seen)@[j as int],seen@[j as int]),
+            forall|j: int| i <= j < seen.len() ==> #[trigger] seen@[j] == old(seen)@[j],
+        decreases seen.len() - i,
+    ))]
+    while i < seen.len() {
+        match read(i) {
+            Err(e) => return Err((i, ProbeError::Read(e))),
+            Ok(None) => (),
+            Ok(Some(digest)) => match &seen[i] {
+                Some(first) => {
+                    if !crate::publication_policy::equal_bytes(first, &digest) {
+                        return Err((i, ProbeError::Conflict));
+                    }
+                }
+                None => seen[i] = Some(digest),
+            },
+        }
+        i += 1;
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (2 <= part < 10000000),
+))]
+fn report_volume(part: u64) -> bool {
+    2 <= part && part < 10_000_000
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::Catalog;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use native::{outstanding, Checkpoints, Publications, Reader};
+
+#[cfg(not(verus_keep_ghost))]
+mod native {
+    use super::super::{
+        release::Asset,
+        sdk::{self, Compression},
+        transport::{Failure, Http, Remote},
+    };
+    use crate::{
+        asset_policy::segment, operation_budget, policy, publication_policy::addressed_tag,
+        unique_json,
+    };
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::{BTreeSet, HashMap, HashSet},
+        env, fs,
+        io::{Read, Seek},
+        process::Command,
+        rc::Rc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    const PREFIX: &str = "lean-modules-";
+
+    pub(crate) trait Publications {
+        fn index(&mut self, tag: &str, compiler: bool) -> Result<Value>;
+        fn shard(
+            &mut self,
+            combined: bool,
+            version: &str,
+            asset: &str,
+            key: &str,
+            sha: &str,
+            size: u64,
+            dest: &fs::File,
+        ) -> Result<()>;
+    }
+
+    struct Entry {
+        id: u64,
+        size: u64,
+        sha: String,
+    }
+
+    fn entry(row: &Value, index: bool) -> Result<Entry> {
+        let size = row["size"].as_u64().unwrap_or_default();
+        let digest = row["digest"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("sha256:"))
+            .unwrap_or_default();
+        if !super::complete(
+            index,
+            row["state"] == "uploaded",
+            policy::report_digest(digest.as_bytes()),
+            size,
+        ) {
+            return Err("incomplete Release asset".into());
+        }
+        Ok(Entry {
+            id: row["id"]
+                .as_u64()
+                .filter(|&i| i > 0)
+                .ok_or("missing Release asset id")?,
+            size,
+            sha: digest.to_owned(),
+        })
+    }
+
+    fn version_source(tag: &str, report: bool, parts: bool) -> Result<&str> {
+        let main = match tag.split_once("-part-") {
+            Some((v, part))
+                if parts
+                    && !part.starts_with('0')
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && (part.len() > 1 || part > "1") =>
+            {
+                v
+            }
+            Some(_) => return Err("invalid module Release part".into()),
+            None => tag,
+        };
+        let source = main
+            .strip_prefix(PREFIX)
+            .and_then(|s| s.get(..40))
+            .ok_or("invalid module Release tag")?;
+        if !addressed_tag(main.as_bytes(), source.as_bytes(), report) {
+            return Err("invalid module Release tag".into());
+        }
+        Ok(source)
+    }
+
+    pub(crate) type Catalog = Rc<HashMap<String, Value>>;
+
+    pub(crate) trait Checkpoints {
+        fn volumes(&self, version: &str) -> Result<Value>;
+        fn fresh(&mut self, version: &str) -> Result<Option<Catalog>>;
+        fn header(&self, tag: &str, name: &str, row: &Value, sha: &str) -> Result<[u8; 75]>;
+    }
+
+    fn candidates(version: &str, refs: Value) -> Result<Vec<String>> {
+        let prefix = format!("refs/tags/{version}-part-");
+        let mut tags = vec![version.to_owned()];
+        let mut seen = HashSet::new();
+        for row in refs.as_array().ok_or("invalid module Release refs")? {
+            let reference = row["ref"].as_str().ok_or("missing module Release ref")?;
+            let Some(suffix) = reference.strip_prefix(&prefix) else {
+                continue;
+            };
+            if suffix.starts_with('0') || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if suffix.parse().is_ok_and(super::report_volume) && seen.insert(suffix) {
+                tags.push(format!("{version}-part-{suffix}"));
+            }
+        }
+        Ok(tags)
+    }
+
+    fn checkpoint<'a>(
+        remote: &impl Checkpoints,
+        tag: &str,
+        name: &str,
+        row: &'a Value,
+        fingerprint: &str,
+    ) -> Result<Option<&'a str>> {
+        let raw = row["digest"].as_str().unwrap_or_default();
+        let sha = raw.strip_prefix("sha256:").unwrap_or(raw);
+        let size = row["size"].as_u64().unwrap_or_default();
+        if !super::complete(
+            false,
+            row["state"] == "uploaded",
+            policy::report_digest(sha.as_bytes()),
+            size,
+        ) {
+            return Ok(None);
+        }
+        let matches = match row["label"].as_str().filter(|l| !l.is_empty()) {
+            Some(label) => label == fingerprint,
+            None if size < 75 => false,
+            None => {
+                policy::report_header(&remote.header(tag, name, row, sha)?, fingerprint.as_bytes())
+            }
+        };
+        Ok(matches.then_some(sha))
+    }
+
+    // All missing groups remain candidates on every volume, including
+    // groups found earlier and groups assigned to another lane.
+    pub(crate) fn outstanding<'a>(
+        remote: &mut impl Checkpoints,
+        version: &str,
+        missing: &[(&'a str, &str, &str)],
+    ) -> Result<BTreeSet<&'a str>> {
+        version_source(version, true, false)?;
+        if missing.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut found = vec![None; missing.len()];
+        for tag in candidates(version, remote.volumes(version)?)? {
+            let Some(catalog) = remote.fresh(&tag)? else {
+                continue;
+            };
+            let read = |i: usize| -> Result<Option<Vec<u8>>> {
+                let (_, name, fingerprint) = missing[i];
+                let Some(row) = catalog.get(name) else {
+                    return Ok(None);
+                };
+                Ok(checkpoint(remote, &tag, name, row, fingerprint)?
+                    .map(|sha| sha.as_bytes().to_vec()))
+            };
+            match super::scan(&mut found, read) {
+                Ok(()) => (),
+                Err((_, super::ProbeError::Read(e))) => return Err(e),
+                Err((i, super::ProbeError::Conflict)) => {
+                    return Err(
+                        format!("conflicting partials for module shard: {}", missing[i].0).into(),
+                    );
+                }
+            }
+        }
+        Ok(missing
+            .iter()
+            .zip(found)
+            .filter_map(|(row, digest)| digest.is_none().then_some(row.0))
+            .collect())
+    }
+
+    pub(crate) struct Reader {
+        http: Http,
+        repo: String,
+        credential: String,
+        deadline: Instant,
+        codec: Option<Compression>,
+        catalogs: HashMap<String, Catalog>,
+        release_ids: HashMap<String, u64>,
+        absent: HashSet<String>,
+    }
+
+    fn decode_catalog(mut page: Value, tag: &str, compiler: bool) -> Result<(Catalog, bool)> {
+        let regular = page["prerelease"] == false;
+        if page["tag_name"] != tag || page["draft"] != false || (compiler && !regular) {
+            return Err("unexpected module Release".into());
+        }
+        let mut assets = HashMap::new();
+        for row in page["assets"]
+            .as_array_mut()
+            .ok_or("missing Release assets")?
+        {
+            let name = row["name"].as_str().ok_or("invalid Release asset")?;
+            if assets.insert(name.to_owned(), row.take()).is_some() {
+                return Err("duplicate Release asset".into());
+            }
+        }
+        Ok((Rc::new(assets), regular))
+    }
+
+    // ReportRemote retries only Release-tag metadata, including fresh
+    // source volumes. References and authorization errors fail at once.
+    fn metadata(
+        path: &str,
+        mut get: impl FnMut() -> std::result::Result<Value, Failure>,
+        remaining: impl Fn() -> Duration,
+        mut wait: impl FnMut(Duration),
+    ) -> std::result::Result<Value, Failure> {
+        let mut attempt = 0;
+        loop {
+            let error = match get() {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            };
+            if !path.starts_with("releases/tags/") {
+                return Err(error);
+            }
+            let Some(delay) = error.retry_catalog(attempt) else {
+                return Err(error);
+            };
+            if delay >= remaining() {
+                return Err(error);
+            }
+            wait(delay);
+            attempt += 1;
+        }
+    }
+
+    fn normalized(mode: &str) -> String {
+        // Match JS trim(): BOM is whitespace, NEXT LINE is not. Both
+        // recognized exclusions are ASCII. The module flag is literal.
+        mode.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
+            .to_ascii_lowercase()
+    }
+    fn cache_enabled(flag: &str, mode: &str) -> bool {
+        super::module_reads(flag.as_bytes(), normalized(mode).as_bytes())
+    }
+
+    fn compression(deadline: Instant) -> Compression {
+        // Same method choice as @actions/cache getCompressionMethod.
+        let has_zstd = operation_budget::output_until(
+            Command::new("zstd").args(["--quiet", "--version"]),
+            deadline,
+        )
+        .is_ok_and(|o| {
+            o.stdout
+                .iter()
+                .chain(&o.stderr)
+                .any(|b| !b.is_ascii_whitespace())
+        });
+        if has_zstd {
+            Compression::Zstd
+        } else {
+            Compression::Gzip
+        }
+    }
+
+    impl Reader {
+        pub(crate) fn new() -> Result<Self> {
+            let raw = env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS");
+            let seconds =
+                operation_budget::operation_timeout(raw.as_ref().map(|s| s.as_encoded_bytes()))
+                    .ok_or("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600")?;
+            let deadline = Instant::now() + Duration::from_secs(seconds.into());
+            let repo = match env::var("STRATALINT_CACHE_REPO") {
+                Ok(repo) => repo,
+                Err(env::VarError::NotPresent) => "the-omega-institute/trureturing".to_owned(),
+                Err(e) => return Err(e.into()),
+            };
+            if !repo
+                .split_once('/')
+                .is_some_and(|(a, b)| segment(a) && segment(b))
+            {
+                return Err("invalid Release repository".into());
+            }
+            let token = match ["GH_TOKEN", "GITHUB_TOKEN"]
+                .into_iter()
+                .find_map(|k| env::var(k).ok().filter(|v| !v.is_empty()))
+            {
+                Some(value) => value,
+                None => {
+                    let output = operation_budget::output_until(
+                        Command::new("gh").args(["auth", "token", "--hostname", "github.com"]),
+                        deadline,
+                    )?;
+                    if !output.status.success() {
+                        return Err("GitHub credential unavailable".into());
+                    }
+                    String::from_utf8(output.stdout)?.trim().to_owned()
+                }
+            };
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("invalid GitHub credential".into());
+            }
+            let codec = if cache_enabled(
+                &env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap_or_default(),
+                &env::var("ACTIONS_CACHE_MODE").unwrap_or_default(),
+            ) {
+                Some(compression(deadline))
+            } else {
+                None
+            };
+            Ok(Self {
+                http: Http::bounded(deadline),
+                repo,
+                credential: format!("Bearer {token}"),
+                deadline,
+                codec,
+                catalogs: HashMap::new(),
+                release_ids: HashMap::new(),
+                absent: HashSet::new(),
+            })
+        }
+
+        fn api(&self, path: &str) -> std::result::Result<Value, Failure> {
+            let url = format!("https://api.github.com/repos/{}/{path}", self.repo);
+            metadata(
+                path,
+                || self.http.catalog(&url, &self.credential),
+                || self.http.remaining(),
+                thread::sleep,
+            )
+        }
+
+        fn catalog(&mut self, tag: &str, compiler: bool) -> Result<Catalog> {
+            if let Some(saved) = self.catalogs.get(tag) {
+                return Ok(Rc::clone(saved));
+            }
+            let page = self.api(&format!("releases/tags/{tag}"))?;
+            self.store_catalog(page, tag, compiler)
+        }
+
+        fn store_catalog(&mut self, page: Value, tag: &str, compiler: bool) -> Result<Catalog> {
+            let id = page["id"].as_u64().filter(|n| *n > 0);
+            let (assets, regular) = decode_catalog(page, tag, compiler)?;
+            if let Some(id) = id.filter(|_| regular) {
+                self.release_ids.insert(tag.into(), id);
+            }
+            // A Report prerelease can be inspected, but is still changing.
+            // Its next miss must consult GitHub again, even in this lane.
+            if regular {
+                self.catalogs.insert(tag.into(), Rc::clone(&assets));
+            }
+            Ok(assets)
+        }
+
+        fn published(&mut self, tag: &str, source: &str) -> Result<()> {
+            let catalog = self.catalog(tag, true)?;
+            let index = catalog
+                .get("index.json")
+                .ok_or("published compiler prerequisite unavailable")?;
+            if index["label"] != "verified-compiler-index" {
+                if let Some(proof) = catalog
+                    .get("published.json")
+                    .filter(|v| v["state"] == "uploaded")
+                {
+                    let evidence =
+                        serde_json::to_vec(&json!({"index_digest":index["digest"],"version":tag}))?;
+                    if proof["digest"] != format!("sha256:{:x}", Sha256::digest(evidence)) {
+                        return Err("module promotion differs from release index".into());
+                    }
+                } else {
+                    let marker = self.api("git/ref/heads/lean-modules-published")?;
+                    if marker["ref"] != "refs/heads/lean-modules-published"
+                        || marker["object"]["sha"] != source
+                    {
+                        return Err("published compiler prerequisite unavailable".into());
+                    }
+                }
+            }
+            let reference = self.api(&format!("git/ref/tags/{tag}"))?;
+            if reference["object"]["type"] != "commit" || reference["object"]["sha"] != source {
+                return Err("module tag differs from its claimed source".into());
+            }
+            Ok(())
+        }
+
+        fn cached(&self, key: &str, sha: &str, size: u64, dest: &fs::File) -> Result<bool> {
+            let Some(codec) = self.codec else {
+                return Ok(false);
+            };
+            match sdk::module(&self.http, true, codec, key, sha, size, dest) {
+                Ok(hit) => Ok(hit),
+                Err(error) => {
+                    eprintln!("Actions module cache unavailable: {error}");
+                    Ok(false)
+                }
+            }
+        }
+
+        fn fetch(&self, version: &str, name: &str, entry: Entry, dest: &fs::File) -> Result<()> {
+            let a = Asset {
+                repo: &self.repo,
+                id: entry.id,
+                version,
+                name,
+                size: entry.size,
+                sha: &entry.sha,
+            };
+            self.http
+                .release_asset(&a, dest, self.deadline, &self.credential)?;
+            Ok(())
+        }
+    }
+
+    use super::super::final_group::{Archive, Releases};
+
+    impl Reader {
+        fn writable(&mut self, tag: &str, page: Value) -> Result<(u64, Catalog)> {
+            let id = page["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or("missing Report Release ID")?;
+            let (assets, regular) = decode_catalog(page, tag, false)?;
+            if !regular {
+                return Err("unexpected module Release".into());
+            }
+            self.catalogs.insert(tag.into(), Rc::clone(&assets));
+            self.release_ids.insert(tag.into(), id);
+            Ok((id, assets))
+        }
+    }
+
+    impl Releases for Reader {
+        fn volume(&mut self, tag: &str, refresh: bool) -> Result<Option<(u64, Catalog)>> {
+            version_source(tag, true, true)?;
+            if !refresh {
+                if let (Some(id), Some(rows)) = (self.release_ids.get(tag), self.catalogs.get(tag))
+                {
+                    return Ok(Some((*id, Rc::clone(rows))));
+                }
+                if self.absent.contains(tag) {
+                    return Ok(None);
+                }
+            }
+            self.absent.remove(tag);
+            self.release_ids.remove(tag);
+            self.catalogs.remove(tag);
+            match self.api(&format!("releases/tags/{tag}")) {
+                Ok(v) => self.writable(tag, v).map(Some),
+                Err(e) if e.status == Some(404) => {
+                    self.absent.insert(tag.into());
+                    Ok(None)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        fn create(&mut self, tag: &str, page: Value) -> Result<(u64, Catalog)> {
+            let release = self.http.create_report_volume(&self.credential, &page)?;
+            self.absent.remove(tag);
+            self.writable(tag, release)
+        }
+        fn upload(&mut self, release: u64, name: &str, archive: &mut Archive) -> Result<Value> {
+            archive.file.rewind()?;
+            let response = self.http.upload_report(
+                &self.credential,
+                release,
+                name,
+                archive.bytes,
+                &mut archive.file,
+            )?;
+            if response["name"] == name && response["state"] == "uploaded" {
+                if let Some((tag, _)) = self.release_ids.iter().find(|(_, id)| **id == release) {
+                    if let Some(rows) = self.catalogs.get_mut(tag) {
+                        Rc::make_mut(rows).insert(name.to_owned(), response.clone());
+                    }
+                }
+            }
+            Ok(response)
+        }
+        fn cache(&self, key: &str, archive: &mut Archive) {
+            let flag = env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap_or_default();
+            let mode = normalized(&env::var("ACTIONS_CACHE_MODE").unwrap_or_default());
+            let read = super::module_reads(flag.as_bytes(), mode.as_bytes());
+            let write = super::module_writes(flag.as_bytes(), mode.as_bytes());
+            if !read && !write {
+                return;
+            }
+            let codec = self.codec.unwrap_or_else(|| compression(self.deadline));
+            if let Err(err) = sdk::save_module(
+                &self.http,
+                codec,
+                key,
+                &archive.sha,
+                archive.bytes,
+                &mut archive.file,
+                read,
+                write,
+            ) {
+                eprintln!("Actions cache put unavailable for {key}: {err}");
+            }
+        }
+    }
+
+    impl Checkpoints for Reader {
+        fn volumes(&self, version: &str) -> Result<Value> {
+            Ok(self.api(&format!("git/matching-refs/tags/{version}-part-"))?)
+        }
+
+        fn fresh(&mut self, version: &str) -> Result<Option<Catalog>> {
+            // These catalogs are mutable, even for a regular Release.
+            self.absent.remove(version);
+            self.release_ids.remove(version);
+            self.catalogs.remove(version);
+            match self.api(&format!("releases/tags/{version}")) {
+                Ok(page) => Ok(Some(self.store_catalog(page, version, false)?)),
+                Err(e) if e.status == Some(404) => {
+                    self.absent.insert(version.into());
+                    Ok(None)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+
+        fn header(&self, tag: &str, name: &str, row: &Value, sha: &str) -> Result<[u8; 75]> {
+            let asset = Asset {
+                repo: &self.repo,
+                id: row["id"].as_u64().ok_or("missing Release asset id")?,
+                version: tag,
+                name,
+                size: row["size"].as_u64().ok_or("missing Release asset size")?,
+                sha,
+            };
+            Ok(self
+                .http
+                .release_header(&asset, self.deadline, &self.credential)?)
+        }
+    }
+
+    impl Publications for Reader {
+        fn index(&mut self, tag: &str, compiler: bool) -> Result<Value> {
+            let source = version_source(tag, !compiler, false)?;
+            let catalog = self.catalog(tag, compiler)?;
+            let row = catalog
+                .get("index.json")
+                .ok_or("missing complete module version index")?;
+            let meta = entry(row, true)?;
+            if compiler {
+                self.published(tag, source)?;
+            }
+            let key = format!("lean-module-index-{}", &tag[PREFIX.len()..]);
+            let mut file = tempfile::tempfile()?;
+            let size = meta.size;
+            super::resolve(self.cached(&key, &meta.sha, size, &file)?, || {
+                self.fetch(tag, "index.json", meta, &file)
+            })?;
+            if file.metadata()?.len() != size {
+                return Err("incomplete module index".into());
+            }
+            file.rewind()?;
+            let mut data = Vec::with_capacity(size as usize);
+            file.read_to_end(&mut data)?;
+            let v = unique_json::decode(&data)?;
+            let kind = if compiler { "compiler" } else { "report" };
+            if v["schema"] != "lean-module-shards-v1"
+                || v["version"] != tag
+                || v["source"] != source
+                || v.get("kind").map_or(!compiler, |k| k != kind)
+            {
+                return Err("module index identity differs from its version".into());
+            }
+            Ok(v)
+        }
+
+        fn shard(
+            &mut self,
+            combined: bool,
+            version: &str,
+            asset: &str,
+            key: &str,
+            sha: &str,
+            size: u64,
+            dest: &fs::File,
+        ) -> Result<()> {
+            version_source(version, !combined, true)?;
+            if !segment(asset)
+                || !super::complete(false, true, policy::report_digest(sha.as_bytes()), size)
+            {
+                return Err("invalid versioned shard metadata".into());
+            }
+            super::resolve(self.cached(key, sha, size, dest)?, || {
+                // Only the compiler index requires publication. A pinned
+                // physical part may be a non-draft prerelease in either format.
+                let catalog = self.catalog(version, false)?;
+                let row = catalog.get(asset).ok_or("missing versioned shard")?;
+                let meta = entry(row, false)?;
+                if meta.size != size || meta.sha != sha {
+                    return Err("versioned shard metadata differs from index".into());
+                }
+                self.fetch(version, asset, meta, dest)
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn module_reads_follow_the_runner_mode_and_the_literal_opt_in() {
+            for mode in ["none", "read", " READ "] {
+                assert!(!super::super::module_writes(
+                    b"1",
+                    normalized(mode).as_bytes()
+                ));
+            }
+            for mode in ["write-only", "read-only", "write", "unknown", ""] {
+                assert!(super::super::module_writes(b"1", mode.as_bytes()));
+                assert!(!super::super::module_writes(b"true", mode.as_bytes()));
+            }
+            for mode in ["none", "write-only", " NONE\t", "\u{feff}Write-Only\u{a0}"] {
+                assert!(!cache_enabled("1", mode), "{mode:?}");
+            }
+            for mode in ["", "read", "write", "unknown", "\u{85}none", "write-only-X"] {
+                assert!(cache_enabled("1", mode), "{mode:?}");
+                for flag in ["", "0", "true", " 1", "1\n"] {
+                    assert!(!cache_enabled(flag, mode), "{flag:?} {mode:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn fresh_volume_retries_only_transient_metadata_within_the_same_deadline() {
+            let mut calls = 0;
+            let mut waits = vec![];
+            let path = "releases/tags/v-part-2";
+            let reply = metadata(
+                path,
+                || {
+                    calls += 1;
+                    if calls == 1 {
+                        Err(Failure::http(503))
+                    } else {
+                        Ok(json!("complete"))
+                    }
+                },
+                || Duration::from_secs(2),
+                |delay| waits.push(delay.as_secs()),
+            )
+            .unwrap();
+            assert_eq!(reply, "complete");
+            assert_eq!(waits, [1]);
+            assert_eq!(calls, 2);
+            for (url, status, budget) in [
+                (path, 404, 10),
+                (path, 403, 10),
+                (path, 503, 1),
+                ("git/matching-refs/tags/v-part-", 503, 10),
+            ] {
+                let error = metadata(
+                    url,
+                    || Err(Failure::http(status)),
+                    || Duration::from_secs(budget),
+                    |_| panic!("unexpected retry"),
+                )
+                .unwrap_err();
+                assert_eq!(error.status, Some(status));
+            }
+        }
+
+        struct Mock {
+            calls: std::cell::RefCell<Vec<String>>,
+            main: Option<Value>,
+            part: Option<Value>,
+        }
+
+        impl Checkpoints for Mock {
+            fn volumes(&self, version: &str) -> Result<Value> {
+                self.calls.borrow_mut().push("refs".into());
+                Ok(json!([
+                    "2", "02", "2", "1", "10000000", "9999999", "2-extra", "+3"
+                ]
+                .map(
+                    |part| json!({"ref":format!("refs/tags/{version}-part-{part}")})
+                )))
+            }
+
+            fn fresh(&mut self, version: &str) -> Result<Option<Catalog>> {
+                let part = version.split_once("-part-").map_or("main", |p| p.1);
+                self.calls.borrow_mut().push(part.into());
+                let page = match part {
+                    "main" => &self.main,
+                    "2" => &self.part,
+                    "9999999" => return Ok(None),
+                    _ => panic!("unexpected catalog {part}"),
+                };
+                Ok(page
+                    .as_ref()
+                    .map(|row| Rc::new(HashMap::from([("B-report".to_owned(), row.clone())]))))
+            }
+
+            fn header(&self, _: &str, name: &str, row: &Value, _: &str) -> Result<[u8; 75]> {
+                assert_eq!(name, "B-report");
+                self.calls.borrow_mut().push("header".into());
+                let mut header = [0; 75];
+                header[..4].copy_from_slice(&[31, 139, 8, 8]);
+                match row["probe"].as_str() {
+                    Some("error") => return Err("interrupted header".into()),
+                    Some("wrong") => (),
+                    _ => header[10..74].fill(b'c'),
+                }
+                Ok(header)
+            }
+        }
+
+        #[test]
+        fn failure_within_a_volume_keeps_the_accepted_prefix_and_stops_probing() {
+            use super::super::{scan, ProbeError};
+            for conflict in [true, false] {
+                let mut found = vec![None, Some(vec![2]), None];
+                let calls = std::cell::RefCell::new(Vec::new());
+                let result = scan(&mut found, |i| {
+                    calls.borrow_mut().push(i);
+                    match i {
+                        0 => Ok(Some(vec![1])),
+                        1 if conflict => Ok(Some(vec![3])),
+                        1 => Err("timed out"),
+                        _ => panic!("read after the first failure"),
+                    }
+                });
+                match result {
+                    Err((1, ProbeError::Conflict)) if conflict => (),
+                    Err((1, ProbeError::Read("timed out"))) if !conflict => (),
+                    _ => panic!("expected the original failure at index one"),
+                }
+                assert_eq!(found, [Some(vec![1]), Some(vec![2]), None]);
+                assert_eq!(calls.take(), [0, 1]);
+            }
+        }
+
+        #[test]
+        fn completion_scans_sibling_volumes_until_the_first_conflict() {
+            let version = format!("lean-modules-{}-report", "a".repeat(40));
+            let fp = "c".repeat(64);
+            let wanted = [
+                ("A", "A-report", fp.as_str()),
+                ("B", "B-report", fp.as_str()),
+            ];
+            let row =
+                json!({"state":"uploaded","size":75,"digest":format!("sha256:{}", "d".repeat(64))});
+            let mut remote = Mock {
+                calls: Default::default(),
+                main: Some(row.clone()),
+                part: Some(row.clone()),
+            };
+            assert!(outstanding(&mut remote, &version, &[]).unwrap().is_empty());
+            assert!(remote.calls.borrow().is_empty());
+            let pending = outstanding(&mut remote, &version, &wanted).unwrap();
+            assert_eq!(pending, BTreeSet::from(["A"]));
+            assert_eq!(
+                remote.calls.take(),
+                ["refs", "main", "header", "2", "header", "9999999"]
+            );
+            remote.part.as_mut().unwrap()["digest"] = json!("e".repeat(64));
+            assert_eq!(
+                outstanding(&mut remote, &version, &wanted)
+                    .unwrap_err()
+                    .to_string(),
+                "conflicting partials for module shard: B"
+            );
+            assert_eq!(
+                remote.calls.take(),
+                ["refs", "main", "header", "2", "header"]
+            );
+            remote.main.as_mut().unwrap()["probe"] = json!("error");
+            assert_eq!(
+                outstanding(&mut remote, &version, &wanted)
+                    .unwrap_err()
+                    .to_string(),
+                "interrupted header"
+            );
+            assert_eq!(remote.calls.take(), ["refs", "main", "header"]);
+        }
+
+        #[test]
+        fn valid_labels_skip_probes_and_invalid_labels_never_fall_back_to_headers() {
+            let remote = Mock {
+                calls: Default::default(),
+                main: None,
+                part: None,
+            };
+            let fp = "c".repeat(64);
+            for (field, value, found, reads) in [
+                ("label", json!(fp), true, 0),
+                ("label", json!("d".repeat(64)), false, 0),
+                ("label", json!(""), true, 1),
+                ("probe", json!("wrong"), false, 1),
+                ("size", json!(74), false, 0),
+                ("state", json!("starter"), false, 0),
+                ("digest", json!("invalid"), false, 0),
+            ] {
+                let mut row = json!({"state":"uploaded","size":75,"digest":"f".repeat(64)});
+                row[field] = value;
+                assert_eq!(
+                    checkpoint(&remote, "main", "B-report", &row, &fp)
+                        .unwrap()
+                        .is_some(),
+                    found
+                );
+                assert_eq!(remote.calls.take().len(), reads);
+            }
+        }
+
+        #[test]
+        fn prereleases_are_uncached_and_cannot_authorize_a_compiler_index() {
+            let mut release = json!({"tag_name":"t","draft":false,"prerelease":true,"assets":[{"name":"index.json"}]});
+            assert!(decode_catalog(release.clone(), "t", true).is_err());
+            assert!(!decode_catalog(release.clone(), "t", false).unwrap().1);
+            release["prerelease"] = json!(false);
+            for compiler in [false, true] {
+                assert!(decode_catalog(release.clone(), "t", compiler).unwrap().1);
+                assert!(decode_catalog(release.clone(), "other", compiler).is_err());
+            }
+            release["draft"] = json!(true);
+            assert!(decode_catalog(release, "t", false).is_err());
+        }
+
+        #[test]
+        fn only_indexes_are_limited_to_128_mib_and_only_shards_may_use_parts() {
+            const LIMIT: u64 = 128 * 1024 * 1024;
+            let mut row = json!({"state":"uploaded","id":32,"digest":format!("sha256:{}","e".repeat(64)),"size":LIMIT});
+            assert!(entry(&row, true).is_ok());
+            row["size"] = json!(LIMIT + 1);
+            assert!(entry(&row, true).is_err());
+            assert!(entry(&row, false).is_ok());
+            row["state"] = json!("pending");
+            assert!(entry(&row, false).is_err());
+            let source = "1".repeat(40);
+            let tag = format!("lean-modules-{source}-report");
+            assert_eq!(version_source(&tag, true, false).unwrap(), source);
+            assert!(version_source(&tag, false, false).is_err());
+            let old = format!("lean-modules-{source}-part-2");
+            assert_eq!(version_source(&old, false, true).unwrap(), source);
+            assert!(version_source(&old, true, true).is_err());
+            let part = format!("{tag}-part-10");
+            assert_eq!(version_source(&part, true, true).unwrap(), source);
+            assert!(version_source(&part, true, false).is_err());
+            for suffix in ["", "0", "1", "02", "2/", "21?", "2-part-3"] {
+                assert!(version_source(&format!("{tag}-part-{suffix}"), true, true).is_err());
+            }
+            super::super::resolve::<()>(true, || {
+                panic!("cache hits never read the physical catalog")
+            })
+            .unwrap();
+            assert_eq!(
+                super::super::resolve(false, || Err("release")),
+                Err("release")
+            );
+        }
+    }
+}

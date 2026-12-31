@@ -59,20 +59,6 @@ verus_exec! {
     {
         !coherent || verified
     }
-
-    fn group_matches(members_match: bool, fingerprint_matches: bool) -> (accepted: bool)
-        ensures accepted == (members_match && fingerprint_matches),
-    {
-        members_match && fingerprint_matches
-    }
-
-    fn receipt_matches(group: bool, assembly: bool, report: bool, key: bool) -> (accepted: bool)
-        ensures accepted == (group && assembly && (!report || key)),
-    {
-        group && assembly && (!report || key)
-    }
-
-
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(status => ensures
@@ -100,7 +86,8 @@ pub mod runtime {
     use super::*;
     use crate::module_promotion::runtime::Scratch;
     pub(crate) use crate::observer_io::{fingerprint, wire_json};
-    use crate::publication_policy::addressed_tag;
+    pub(crate) use crate::publication_policy::matches_plan;
+    use crate::publication_policy::{addressed_tag, group_matches};
     use crate::release_catalog::runtime::Catalog;
     use crate::sparse_manifest::runtime::decode;
     use serde_json::{Map, Value, json};
@@ -346,18 +333,6 @@ pub mod runtime {
             Value::Object(fields) => !fields.is_empty(),
             Value::Bool(true) => true,
         }
-    }
-
-    pub(crate) fn matches_plan(row: &Value, shard: &Value, report: bool) -> bool {
-        receipt_matches(
-            group_matches(
-                row["members"] == shard["members"],
-                row["fingerprint"] == shard["fingerprint"],
-            ),
-            shard.get("assembly").is_none() || row["assembly"] == shard["assembly"],
-            report,
-            shard["key"].is_string() && row["key"] == shard["key"],
-        )
     }
 
     pub(crate) fn assemble(plan: &Value, partials: &Value) -> Result<Vec<u8>> {

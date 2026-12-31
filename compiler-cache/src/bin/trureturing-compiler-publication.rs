@@ -2,8 +2,14 @@
 
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+#[path = "../compiler_install.rs"]
+mod compiler_install;
+#[path = "../compiler_paths.rs"]
+mod compiler_paths;
 #[path = "../git_inventory.rs"]
 mod git_inventory;
+#[path = "../interface_binding.rs"]
+mod interface_binding;
 
 #[path = "../publication_policy.rs"]
 mod publication_policy;
@@ -290,15 +296,13 @@ fn selects_the_numeric_release_operation_budget() {
 
 use publication_policy as policy;
 #[cfg(not(verus_keep_ghost))]
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
 use std::ffi::OsString;
 #[cfg(not(verus_keep_ghost))]
-use std::fs::{self, File};
-#[cfg(not(verus_keep_ghost))]
-use std::io::{self, BufReader};
+use std::io;
 #[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 #[cfg(not(verus_keep_ghost))]
@@ -334,37 +338,8 @@ struct Platform {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Manifest {
-    packages: Vec<Package>,
-}
-
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Package {
-    name: String,
-    rev: Option<String>,
-}
-
-#[cfg(not(verus_keep_ghost))]
 fn environment(root: &Path, platform: Platform) -> Result<Environment> {
-    let overrides = ["LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_OPTS"]
-        .map(|name| std::env::var_os(name).unwrap_or_default());
-    let [path, src_path, sysroot, opts] =
-        overrides.each_ref().map(|value| value.as_encoded_bytes());
-    if !policy::unoverridden(path, src_path, sysroot, opts) {
-        return Err("overridden compiler environment".into());
-    }
-    let manifest: Manifest = read(&root.join("lake-manifest.json"))?;
-    let names: Vec<_> = manifest
-        .packages
-        .iter()
-        .map(|p| p.name.as_bytes())
-        .collect();
-    let revision = policy::resolved_mathlib(&names)
-        .and_then(|i| manifest.packages[i].rev.as_deref())
-        .filter(|rev| policy::commit_id(rev.as_bytes()))
-        .ok_or("invalid resolved mathlib revision")?;
+    let (toolchain, revision, elan) = interface_binding::runtime::compiler_inputs(root)?;
     let machine = platform.machine.to_lowercase();
     let machine = match machine.as_str() {
         "aarch64" => "arm64",
@@ -379,14 +354,7 @@ fn environment(root: &Path, platform: Platform) -> Result<Environment> {
         ],
         _ => vec![format!("{revision}/{host}")],
     };
-    let elan = std::env::var_os("ELAN_TOOLCHAIN").unwrap_or_default();
-    Ok((
-        fs::read_to_string(root.join("lean-toolchain"))?
-            .trim()
-            .to_owned(),
-        partitions,
-        elan.into_string().map_err(|_| "invalid ELAN_TOOLCHAIN")?,
-    ))
+    Ok((toolchain, partitions, elan))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -416,11 +384,6 @@ fn input_status(root: &Path) -> Result<String> {
         &["status", "--porcelain=v1", "--untracked-files=all", "--"],
         INPUT_PATHS,
     )
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
 }
 
 #[cfg(not(verus_keep_ghost))]

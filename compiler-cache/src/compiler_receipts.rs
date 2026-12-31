@@ -29,12 +29,8 @@ fn exact_batch(assigned: usize, distinct: usize, returned: usize, matched: bool)
     assigned > 0 && distinct == assigned && returned == assigned && matched
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
-    ok == (regular && named && size>0 && size<=134217728)
-))]
-pub(crate) fn manifest_allowed(regular: bool, named: bool, size: u64) -> bool {
-    regular && named && size > 0 && size <= 134217728
-}
+#[cfg(not(verus_keep_ghost))]
+use crate::compiler_install::manifest_allowed;
 
 #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
     yes == (first<=part && (part as int) < (first as int)+8)

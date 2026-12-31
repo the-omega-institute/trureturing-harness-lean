@@ -1,7 +1,7 @@
 //! Recover unit and catalog checkpoints across bounded Report cache calls.
 #![cfg(not(verus_keep_ghost))]
 use super::{receipt, request};
-use crate::{child::Managed, policy::report_digest};
+use crate::{child::Managed, policy::report_digest, report_shard::InstallMask};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -37,11 +37,19 @@ pub(super) enum Outcome {
 // Only the current publisher reads the private request. Managed reaps its
 // HTTP workers before the caller inspects any output or starts another read.
 pub(super) fn start(args: &[String]) -> io::Result<Managed> {
+    start_with_mask(args, None)
+}
+
+fn start_with_mask(args: &[String], mask: Option<&InstallMask>) -> io::Result<Managed> {
     let mut input = tempfile::tempfile()?;
     serde_json::to_writer(&mut input, args).map_err(io::Error::other)?;
     input.rewind()?;
+    let mut command = Command::new(env::current_exe()?);
+    if let Some(mask) = mask {
+        mask.restore_in_child(&mut command);
+    }
     Ok(Managed(
-        Command::new(env::current_exe()?)
+        command
             .arg("report-cache")
             .stdin(input)
             .stdout(Stdio::from(io::stderr()))
@@ -50,11 +58,42 @@ pub(super) fn start(args: &[String]) -> io::Result<Managed> {
 }
 
 pub(super) fn invoke(args: &[String], seconds: u64) -> Result<Outcome> {
-    Ok(match start(args)?.wait_for(seconds)? {
+    Ok(outcome(start(args)?.wait_for(seconds)?))
+}
+
+// A signal sent only to the final worker must also stop and reap its
+// downloader. The lane holds a pending signal until its tempdirs drop.
+pub(super) fn final_read(
+    args: &[String],
+    seconds: u64,
+    pending: &mut Option<InstallMask>,
+) -> Result<Outcome> {
+    guarded_read(seconds, pending, |mask| start_with_mask(args, Some(mask)))
+}
+
+pub(super) fn guarded_read(
+    seconds: u64,
+    pending: &mut Option<InstallMask>,
+    start: impl FnOnce(&InstallMask) -> io::Result<Managed>,
+) -> Result<Outcome> {
+    let mask = InstallMask::block()?;
+    let result = start(&mask).and_then(|child| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+        child.wait_checked(deadline, || mask.check())
+    });
+    if mask.check().is_err() {
+        *pending = Some(mask);
+        return Err(super::unit_install::Cancelled.into());
+    }
+    Ok(outcome(result?))
+}
+
+fn outcome(status: Option<std::process::ExitStatus>) -> Outcome {
+    match status {
         None => Outcome::Timeout,
         Some(status) if status.success() => Outcome::Complete,
         Some(_) => Outcome::Interrupted,
-    })
+    }
 }
 
 pub(super) fn canonical(value: impl serde::Serialize) -> Result<Vec<u8>> {
@@ -133,6 +172,22 @@ impl Batch {
         } else {
             self.download(attempt, strict, catalog)
         }
+    }
+
+    // The legacy singleton family uses the same bounded read checkpoint.
+    // Keep the externally accepted report-cache-batch operations unchanged.
+    pub(super) fn facets(
+        directory: &Path,
+        keys: Vec<&str>,
+        attempt: &mut Attempt<'_>,
+    ) -> Result<Value> {
+        Self {
+            operation: "get".into(),
+            directory: directory.to_owned(),
+            entries: json!(keys),
+            source: None,
+        }
+        .download(attempt, false, false)
     }
 
     fn mirror(
@@ -220,6 +275,7 @@ impl Batch {
         let request = self.directory.join("requested.json");
         let receipt = self.directory.join("hits.json");
         prepare(&request, &self.entries, &receipt)?;
+        let facet = self.operation == "get";
         let mut args = vec![
             self.operation,
             request.to_str().ok_or("Invalid Report batch path")?.into(),
@@ -245,7 +301,16 @@ impl Batch {
             .as_object()
             .filter(|map| map.keys().all(|key| requested.contains(key.as_str())))
             .ok_or("Unexpected Report cache receipt")?;
-        verified_bytes(if catalog { "catalog" } else { "unit" }, map);
+        verified_bytes(
+            if catalog {
+                "catalog"
+            } else if facet {
+                "legacy-facet"
+            } else {
+                "unit"
+            },
+            map,
+        );
         Ok(hits)
     }
 

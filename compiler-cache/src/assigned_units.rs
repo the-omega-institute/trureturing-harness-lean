@@ -222,7 +222,7 @@ pub mod runtime {
         Ok(Some(row))
     }
 
-    fn select_row(plan: &mut ArchivePlan, key: &str, row: &Value, members: &[String]) {
+    fn select_row(plan: &mut ArchivePlan<'_>, key: &str, row: &Value, members: &[String]) {
         plan.rows[key] = row.clone();
         for name in members {
             plan.owners[name] = json!(key);
@@ -230,8 +230,7 @@ pub mod runtime {
     }
 
     pub(crate) fn install(
-        plan: &ArchivePlan,
-        modules: &Value,
+        plan: &ArchivePlan<'_>,
         installed: &mut Vec<String>,
         members: &[String],
         candidates: bool,
@@ -255,7 +254,7 @@ pub mod runtime {
             candidates,
             fallbacks,
         };
-        let Some(restored) = apply_restore(plan, modules, req)? else {
+        let Some(restored) = apply_restore(plan, req)? else {
             return Ok(false);
         };
         *installed = restored;
@@ -271,7 +270,8 @@ pub mod runtime {
         let mut rows = receipts(&plan, &serde_json::from_slice(&fs::read(received)?)?)?;
         let inputs = restore_inputs(&plan, &order, rows.clone())?;
         let dag = &plan["compiler_dag"];
-        let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
+        let layout = crate::compiler_workers::runtime::Layout::planned(dag)?;
+        let modules = layout.modules();
         let steps = inputs["steps"]
             .as_array()
             .ok_or("missing compiler assignment")?;
@@ -317,7 +317,7 @@ pub mod runtime {
         let mut completed = json!({});
         let mut selected = ArchivePlan {
             source: source.clone(),
-            dag: dag.clone(),
+            layout: &layout,
             owners: inputs["owners"].clone(),
             fallbacks: inputs["fallbacks"].clone(),
             rows: inputs["rows"].clone(),
@@ -331,10 +331,10 @@ pub mod runtime {
             let unit = &dag["units"][key];
             let members = names(&unit["members"])?;
             let scope = names(&step["restore"])?;
-            if !install(&selected, &modules, &mut installed, &scope, false, false)? {
+            if !install(&selected, &mut installed, &scope, false, false)? {
                 return Err("required compiler checkpoint is missing".into());
             }
-            let before = trace_identities(&modules, &scope)?;
+            let before = trace_identities(modules, &scope)?;
             for (path, identity) in &before {
                 if pinned
                     .entry(path.clone())
@@ -345,7 +345,7 @@ pub mod runtime {
                 }
             }
             let check = || -> Result<()> {
-                if before != trace_identities(&modules, &scope)? {
+                if before != trace_identities(modules, &scope)? {
                     return Err("Lake changed a pinned compiler prerequisite".into());
                 }
                 Ok(())
@@ -355,9 +355,9 @@ pub mod runtime {
                 if let Some(hit) = late_address(row.clone(), &mut lookup, &scratch)? {
                     let old = selected.owners.clone();
                     select_row(&mut selected, key, &hit, &members);
-                    if install(&selected, &modules, &mut installed, &members, false, false)? {
+                    if install(&selected, &mut installed, &members, false, false)? {
                         check()?;
-                        pinned.extend(trace_identities(&modules, &members)?);
+                        pinned.extend(trace_identities(modules, &members)?);
                         rows[key] = hit.clone();
                         completed[key] = hit;
                         continue;
@@ -365,16 +365,16 @@ pub mod runtime {
                     selected.owners = old;
                 }
             }
-            install(&selected, &modules, &mut installed, &members, true, false)?;
-            install(&selected, &modules, &mut installed, &members, true, true)?;
+            install(&selected, &mut installed, &members, true, false)?;
+            install(&selected, &mut installed, &members, true, true)?;
             check()?;
-            build_roots(&modules, &names(&unit["roots"])?)?;
-            build_plugins(&modules, &members)?;
+            build_roots(modules, &names(&unit["roots"])?)?;
+            build_plugins(modules, &members)?;
             check()?;
-            let saved = save_unit(&source, &modules, row, key, |root, files, manifest| {
-                share_snapshot(root, files, &modules, manifest)?;
+            let saved = save_unit(&source, modules, row, key, |root, files, manifest| {
+                share_snapshot(root, files, modules, manifest)?;
                 check()?;
-                pinned.extend(trace_identities(&modules, &members)?);
+                pinned.extend(trace_identities(modules, &members)?);
                 Ok(())
             })?;
             select_row(&mut selected, key, &saved, &members);

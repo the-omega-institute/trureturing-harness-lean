@@ -188,6 +188,12 @@ pub(super) fn cache(op: &str, id: &str, args: &[&str]) {
             if fault("corrupt") {
                 data[4] ^= 1; // Change gzip mtime without changing the payload or length.
             }
+            if fault("changed-toolchain") {
+                fs::write("lean-toolchain", "changed").unwrap();
+            }
+            if fault("changed-input") {
+                fs::write("bound-input", "changed").unwrap();
+            }
             fs::write(dest, data).unwrap();
         }
         _ => panic!("unexpected unit cache request {op} {args:?}"),
@@ -769,6 +775,40 @@ pub(super) fn exercise() {
         &[],
         "checkpoint differs from selected prerequisites",
     );
+
+    // A completed transfer must not authorize a stale layout. Exercise both
+    // live inputs after the initial plan check, before installing the shard.
+    let mut bound = plan.clone();
+    bound["compiler_dag"]["files"] = json!({"bound-input":digest(b"original")});
+    d.file("plan", bound.to_string());
+    let input = d.file("bound-input", "original");
+    let toolchain = d.0.join("lean-toolchain");
+    for (fault, path, expected) in [
+        (
+            "changed-toolchain",
+            &toolchain,
+            "compiler environment differs from plan",
+        ),
+        (
+            "changed-input",
+            &input,
+            "compiler input differs from plan: bound-input",
+        ),
+    ] {
+        let original = fs::read(path).unwrap();
+        fs::remove_dir_all(&build).unwrap();
+        d.file("receipts", json!({(&a):rows[&a]}).to_string());
+        run(
+            &d,
+            worker(&d, UNITS, json!([b])).env("FAULT", fault),
+            &["get"],
+            expected,
+        );
+        assert!(!build.exists());
+        fs::write(path, original).unwrap();
+        fs::create_dir(&build).unwrap();
+    }
+    d.file("plan", plan.to_string());
 
     // The next job has only A's receipt. Neither failure may publish B.
     d.file("receipts", json!({(&a):rows[&a]}).to_string());

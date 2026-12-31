@@ -13,6 +13,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Modules = BTreeMap<String, (String, Value)>;
 type Names = BTreeSet<String>;
 
+#[derive(Debug)]
+pub(super) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Report installation cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
 // A bind mount may have the same device number but still reject hard links.
 #[cfg(target_os = "linux")]
 fn mount_id(path: &Path) -> Option<u64> {
@@ -79,6 +89,11 @@ pub(super) struct Installer<'a> {
     trusted: bool,
     projections: bool,
     reader: Option<report_trace::Reader>,
+    final_lane: bool,
+    // On cancellation the installer outlives the private downloads. Keep
+    // the signal pending until those files and the reader have been reaped.
+    cancelled: Option<report_shard::InstallMask>,
+
     scratch: std::path::PathBuf,
 }
 
@@ -96,6 +111,21 @@ impl<'a> Installer<'a> {
             projections,
             reader: None,
             scratch: std::env::temp_dir(),
+            final_lane: false,
+            cancelled: None,
+        }
+    }
+
+    pub(super) fn final_lane(root: &'a Path, modules: &'a Modules) -> Self {
+        Self {
+            final_lane: true,
+            ..Self::new(root, modules, false, false)
+        }
+    }
+
+    pub(super) fn stop_reader(&mut self) {
+        if let Some(mut reader) = self.reader.take() {
+            reader.stop();
         }
     }
 
@@ -106,7 +136,7 @@ impl<'a> Installer<'a> {
         receipt: &Value,
         wanted: &Names,
     ) -> Result<Names> {
-        self.install_with(path, unit, receipt, wanted, report_trace::read)
+        self.install_with(path, unit, receipt, wanted, report_trace::read_with_mask)
     }
 
     fn install_with(
@@ -115,6 +145,41 @@ impl<'a> Installer<'a> {
         unit: &Value,
         receipt: &Value,
         wanted: &Names,
+        read: impl FnOnce(
+            &mut Option<report_trace::Reader>,
+            Value,
+            Option<&report_shard::InstallMask>,
+        ) -> Result<Value>,
+    ) -> Result<Names> {
+        // The final worker owns a single mask through Lake waits, hard links,
+        // rollback and destruction of the stage. Do not mask the download.
+        let mask = self
+            .final_lane
+            .then(report_shard::InstallMask::block)
+            .transpose()?;
+        let result = self.staged(
+            path,
+            unit,
+            receipt,
+            wanted,
+            mask.as_ref(),
+            |reader, request| read(reader, request, mask.as_ref()),
+        );
+        if mask.as_ref().is_some_and(|m| m.check().is_err()) {
+            self.stop_reader();
+            self.cancelled = mask;
+            return Err(Cancelled.into());
+        }
+        result
+    }
+
+    fn staged(
+        &mut self,
+        path: &Path,
+        unit: &Value,
+        receipt: &Value,
+        wanted: &Names,
+        mask: Option<&report_shard::InstallMask>,
         read: impl FnOnce(&mut Option<report_trace::Reader>, Value) -> Result<Value>,
     ) -> Result<Names> {
         if !wanted.iter().all(|name| self.modules.contains_key(name)) {
@@ -180,12 +245,17 @@ impl<'a> Installer<'a> {
             .ok()
             .filter(Value::is_array)
             .ok_or("artifact differs from its Lake trace")?;
-        let request = to_value((&destination, &stage, inventory, bad))?;
-        let restored: Names = report_shard::conflicts(request, true)
-            .ok()
-            .and_then(|names| from_value(names).ok())
-            .filter(|names: &Names| names.is_subset(wanted))
-            .ok_or("invalid report installation")?;
+        let mode = match mask {
+            Some(mask) => report_shard::Install::Final(mask),
+            None => report_shard::Install::Apply,
+        };
+        let groups: BTreeMap<String, Names> = from_value(Value::Object(inventory.clone()))?;
+        let restored: Names =
+            report_shard::install_groups(&destination, &stage, groups, &from_value(bad)?, mode)
+                .ok()
+                .and_then(|names| from_value(names).ok())
+                .filter(|names: &Names| names.is_subset(wanted))
+                .ok_or("invalid report installation")?;
 
         // Proofs cover the selection even when a local conflict excluded a member.
         if self.projections {
@@ -289,7 +359,11 @@ mod tests {
         Ok((path, unit, receipt))
     }
 
-    fn unexpected_read(_: &mut Option<report_trace::Reader>, _: Value) -> Result<Value> {
+    fn unexpected_read(
+        _: &mut Option<report_trace::Reader>,
+        _: Value,
+        _: Option<&report_shard::InstallMask>,
+    ) -> Result<Value> {
         panic!("unexpected Lake hash request")
     }
 
@@ -331,22 +405,23 @@ mod tests {
         check_cleanup(root, false)?;
 
         for fail in [true, false] {
-            let result = installer.install_with(&path, &unit, &receipt, &wanted, |_, request| {
-                let stage = PathBuf::from(request[1].as_str().unwrap());
-                let private = stage.parent().unwrap();
-                assert_eq!(private.parent(), Some(root.join(".lake").as_path()));
-                assert_eq!(fs::metadata(private)?.permissions().mode() & 0o077, 0);
-                assert_eq!(
-                    request,
-                    json!([root,stage,root.join(".lake/build"),{"A":HASH},[],[]])
-                );
-                assert_eq!(fs::read(stage.join("lean-inspector/modules/A.zip"))?, zip);
-                assert!(!stage.join("lean-inspector/modules/B.zip").exists());
-                if fail {
-                    return Err("failed hash exchange".into());
-                }
-                Ok(json!([]))
-            });
+            let result =
+                installer.install_with(&path, &unit, &receipt, &wanted, |_, request, _| {
+                    let stage = PathBuf::from(request[1].as_str().unwrap());
+                    let private = stage.parent().unwrap();
+                    assert_eq!(private.parent(), Some(root.join(".lake").as_path()));
+                    assert_eq!(fs::metadata(private)?.permissions().mode() & 0o077, 0);
+                    assert_eq!(
+                        request,
+                        json!([root,stage,root.join(".lake/build"),{"A":HASH},[],[]])
+                    );
+                    assert_eq!(fs::read(stage.join("lean-inspector/modules/A.zip"))?, zip);
+                    assert!(!stage.join("lean-inspector/modules/B.zip").exists());
+                    if fail {
+                        return Err("failed hash exchange".into());
+                    }
+                    Ok(json!([]))
+                });
             if fail {
                 assert_eq!(
                     result.unwrap_err().to_string(),
@@ -376,7 +451,10 @@ mod tests {
         let live = root.join(MODULES);
         fs::create_dir_all(&live)?;
         fs::write(live.join("B.zip.trace"), "{}")?;
-        let read = |_: &mut Option<report_trace::Reader>, request: Value| -> Result<Value> {
+        let read = |_: &mut Option<report_trace::Reader>,
+                    request: Value,
+                    _: Option<&report_shard::InstallMask>|
+         -> Result<Value> {
             assert_eq!(request[3], json!({}));
             assert_eq!(request[4], json!(["B"]));
             assert_eq!(request[5], json!(["B"]));
@@ -455,6 +533,74 @@ mod tests {
         assert_eq!(error.to_string(), "invalid report shard");
         check_cleanup(root, false)
     }
+    #[test]
+    fn final_cache_interrupt_cleans_the_staging_tree_before_delivery() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+        const CASE: &str = "REPORT_FINAL_CACHE_ABORT_AT";
+        if let Ok(at) = std::env::var(CASE) {
+            let root = std::env::current_dir()?;
+            let signal = if at.starts_with("int") {
+                libc::SIGINT
+            } else {
+                libc::SIGTERM
+            };
+            fs::write(root.join("A.lean"), "source")?;
+            let modules = Modules::from([("A".into(), ("A.lean".into(), Value::Null))]);
+            let wanted = Names::from(["A".into()]);
+            let mut installer = Installer::final_lane(&root, &modules);
+            let downloads = tempfile::Builder::new()
+                .prefix("downloads-")
+                .tempdir_in(&root)?;
+            let (path, unit, receipt) = shard(downloads.path(), &source_zip()?, false)?;
+            let cancel = move || {
+                fs::write("interrupted", []).unwrap();
+                // SAFETY: deliver to this test thread in the isolated child.
+                assert_eq!(unsafe { libc::raise(signal) }, 0);
+            };
+            if at.ends_with("link") {
+                assert!(report_shard::AFTER_LINK.set(Box::new(cancel)).is_ok());
+            }
+            let result = installer.install_with(&path, &unit, &receipt, &wanted, |_, _, mask| {
+                assert!(mask.is_some());
+                if at.ends_with("lake") {
+                    cancel()
+                }
+                Ok(json!([]))
+            });
+            assert!(result.unwrap_err().is::<Cancelled>());
+            drop(downloads);
+            drop(installer);
+            panic!("lost termination");
+        }
+        for at in ["term-lake", "term-link", "int-lake", "int-link"] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let test = "report_cache::unit_install::tests::final_cache_interrupt_cleans_the_staging_tree_before_delivery";
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", test])
+                .env(CASE, at)
+                .current_dir(root)
+                .status()?;
+            let signal = if at.starts_with("int") {
+                libc::SIGINT
+            } else {
+                libc::SIGTERM
+            };
+            assert_eq!(status.signal(), Some(signal), "{at}");
+            assert!(!fs::read_dir(root)?.any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("downloads-")));
+            assert!(root.join("interrupted").exists());
+            assert!(!root.join(MODULES).join("A.zip").exists());
+            for entry in fs::read_dir(root.join(".lake"))? {
+                assert_eq!(entry?.file_name(), "build", "{at} left its stage");
+            }
+        }
+        Ok(())
+    }
 
     fn create_private_staging_dir(path: PathBuf) -> Result<PathBuf> {
         fs::create_dir(&path)?;
@@ -480,7 +626,8 @@ mod tests {
             &unit,
             &receipt,
             &Names::from(["A".into()]),
-            |_, request| {
+            |_, request, mask| {
+                assert!(mask.is_none());
                 let stage = Path::new(request[1].as_str().unwrap());
                 assert_eq!(stage.parent().unwrap().parent(), Some(scratch.as_path()));
                 assert!(stage.join("lean-inspector/modules/A.zip").is_file());

@@ -198,6 +198,18 @@ verus! {
 
 impl<K: Ord> MemberPaths<K> {
     #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        requires obeys_cmp::<K>(),
+        ensures ok@ == self.expected(false),
+    ))]
+    fn triplet(self) -> BTreeSet<K> {
+        let mut paths = BTreeSet::new();
+        paths.insert(self.archive);
+        paths.insert(self.hash);
+        paths.insert(self.trace);
+        paths
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
         requires obeys_cmp::<K>(), self.distinct(), files@.finite(),
         ensures ok == (files@ == self.expected(files@.contains(self.facts))),
     ))]
@@ -279,23 +291,40 @@ mod native {
     type Request = (PathBuf, u64, String, String, Names, Names, PathBuf);
 
     // Decode exactly the bytes that were hashed, even if the download is replaced.
-    fn snapshot(path: &PathBuf, length: u64, digest: &str, fingerprint: &str) -> Result<File> {
-        let mut source = OpenOptions::new()
+    pub(crate) fn snapshot(
+        path: &Path,
+        length: u64,
+        digest: &str,
+        fingerprint: &str,
+    ) -> Result<File> {
+        let source = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         let stat = source.metadata()?;
-        if !stat.is_file()
-            || length < 75
-            || stat.len() != length
-            || !policy::report_digest(digest.as_bytes())
-        {
+        if !stat.is_file() || stat.len() != length {
             return Err("invalid report address".into());
         }
         let mut data = tempfile::tempfile()?;
+        check_archive(source, &mut data, length, digest, Some(fingerprint))?;
+        data.rewind()?;
+        Ok(data)
+    }
+
+    pub(crate) fn check_archive(
+        mut source: impl Read,
+        mut data: impl Write,
+        length: u64,
+        digest: &str,
+        // Combined archives predate the Report-only FNAME contract.
+        fingerprint: Option<&str>,
+    ) -> Result<()> {
+        if length < 75 || !policy::report_digest(digest.as_bytes()) {
+            return Err("invalid report address".into());
+        }
         let mut header = [0; 75];
         source.read_exact(&mut header)?;
-        if !policy::report_header(&header, fingerprint.as_bytes()) {
+        if fingerprint.is_some_and(|fp| !policy::report_header(&header, fp.as_bytes())) {
             return Err("wrong report fingerprint".into());
         }
         let mut hash = Sha256::new();
@@ -313,8 +342,11 @@ mod native {
         if source.read(&mut buf)? != 0 || format!("{:x}", hash.finalize()) != digest {
             return Err("wrong report length or digest".into());
         }
-        data.rewind()?;
-        Ok(data)
+        Ok(())
+    }
+
+    pub(crate) fn report_outputs(name: &str) -> Names {
+        member_paths(name).triplet()
     }
 
     fn member_paths(name: &str) -> super::MemberPaths<String> {
@@ -381,7 +413,7 @@ mod native {
         }
     }
 
-    fn manifest(entries: &mut tar::Entries<'_, GzDecoder<File>>) -> Result<Manifest> {
+    fn manifest<R: Read>(entries: &mut tar::Entries<'_, GzDecoder<R>>) -> Result<Manifest> {
         let header = entries.next().ok_or("missing report manifest")??;
         if header.path_bytes().as_ref() != b"shard-members.json"
             || !super::report_manifest(header.header().entry_type().is_file(), header.size())
@@ -435,10 +467,10 @@ mod native {
 
     // Both archive readers are single-threaded. Defer delivery on this thread
     // through mkdir/link, journal updates and any rollback. Never consume a signal.
-    struct InstallMask(libc::sigset_t);
+    pub(crate) struct InstallMask(libc::sigset_t);
 
     impl InstallMask {
-        fn block() -> io::Result<Self> {
+        pub(crate) fn block() -> io::Result<Self> {
             // SAFETY: initialized sets, valid POSIX signals, separate old mask.
             unsafe {
                 let mut set = std::mem::zeroed();
@@ -457,7 +489,22 @@ mod native {
             }
         }
 
-        fn check(&self) -> io::Result<()> {
+        pub(crate) fn restore_in_child(&self, command: &mut std::process::Command) {
+            use std::os::unix::process::CommandExt;
+            let previous = self.0;
+            // SAFETY: the child restores its inherited signal mask with
+            // an async-signal-safe call, without touching the parent.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        pub(crate) fn check(&self) -> io::Result<()> {
             // SAFETY: query only. A blocked, ignored signal may still be pending.
             let allowed = unsafe {
                 let mut pending = std::mem::zeroed();
@@ -510,10 +557,10 @@ mod native {
         install_groups(&root, &stage, groups, &invalid, mode)
     }
 
-    pub(crate) enum Install {
+    pub(crate) enum Install<'a> {
         Inspect,
         Apply,
-        Final,
+        Final(&'a InstallMask),
     }
 
     pub(crate) fn install_groups(
@@ -521,7 +568,7 @@ mod native {
         stage: &Path,
         groups: impl IntoIterator<Item = (String, Names)>,
         invalid: &Names,
-        mode: Install,
+        mode: Install<'_>,
     ) -> Result<Value> {
         let apply = !matches!(mode, Install::Inspect);
         let groups = groups.into_iter();
@@ -543,7 +590,7 @@ mod native {
                     return Err("invalid report path".into());
                 }
                 let unsafe_path = |reason: &'static str| -> Box<dyn Error> {
-                    if matches!(mode, Install::Final) {
+                    if matches!(mode, Install::Final(_)) {
                         format!("unsafe local compiler artifact: {file}").into()
                     } else {
                         reason.into()
@@ -576,7 +623,16 @@ mod native {
             return Ok(json!([plan.restored, plan.install]));
         }
         let restored = plan.commit(|install| {
-            let mask = InstallMask::block()?;
+            // The final lane already owns a mask covering extraction and
+            // Lake verification. Nesting here would hide a pending signal.
+            let owned;
+            let mask = if let Install::Final(mask) = mode {
+                mask
+            } else {
+                owned = InstallMask::block()?;
+                &owned
+            };
+            mask.check()?;
             crate::scoped_install::install(root, stage, &install, || {
                 #[cfg(test)]
                 if let Some(inject) = AFTER_LINK.get() {
@@ -594,26 +650,43 @@ mod native {
         } else {
             (request, Names::new())
         };
-        let (members, proofs, _) = extract(request, candidates, false)?;
+        let (path, length, digest, key, indexed, wanted, stage): Request =
+            serde_json::from_value(request)?;
+        let (members, proofs, _) =
+            extract(indexed, wanted, &stage, candidates, false, None, || {
+                snapshot(&path, length, &digest, &key)
+            })?;
         Ok(json!({"members":members,"proofs":proofs}))
     }
 
-    pub(crate) fn extract(
-        request: Value,
+    pub(crate) struct Combined<'a> {
+        pub(crate) descriptor: &'a Value,
+        pub(crate) provenance: fn(&Value, &Value) -> Result<()>,
+        pub(crate) paths: fn(&str, &Value, bool) -> Result<Names>,
+    }
+
+    pub(crate) fn extract<R: Read>(
+        indexed: Names,
+        wanted: Names,
+        stage: &Path,
         candidates: Names,
         wire_order: bool,
+        combined: Option<Combined<'_>>,
+        open: impl FnOnce() -> Result<R>,
     ) -> Result<(Inventory, BTreeMap<String, Value>, Vec<String>)> {
-        let (path, length, digest, key, indexed, wanted, stage): Request =
-            serde_json::from_value(request)?;
         if wanted.is_empty() || !wanted.is_subset(&indexed) || !candidates.is_subset(&wanted) {
             return Err("invalid requested reports".into());
         }
-        let data = snapshot(&path, length, &digest, &key)?;
+        let data = open()?;
         let mut archive = tar::Archive::new(GzDecoder::new(data));
         let mut entries = archive.entries()?;
         let Manifest { rows, mut order } = manifest(&mut entries)?;
         if !rows.keys().eq(indexed.iter()) {
             return Err("manifest differs from index".into());
+        }
+        if let Some(history) = &combined {
+            let first = rows.first_key_value().ok_or("empty combined archive")?.1;
+            (history.provenance)(history.descriptor, first)?;
         }
         let mut all = BTreeMap::new();
         let mut selected = BTreeMap::new();
@@ -626,13 +699,28 @@ mod native {
         for name in &order {
             let row = &rows[name];
             let keep = wanted.contains(name);
-            let files = paths(name, row)?;
+            let files = if let Some(history) = &combined {
+                (history.paths)(name, row, keep)?
+            } else {
+                paths(name, row)?
+            };
+            // Validate every compiler path and account for its archive entry,
+            // but never extract it into a Report worker's staging directory.
+            let report = (keep && combined.is_some()).then(|| report_outputs(name));
             for file in &files {
-                if all.insert(file.clone(), keep).is_some() {
+                let stage_file = keep && report.as_ref().is_none_or(|paths| paths.contains(file));
+                if all.insert(file.clone(), stage_file).is_some() {
                     return Err("duplicate report file".into());
                 }
             }
             if keep {
+                if report
+                    .as_ref()
+                    .is_some_and(|paths| !paths.is_subset(&files))
+                {
+                    return Err("incomplete combined Report".into());
+                }
+                let files = report.unwrap_or(files);
                 if let Some(classification) = row.get("classification") {
                     proofs.insert(name.clone(), classification.clone());
                 }
@@ -643,7 +731,7 @@ mod native {
         }
         // This fresh directory belongs to the caller's private staging area.
         // Member paths are matched against generated paths before any write.
-        fs::create_dir(&stage)?;
+        fs::create_dir(stage)?;
         for entry in entries {
             let mut entry = entry?;
             let relative = String::from_utf8(entry.path_bytes().into_owned())?;
@@ -839,7 +927,7 @@ mod native {
     // Only the selected child process installs this hook. Exercise the real
     // report-install path without racing an observer against filesystem writes.
     #[cfg(test)]
-    static AFTER_LINK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    pub(crate) static AFTER_LINK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
         std::sync::OnceLock::new();
 
     #[test]

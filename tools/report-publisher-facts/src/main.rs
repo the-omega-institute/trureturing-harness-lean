@@ -50,10 +50,12 @@ mod inspector_rows;
 mod interface_binding;
 #[path = "../../compiled-judge-runtime/src/lane_distribution.rs"]
 mod lane_distribution;
+mod layout_check;
 mod observation;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../compiler-cache/src/observer_io.rs"]
 mod observer_io;
+mod owner_layout;
 mod report_submit;
 mod stage;
 // The compiler also uses the subprocess helpers in this shared budget module.
@@ -133,6 +135,7 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::inventory),
         ),
         (b"report-dispatch-batch", Entry::Run(handoff::run)),
+        (b"report-owner-layout", Entry::Run(owner_layout::run)),
         (b"report-poll-workers", Entry::Run(poll::run)),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),

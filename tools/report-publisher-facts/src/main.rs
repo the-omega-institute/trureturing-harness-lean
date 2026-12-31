@@ -183,6 +183,7 @@ fn main() -> std::process::ExitCode {
             b"report-wave-evidence",
             Entry::Run(report_cache::evidence::run),
         ),
+        (b"report-inherit", Entry::Run(report_cache::inherit::run)),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),

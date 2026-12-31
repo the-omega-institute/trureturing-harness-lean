@@ -142,7 +142,7 @@ impl Asset<'_> {
             let mut refresh = String::new();
             let failed = loop {
                 if Instant::now() >= deadline {
-                    return Err(Failure::invalid(DEADLINE));
+                    return Err(Failure::unavailable(DEADLINE));
                 }
                 let cdn = signed.is_some();
                 // Only a whole-file read can check the catalog digest. Bind
@@ -222,7 +222,7 @@ impl Asset<'_> {
             }
             let delay = Duration::from_secs(u64::from(seconds));
             if delay >= deadline.saturating_duration_since(Instant::now()) {
-                return Err(Failure::invalid(DEADLINE));
+                return Err(Failure::unavailable(DEADLINE));
             }
             eprintln!(
                 "Retrying Release asset {} at byte {cursor} in {seconds}s",
@@ -268,14 +268,25 @@ impl Asset<'_> {
         let mut buf = [0; 64 * 1024];
         loop {
             if Instant::now() >= deadline {
-                return Err(Failure::invalid(DEADLINE));
+                return Err(Failure::unavailable(DEADLINE));
             }
-            let n = reader.read(&mut buf).map_err(|_| Failure::interrupted())?;
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| match ureq::Error::from(e) {
+                    ureq::Error::Protocol(_) => Failure::truncated(),
+                    ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        Failure::truncated()
+                    }
+                    ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                        Failure::invalid("Release read interrupted")
+                    }
+                    _ => Failure::interrupted(),
+                })?;
             if n == 0 {
                 return if *cursor == end {
                     Ok(())
                 } else {
-                    Err(Failure::interrupted())
+                    Err(Failure::truncated())
                 };
             }
             let next = advance(*cursor, n as u64, end)
@@ -283,7 +294,7 @@ impl Asset<'_> {
             // A partial local write can advance the file without advancing
             // the digest or request cursor. Only the input is resumable.
             out.write_all(&buf[..n])
-                .map_err(|_| Failure::invalid("Release staging write failed"))?;
+                .map_err(|_| Failure::unavailable("Release staging write failed"))?;
             hash.update(&buf[..n]);
             *cursor = next;
         }
@@ -555,6 +566,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(out.0, b"1");
         assert_eq!(cursor, 0);
+        assert!(err.transfer_unavailable);
         assert!(!err.interrupted, "local writes cannot resume: {err:?}");
     }
 
@@ -566,6 +578,7 @@ mod tests {
         let sha = format!("{:x}", Sha256::digest(b"123456"));
         for (case, attempts) in [
             ("short", 5),
+            ("disconnect", 5),
             ("long", 1),
             ("digest", 1),
             ("length", 1),
@@ -583,6 +596,7 @@ mod tests {
                     calls += 1;
                     Ok(match case {
                         "short" => bytes(200, ""),
+                        "disconnect" => return Err(Failure::interrupted()),
                         "long" => bytes(200, "1234567"),
                         "digest" => bytes(200, "12345x"),
                         "length" => Response::builder()
@@ -615,7 +629,11 @@ mod tests {
                 },
                 |d| delays.push(d.as_secs()),
             );
-            assert!(res.is_err(), "{case}");
+            let failure = res.unwrap_err();
+            if matches!(case, "short" | "disconnect") {
+                assert!(failure.interrupted);
+                assert_eq!(failure.corrupt, case == "short");
+            }
             assert_eq!(calls, attempts, "{case}");
             assert_eq!(delays, [1, 2, 4, 8][..attempts - 1]);
             assert!(fs::read(&path).unwrap().is_empty());

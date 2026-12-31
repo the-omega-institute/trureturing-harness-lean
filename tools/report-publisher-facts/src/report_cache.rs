@@ -3,6 +3,9 @@
 use vstd::prelude::*;
 
 mod addresses;
+mod asset_transport;
+#[cfg(any(test, verus_keep_ghost))]
+mod asset_transport_tests;
 pub(crate) mod base;
 mod batch;
 #[cfg(not(verus_keep_ghost))]
@@ -30,6 +33,9 @@ mod evidence_history;
 pub(crate) mod final_group;
 pub(crate) mod final_outputs;
 pub(crate) mod final_repair;
+pub(crate) mod inherit;
+mod inheritance;
+mod inherited_read;
 mod inventory;
 pub(crate) mod lane_restore;
 mod listing;

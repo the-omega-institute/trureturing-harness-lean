@@ -245,7 +245,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     bind(
         "WORKER_OWNER",
         r.worker,
-        &["report-worker-owner", "report-verify-worker"],
+        &[
+            "report-worker-owner",
+            "report-verify-worker",
+            "report-inherit",
+        ],
     );
     bind("WAVE", r.wave, &["report-wave"]);
     bind(

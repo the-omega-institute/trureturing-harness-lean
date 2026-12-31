@@ -84,6 +84,7 @@ mod refresh {
     }
 
     const RUNTIME: &str = "TRURETURING_FROZEN_RUNTIME";
+    const READER: &str = "trureturing-compiled-judge-runtime";
     const PREPARE: &str = "trureturing-report-prepare";
     const REPORT: &str = "trureturing-lean-report";
 
@@ -118,7 +119,12 @@ mod refresh {
     // 'which' can find a different package's executable even with --tool.
     // Ask the selected profile for the installation of this exact version.
     fn installation(profile: &Path, tool: &str) -> io::Result<(String, PathBuf)> {
-        let spec = pin(profile, tool, &format!("missing frozen {tool} version"))?;
+        let label = if tool == READER {
+            "measurement reader"
+        } else {
+            tool
+        };
+        let spec = pin(profile, tool, &format!("missing frozen {label} version"))?;
         let version = spec.split_once('@').map_or("", |(_, version)| version);
         // The first seven published preparers all accept --targets but
         // would launch dotnet instead of handing off to the supervisor.
@@ -292,18 +298,17 @@ mod refresh {
         let measured = directory.path().join("response.json");
         let root = env::current_dir()?;
         let profile = root.join("Meta/frozen-membership");
-        let reader = pin(
-            &profile,
-            "trureturing-compiled-judge-runtime",
-            "missing frozen measurement reader version",
-        )?;
+        let (spec, package) = installation(&profile, READER)?;
+        let reader = installed(&package, READER)?;
         let status = Command::new("mise")
             .env("MISE_ACTIVATE_AGGRESSIVE", "1")
             .arg("-C")
             .arg(profile)
             .arg("exec")
+            .arg(spec)
+            .arg("--")
             .arg(reader)
-            .args(["--", "trureturing-compiled-judge-runtime", "--host-root"])
+            .arg("--host-root")
             .arg(root)
             .arg("read-frozen-dependencies")
             .arg(request)
@@ -316,19 +321,18 @@ mod refresh {
                     .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8,
             ));
         }
-        let mut modules: Vec<serde_json::Map<String, Value>> =
+        let modules: Vec<serde_json::Map<String, Value>> =
             serde_json::from_reader(fs::File::open(&measured)?)?;
-        let portable = ["src/D5Checks/portable.py", "src/OmegaChecks/portable.py"]
+        // Only the paired reader can establish ineligibility. An official
+        // Inspector row on its own has no answer, even on a clean checkout.
+        let eligibility: Vec<_> = modules
             .iter()
-            .any(|file| Path::new(file).is_file());
-        for module in &mut modules {
-            let has_boolean = module.get("strictEligible").is_some_and(Value::is_boolean);
-            if !crate::policy::accepts_measurement(portable, has_boolean) {
-                return Err(io::Error::other(
-                    "current portable source requires a paired measurement response",
-                ));
-            }
-            module.entry("strictEligible").or_insert(Value::Bool(false));
+            .map(|row| row.get("strictEligible").and_then(Value::as_bool))
+            .collect();
+        if !crate::policy::paired_measurements(&eligibility) {
+            return Err(io::Error::other(
+                "current portable source requires a paired measurement response",
+            ));
         }
         {
             let mut response = io::BufWriter::new(fs::File::create(&measured)?);

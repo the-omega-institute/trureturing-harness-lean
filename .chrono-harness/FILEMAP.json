@@ -11868,6 +11868,47 @@
       }
     },
     {
+      "path": "tools/report-publisher-facts/src/report_cache/release.rs",
+      "owner": "report-publisher-facts",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/report-publisher-facts.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:report-publisher-facts-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/transport.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/asset_policy.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/report-publisher-facts/src/main.rs",
+            "operation": "verify.report-publisher-facts-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/report-publisher-facts/src/report_cache/request.rs",
       "owner": "report-publisher-facts",
       "surface": "product",
@@ -12032,47 +12073,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/report-publisher-facts/src/main.rs",
-            "operation": "verify.report-publisher-facts-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/report-publisher-facts/src/report_cache/transport/release.rs",
-      "owner": "report-publisher-facts",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/report-publisher-facts.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:report-publisher-facts-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/report_cache.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/report_cache/transport.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/asset_policy.rs"
         }
       ],
       "verification": {

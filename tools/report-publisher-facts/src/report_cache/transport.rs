@@ -1,8 +1,8 @@
 #![cfg(not(verus_keep_ghost))]
 //! HTTP boundary for the Report cache. Blob requests carry no GitHub headers.
-mod release;
+use super::release::Asset;
 use super::{redirect_get, retry_ms, Phase};
-pub(super) use release::Asset;
+use crate::asset_policy::authorize;
 use serde_json::{json, Value};
 use std::{
     env, fmt,
@@ -19,7 +19,7 @@ use ureq::{
 #[derive(Clone, Debug)]
 pub(super) struct Failure {
     pub status: Option<u16>,
-    interrupted: bool,
+    pub(super) interrupted: bool,
     pub corrupt: bool,
     delay: Option<u64>,
     exhausted: bool,
@@ -27,7 +27,6 @@ pub(super) struct Failure {
     category: &'static str,
 }
 impl Failure {
-    #[cfg(test)]
     pub(super) fn http(status: u16) -> Self {
         Self {
             status: Some(status),
@@ -74,7 +73,7 @@ impl Failure {
         .map(|n| Duration::from_secs(u64::from(n)))
     }
 
-    fn interrupted() -> Self {
+    pub(super) fn interrupted() -> Self {
         Self {
             interrupted: true,
             ..Self::invalid("fetch failed")
@@ -423,6 +422,56 @@ pub(super) struct Http {
     requests: [AtomicUsize; 4],
 }
 impl Http {
+    pub(super) fn release_asset(
+        &self,
+        asset: &Asset<'_>,
+        dest: &std::fs::File,
+        deadline: Instant,
+        credential: &str,
+    ) -> Result<()> {
+        asset.transfer(
+            dest,
+            deadline,
+            |req| {
+                release_response(
+                    "Module Release asset",
+                    req.url,
+                    req.api,
+                    || deadline.saturating_duration_since(Instant::now()),
+                    |url, timeout| {
+                        let mut get = self
+                            .agent
+                            .get(url)
+                            .config()
+                            .timeout_global(Some(timeout))
+                            .build();
+                        if req.api {
+                            if !authorize(
+                                req.api,
+                                url.starts_with("https://api.github.com/"),
+                                credential.len() > 7,
+                            ) {
+                                return Err(Failure::invalid("invalid Release API request"));
+                            }
+                            get = get
+                                .header("Authorization", credential)
+                                .header("Accept", "application/octet-stream");
+                        }
+                        if req.refresh {
+                            get = get.header("Cache-Control", "no-cache");
+                        }
+                        if let Some(range) = &req.range {
+                            get = get.header("Range", range);
+                        }
+                        get.call().map_err(|_| Failure::interrupted())
+                    },
+                    thread::sleep,
+                )
+            },
+            thread::sleep,
+        )
+    }
+
     // The compiler index comes from the Release reader. Its retry and timeout
     // policy differs from the Report action's own inventory.
     pub(super) fn compiler_page(&self, page: u64, deadline: Instant) -> Result<Vec<Value>> {

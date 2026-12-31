@@ -30,8 +30,9 @@ pub(crate) use native::{Publications, Reader};
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::super::{
+        release::Asset,
         sdk::{self, Compression},
-        transport::{Asset, Http, Remote},
+        transport::{Http, Remote},
     };
     use crate::{
         asset_policy::segment, operation_budget, policy, publication_policy::addressed_tag,

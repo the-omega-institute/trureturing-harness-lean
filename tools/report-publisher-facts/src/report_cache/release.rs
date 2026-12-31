@@ -1,23 +1,44 @@
 //! Stream the physical Release asset. The module cache is optional, but
 //! failure of the authenticated Release is terminal for this final lane.
-use super::{release_response, Failure, Http, Result};
-use crate::asset_policy::{
-    authorize, retry_seconds, route, segment, signed_address, valid_range, Action,
-};
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+// Only a complete local write may commit this cursor for a later Range.
+#[cfg_attr(verus_keep_ghost, verus_spec(next =>
+    ensures
+        (next is Some) == (cursor + bytes <= size),
+        next is Some ==> next.unwrap() == cursor + bytes,
+))]
+fn advance(cursor: u64, bytes: u64, size: u64) -> Option<u64> {
+    if cursor <= size && bytes <= size - cursor {
+        Some(cursor + bytes)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+use super::transport::{write_verified, Failure, Result};
+#[cfg(not(verus_keep_ghost))]
+use crate::asset_policy::{retry_seconds, route, segment, signed_address, valid_range, Action};
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     fs::File,
     io::{Read, Write},
-    thread,
     time::{Duration, Instant},
 };
+#[cfg(not(verus_keep_ghost))]
 use ureq::{http::Response, Body};
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 const REPO: &str = "the-omega-institute/trureturing";
+#[cfg(not(verus_keep_ghost))]
 const DEADLINE: &str = "Release operation deadline exhausted";
 
-pub(in crate::report_cache) struct Asset<'a> {
+#[cfg(not(verus_keep_ghost))]
+pub(super) struct Asset<'a> {
     pub repo: &'a str,
     pub id: u64,
     pub version: &'a str,
@@ -26,67 +47,17 @@ pub(in crate::report_cache) struct Asset<'a> {
     pub sha: &'a str,
 }
 
-struct Request<'a> {
-    url: &'a str,
-    api: bool,
-    range: Option<String>,
-    refresh: bool,
+#[cfg(not(verus_keep_ghost))]
+pub(super) struct Request<'a> {
+    pub(super) url: &'a str,
+    pub(super) api: bool,
+    pub(super) range: Option<String>,
+    pub(super) refresh: bool,
 }
 
-impl Http {
-    pub(in crate::report_cache) fn release_asset(
-        &self,
-        asset: &Asset<'_>,
-        dest: &File,
-        deadline: Instant,
-        credential: &str,
-    ) -> Result<()> {
-        asset.transfer(
-            dest,
-            deadline,
-            |req| {
-                release_response(
-                    "Module Release asset",
-                    req.url,
-                    req.api,
-                    || deadline.saturating_duration_since(Instant::now()),
-                    |url, timeout| {
-                        let mut get = self
-                            .agent
-                            .get(url)
-                            .config()
-                            .timeout_global(Some(timeout))
-                            .build();
-                        if req.api {
-                            if !authorize(
-                                req.api,
-                                url.starts_with("https://api.github.com/"),
-                                credential.len() > 7,
-                            ) {
-                                return Err(Failure::invalid("invalid Release API request"));
-                            }
-                            get = get
-                                .header("Authorization", credential)
-                                .header("Accept", "application/octet-stream");
-                        }
-                        if req.refresh {
-                            get = get.header("Cache-Control", "no-cache");
-                        }
-                        if let Some(range) = &req.range {
-                            get = get.header("Range", range);
-                        }
-                        get.call().map_err(|_| Failure::interrupted())
-                    },
-                    thread::sleep,
-                )
-            },
-            thread::sleep,
-        )
-    }
-}
-
+#[cfg(not(verus_keep_ghost))]
 impl Asset<'_> {
-    fn transfer(
+    pub(super) fn transfer(
         &self,
         dest: &File,
         deadline: Instant,
@@ -105,7 +76,7 @@ impl Asset<'_> {
         {
             return Err(Failure::invalid("invalid Release asset identity"));
         }
-        super::write_verified(dest, |file| self.download(file, deadline, send, wait))
+        write_verified(dest, |file| self.download(file, deadline, send, wait))
     }
 
     fn download(
@@ -197,18 +168,8 @@ impl Asset<'_> {
                         use_api = false;
                         refresh = format!("?retry={:032x}", fastrand::u128(..));
                     }
-                    Action::Retry => {
-                        break Failure {
-                            status: Some(status),
-                            ..Failure::invalid("Release asset request failed")
-                        }
-                    }
-                    Action::Reject => {
-                        return Err(Failure {
-                            status: Some(status),
-                            ..Failure::invalid("Release asset rejected")
-                        })
-                    }
+                    Action::Retry => break Failure::http(status),
+                    Action::Reject => return Err(Failure::http(status)),
                 }
             };
             let seconds = retry_seconds(attempt);
@@ -271,23 +232,30 @@ impl Asset<'_> {
                     Err(Failure::interrupted())
                 };
             }
-            if n as u64 > self.size - *cursor {
-                return Err(Failure::invalid("Release asset exceeded requested length"));
-            }
+            let next = advance(*cursor, n as u64, self.size)
+                .ok_or_else(|| Failure::invalid("Release asset exceeded requested length"))?;
             // A partial local write can advance the file without advancing
             // the digest or request cursor. Only the input is resumable.
             out.write_all(&buf[..n])
                 .map_err(|_| Failure::invalid("Release staging write failed"))?;
             hash.update(&buf[..n]);
-            *cursor += n as u64;
+            *cursor = next;
         }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn checked_cursor_rejects_overflow_and_overrun() {
+        assert_eq!(advance(0, 4, 4), Some(4));
+        assert_eq!(advance(4, 1, 4), None);
+        assert_eq!(advance(5, 0, 4), None);
+        assert_eq!(advance(u64::MAX, 1, u64::MAX), None);
+    }
+
     fn asset(sha: &str) -> Asset<'_> {
         Asset {
             repo: REPO,
@@ -454,10 +422,9 @@ mod tests {
                         }
                         "restart" => bytes(200, "456"),
                         "quota" => {
-                            return Err(Failure {
-                                inventory_wait: Some(Duration::MAX),
-                                ..Failure::http(403)
-                            })
+                            let mut failure = Failure::http(403);
+                            failure.inventory_wait = Some(Duration::MAX);
+                            return Err(failure);
                         }
                         _ => unreachable!(),
                     })

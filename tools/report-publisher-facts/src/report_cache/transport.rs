@@ -104,18 +104,20 @@ impl From<io::Error> for Failure {
 }
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 
-// All writes are to an anonymous download file. The prefix belongs to
-// earlier verified shards and must survive a failed attempt or cache miss.
-pub(super) fn append_verified(
+// A download starts at the beginning of its reserved range. A retry or
+// fallback rewrites that range, never any previously verified suffix.
+pub(super) fn write_verified(
     mut file: &std::fs::File,
     write: impl FnOnce(&mut &std::fs::File) -> Result<()>,
 ) -> Result<()> {
     use std::io::{Seek, SeekFrom};
-    let start = file.seek(SeekFrom::End(0))?;
+    let start = file.stream_position()?;
+    let length = file.metadata()?.len();
     match write(&mut file) {
         Ok(()) => Ok(()),
         Err(error) => {
-            file.set_len(start)
+            file.set_len(length)
+                .and_then(|_| file.seek(SeekFrom::Start(start)))
                 .map_err(|_| Failure::invalid("failed to discard incomplete download"))?;
             Err(error)
         }
@@ -656,6 +658,41 @@ mod tests {
             assert_eq!(err.status, Some(status));
         }
         assert!(compiler_inventory(1, || Duration::ZERO, |_, _| panic!(), |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn failed_cache_fill_restarts_before_the_retained_shard() {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = tempfile::tempfile().unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+        {
+            let mut out = &file;
+            write_verified(out, |f| {
+                f.write_all(b"first")?;
+                Ok(())
+            })
+            .unwrap();
+            out.rewind().unwrap();
+            assert!(write_verified(out, |f| {
+                f.write_all(b"xx")?;
+                Err(Failure::interrupted())
+            })
+            .is_err());
+            assert_eq!(out.stream_position().unwrap(), 0);
+            write_verified(out, |f| {
+                f.write_all(b"next")?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"first");
+        file.set_len(4).unwrap();
+        file.rewind().unwrap();
+        bytes.clear();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"next");
     }
 
     #[test]

@@ -72,6 +72,18 @@ fn prefetch(sizes: &[u64]) -> bool {
     fits && i > 1
 }
 
+// Download in selection order, placing the first archive at the tail.
+// Truncating after every installation releases exactly that archive without
+// shifting the others or requiring an open descriptor for each pending shard.
+#[cfg_attr(verus_keep_ghost, verus_spec(start =>
+    ensures
+        (start is Some) == (size <= end),
+        start is Some ==> start.unwrap() + size == end,
+))]
+fn download_start(end: u64, size: u64) -> Option<u64> {
+    end.checked_sub(size)
+}
+
 enum Failure<E> {
     Member(usize, E),
     Lake(E),
@@ -485,7 +497,9 @@ mod native {
                 return Ok(Names::new());
             }
             let lake = root.join(".lake");
-            if lake.is_symlink() || lake.join("build").is_symlink() {
+            // The download directory must itself be safe. Check the live
+            // destination only at installation, after the download has succeeded.
+            if lake.is_symlink() {
                 return Err("unsafe restore destination".into());
             }
             fs::create_dir_all(&lake)?;
@@ -498,6 +512,7 @@ mod native {
                 .collect();
             let mut restored = Names::new();
             let prefetch = super::prefetch(&sizes);
+            let mut edge = if prefetch { sizes.iter().sum() } else { 0 };
             in_order(
                 selected,
                 prefetch,
@@ -519,14 +534,18 @@ mod native {
                         .into_iter()
                         .map(|n| modules.remove_entry(&n).ok_or("missing Report binding"))
                         .collect::<std::result::Result<_, _>>()?;
+                    let end = if prefetch { edge } else { row.descriptor.bytes };
+                    let offset = super::download_start(end, row.descriptor.bytes)
+                        .ok_or("invalid Report prefetch size")?;
                     let request = Request {
-                        archive: spool.metadata()?.len(),
+                        archive: offset,
                         descriptor: row.descriptor,
                         mathlib: self.mathlib.clone(),
                         keys,
                         modules: bindings,
                     };
                     request.validate(final_lane)?;
+                    (&spool).seek(SeekFrom::Start(offset))?;
                     remote.shard(
                         &row.version,
                         &row.asset,
@@ -535,14 +554,14 @@ mod native {
                         request.descriptor.bytes,
                         &spool,
                     )?;
-                    if request.archive.checked_add(request.descriptor.bytes)
-                        != Some(spool.metadata()?.len())
-                    {
+                    if (&spool).stream_position()? != end {
                         return Err("incomplete Report download".into());
                     }
+                    edge = offset;
                     Ok(request)
                 },
                 |request| {
+                    let keep = request.archive;
                     let names: Names =
                         serde_json::from_value(request.install(root, reader, |offset, row| {
                             let mut file = &spool;
@@ -554,9 +573,7 @@ mod native {
                                 &row.fingerprint,
                             )
                         })?)?;
-                    if !prefetch {
-                        spool.set_len(0)?;
-                    }
+                    spool.set_len(keep)?;
                     restored.extend(names);
                     Ok(())
                 },
@@ -777,6 +794,25 @@ mod native {
                     calls: vec![],
                 },
             )
+        }
+
+        #[test]
+        fn failed_download_precedes_an_unsafe_live_destination() {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join(".lake")).unwrap();
+            std::os::unix::fs::symlink("elsewhere", dir.path().join(".lake/build")).unwrap();
+            let (plan, mut remote) = fixture(true);
+            let base = Base::open(plan, &mut remote).unwrap();
+            let modules = Modules::from([(
+                "A".to_owned(),
+                ("c".repeat(64), "A.lean".into(), Value::Null),
+            )]);
+            let err = base
+                .restore_selected(dir.path(), true, modules, &mut remote, &mut None)
+                .unwrap_err();
+            assert_eq!(err.to_string(), "download failed");
+            assert!(dir.path().join(".lake/build").is_symlink());
+            assert!(!dir.path().join(".lake/elsewhere").exists());
         }
 
         #[test]

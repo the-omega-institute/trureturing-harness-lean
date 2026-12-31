@@ -100,7 +100,7 @@ pub(super) fn module(
             return Err(Failure::invalid("Unexpected module cache key"));
         }
         let input = remote.get(&hit.url)?;
-        super::transport::append_verified(dest, |out| {
+        super::transport::write_verified(dest, |out| {
             unpack(codec, input, &member, sha, bytes, out)
         })?;
         Ok(true)
@@ -479,7 +479,8 @@ mod tests {
             };
             let len = data.len() as u64;
             fs::write(&path, b"prior").unwrap();
-            let spool = fs::File::options().write(true).open(&path).unwrap();
+            let mut spool = fs::File::options().write(true).open(&path).unwrap();
+            std::io::Seek::seek(&mut spool, io::SeekFrom::End(0)).unwrap();
             let read = |s: &Modules| module(s, true, codec, key, &sha, len, &spool);
             assert!(!module(&service, false, codec, key, &sha, len, &spool).unwrap());
             for bad in ["", "a,b", "key\r", "key\n", &"\u{10000}".repeat(257)] {

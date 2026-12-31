@@ -105,7 +105,7 @@ impl Asset<'_> {
         {
             return Err(Failure::invalid("invalid Release asset identity"));
         }
-        super::append_verified(dest, |file| self.download(file, deadline, send, wait))
+        super::write_verified(dest, |file| self.download(file, deadline, send, wait))
     }
 
     fn download(

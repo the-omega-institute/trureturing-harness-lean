@@ -28,6 +28,10 @@ pub(crate) mod final_outputs;
 pub(crate) mod final_repair;
 mod inventory;
 pub(crate) mod lane_restore;
+mod listing;
+pub(crate) mod listing_session;
+#[cfg(any(test, verus_keep_ghost))]
+mod listing_tests;
 pub(crate) mod owner_release;
 #[cfg(any(test, verus_keep_ghost))]
 pub(crate) mod owner_release_tests;

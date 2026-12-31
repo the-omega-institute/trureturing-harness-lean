@@ -339,6 +339,42 @@ pub(super) fn installed(install: &Path) {
             .stderr(Stdio::piped());
         command
     };
+    let listing = |input: Value, protected: bool| {
+        prepare("");
+        let mut child = command_for("report-cache-listing")
+            .env("GITHUB_REF_PROTECTED", protected.to_string())
+            .spawn()
+            .unwrap();
+        let sent = writeln!(child.stdin.take().unwrap(), "{input}");
+        let output = child.wait_with_output().unwrap();
+        if let Err(error) = sent {
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert!(!output.status.success(), "{output:?}");
+        }
+        assert!(fs::read(&calls).unwrap().is_empty());
+        output
+    };
+    reject(
+        listing(json!([0, true, true, []]), true),
+        "expected Report cache query object",
+    );
+    let mut query = json!({"units":true,"backfill":true,"keys":[],"deadline_ns":0});
+    reject(listing(query.clone(), false), "protected publisher");
+    let empty = listing(query.clone(), true);
+    assert!(
+        empty.status.success() && empty.stderr.is_empty(),
+        "{empty:?}"
+    );
+    assert_eq!(empty.stdout, b"{\"cached\":[],\"present\":{}}\n");
+    query["keys"] = json!([["D5.One", INPUT]]);
+    reject(listing(query.clone(), true), "deadline exhausted");
+    query["units"] = json!(false);
+    reject(
+        listing(query.clone(), true),
+        "backfill requires unit addresses",
+    );
+    query["ref"] = json!("other");
+    reject(listing(query, true), "unknown field");
     let command = || command_for(COMMAND);
     let run = |reply: &str, vars: &[(&str, &str)], trace: &str| {
         prepare(reply);

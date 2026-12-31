@@ -111,6 +111,17 @@ fn reconcile_write(exhausted: bool, interrupted: bool, status: Option<u16>) -> b
         }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(read => ensures
+    read == if write_attempted { None } else { failure },
+))]
+fn read_failure<T>(write_attempted: bool, failure: Option<T>) -> Option<T> {
+    if write_attempted {
+        None
+    } else {
+        failure
+    }
+}
+
 enum LayoutSlot<T> {
     Existing(T),
     Vacant(u64),
@@ -155,7 +166,9 @@ mod native {
         final_group::{confirmed, Archive, Releases},
         transport::Failure,
     };
-    use super::{choose, finish, layout_size, needs_refresh, reconcile_write, same_upload};
+    use super::{
+        choose, finish, layout_size, needs_refresh, read_failure, reconcile_write, same_upload,
+    };
     use super::{same_starter, Action, AssetFields, LayoutSlot};
     use crate::{
         observer_io::wire_json,
@@ -200,6 +213,7 @@ mod native {
     #[derive(Default)]
     pub(crate) struct Owners {
         by_tag: HashMap<String, Memo>,
+        write_attempted: bool,
     }
 
     #[derive(Default)]
@@ -408,6 +422,14 @@ mod native {
     }
 
     impl Owners {
+        pub(crate) fn read_error(
+            &self,
+            error: &(dyn std::error::Error + 'static),
+        ) -> Option<String> {
+            read_failure(self.write_attempted, error.downcast_ref::<Failure>())
+                .map(|failure| failure.observation_error())
+        }
+
         pub(crate) fn ensure(
             &mut self,
             remote: &mut impl OwnerStore,
@@ -416,6 +438,7 @@ mod native {
             build: impl FnOnce() -> Result<Value>,
             reuse: impl FnOnce(&Value) -> Result<()>,
         ) -> Result<&OwnerDocument> {
+            self.write_attempted = false;
             let tag = format!("lean-modules-{source}-report");
             if !addressed_tag(tag.as_bytes(), source.as_bytes(), true) {
                 return Err("invalid Report owner source".into());
@@ -435,6 +458,7 @@ mod native {
                 Some(volume) => volume,
                 None => {
                     memo.checked = None;
+                    self.write_attempted = true;
                     match remote.create(&tag, initial_page(&tag, source)) {
                         Ok(volume) => {
                             remote.check_source(&tag, source, false)?;
@@ -460,6 +484,7 @@ mod native {
                     return Err("Report owner reservation changed before removal".into());
                 }
                 memo.checked = None;
+                self.write_attempted = true;
                 remote.remove_empty_owner(id)?;
                 let (current, fresh) = memo
                     .volume(remote, &tag, source, now_ns, true)?
@@ -495,7 +520,10 @@ mod native {
                     Ok(verified)
                 },
                 build,
-                |release, layout| memo.publish(remote, &tag, source, now_ns, release, layout),
+                |release, layout| {
+                    self.write_attempted = true;
+                    memo.publish(remote, &tag, source, now_ns, release, layout)
+                },
             )?;
             Ok(&memo.verified.insert(verified).document)
         }

@@ -401,10 +401,15 @@ mod native {
         Ok((Rc::new(assets), regular))
     }
 
-    // ReportRemote retries only Release-tag metadata, including fresh
-    // source volumes. References and authorization errors fail at once.
+    fn listing_path(units: bool, page: u64) -> String {
+        let prefix = crate::report_inventory::native::Domain::new(units).prefix;
+        format!("actions/caches?ref=refs%2Fheads%2Fdev&key={prefix}&sort=created_at&direction=desc&per_page=100&page={page}")
+    }
+
+    // The transport owns quota retries. Only Release tags and backfill
+    // listings get an additional retry schedule for transient failures.
     fn metadata(
-        path: &str,
+        retry: bool,
         mut get: impl FnMut() -> std::result::Result<Value, Failure>,
         remaining: impl Fn() -> Duration,
         mut wait: impl FnMut(Duration),
@@ -415,7 +420,7 @@ mod native {
                 Ok(v) => return Ok(v),
                 Err(e) => e,
             };
-            if !path.starts_with("releases/tags/") {
+            if !retry {
                 return Err(error);
             }
             let Some(delay) = error.retry_catalog(attempt) else {
@@ -465,6 +470,14 @@ mod native {
                 operation_budget::operation_timeout(raw.as_ref().map(|s| s.as_encoded_bytes()))
                     .ok_or("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600")?;
             let deadline = Instant::now() + Duration::from_secs(seconds.into());
+            Self::connect(deadline, true)
+        }
+
+        pub(crate) fn for_listing(deadline: Instant) -> Result<Self> {
+            Self::connect(deadline, false)
+        }
+
+        fn connect(deadline: Instant, probe_codec: bool) -> Result<Self> {
             let repo = match env::var("STRATALINT_CACHE_REPO") {
                 Ok(repo) => repo,
                 Err(env::VarError::NotPresent) => REPORT_RELEASE_REPO.to_owned(),
@@ -495,10 +508,11 @@ mod native {
             if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err("invalid GitHub credential".into());
             }
-            let codec = if cache_enabled(
-                &env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap_or_default(),
-                &env::var("ACTIONS_CACHE_MODE").unwrap_or_default(),
-            ) {
+            let codec = if probe_codec
+                && cache_enabled(
+                    &env::var("LEAN_MODULE_ACTIONS_CACHE").unwrap_or_default(),
+                    &env::var("ACTIONS_CACHE_MODE").unwrap_or_default(),
+                ) {
                 Some(compression(deadline))
             } else {
                 None
@@ -516,12 +530,43 @@ mod native {
         }
 
         fn api(&self, path: &str) -> std::result::Result<Value, Failure> {
+            self.read_metadata(
+                path,
+                path.starts_with("releases/tags/"),
+                super::super::transport::Endpoint::Api,
+            )
+        }
+
+        pub(crate) fn report_listing_page(
+            &self,
+            units: bool,
+            backfill: bool,
+            page: u64,
+        ) -> Result<Value> {
+            Ok(self.read_metadata(
+                &listing_path(units, page),
+                backfill,
+                super::super::transport::Endpoint::Listing,
+            )?)
+        }
+
+        fn read_metadata(
+            &self,
+            path: &str,
+            retry: bool,
+            endpoint: super::super::transport::Endpoint,
+        ) -> std::result::Result<Value, Failure> {
             let url = format!("https://api.github.com/repos/{}/{path}", self.repo);
             metadata(
-                path,
-                || self.http.catalog(&url, &self.credential),
+                retry,
+                || self.http.catalog(&url, &self.credential, endpoint),
                 || self.http.remaining(),
-                thread::sleep,
+                |delay| {
+                    if endpoint == super::super::transport::Endpoint::Listing {
+                        eprintln!("Retrying Report backfill GET {path} in {}s after a transient read failure.", delay.as_secs());
+                    }
+                    thread::sleep(delay);
+                },
             )
         }
 
@@ -903,12 +948,49 @@ mod native {
         }
 
         #[test]
+        fn listing_uses_the_dev_ref_and_newest_first_for_both_families() {
+            for (units, family, page) in [(false, "facet", 1), (true, "unit", 23)] {
+                assert_eq!(
+                    listing_path(units, page),
+                    format!("actions/caches?ref=refs%2Fheads%2Fdev&key=lean-report-{family}-v1-&sort=created_at&direction=desc&per_page=100&page={page}")
+                );
+            }
+        }
+
+        #[test]
+        fn only_backfill_retries_listing_disconnects_and_transient_statuses() {
+            for backfill in [false, true] {
+                let mut errors = [
+                    Failure::interrupted(),
+                    Failure::http(500),
+                    Failure::http(502),
+                    Failure::http(504),
+                ]
+                .into_iter();
+                let mut waits = Vec::new();
+                let error = metadata(
+                    backfill,
+                    || Err(errors.next().expect("retry limit exceeded")),
+                    || Duration::from_secs(8),
+                    |delay| waits.push(delay.as_secs()),
+                )
+                .unwrap_err();
+                if backfill {
+                    assert_eq!(waits, [1, 2, 4]);
+                    assert_eq!(error.status, Some(504));
+                } else {
+                    assert!(waits.is_empty());
+                    assert!(error.interrupted);
+                }
+            }
+        }
+
+        #[test]
         fn fresh_volume_retries_only_transient_metadata_within_the_same_deadline() {
             let mut calls = 0;
             let mut waits = vec![];
-            let path = "releases/tags/v-part-2";
             let reply = metadata(
-                path,
+                true,
                 || {
                     calls += 1;
                     if calls == 1 {
@@ -924,14 +1006,16 @@ mod native {
             assert_eq!(reply, "complete");
             assert_eq!(waits, [1]);
             assert_eq!(calls, 2);
-            for (url, status, budget) in [
-                (path, 404, 10),
-                (path, 403, 10),
-                (path, 503, 1),
-                ("git/matching-refs/tags/v-part-", 503, 10),
+            for (retry, status, budget) in [
+                (true, 404, 10),
+                (true, 403, 10),
+                (true, 429, 10),
+                (true, 501, 10),
+                (true, 503, 1),
+                (false, 503, 10),
             ] {
                 let error = metadata(
-                    url,
+                    retry,
                     || Err(Failure::http(status)),
                     || Duration::from_secs(budget),
                     |_| panic!("unexpected retry"),

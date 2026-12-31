@@ -53,6 +53,27 @@ fn retain_receipts(resume: bool, coherent: bool) -> bool {
     resume && coherent
 }
 
+enum Refresh {
+    Receipts,
+    Pending,
+    Resume,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(mode => ensures
+    (mode is Receipts) == !shards,
+    (mode is Pending) == (shards && !resume),
+    (mode is Resume) == (shards && resume)
+))]
+fn refresh_mode(resume: bool, shards: bool) -> Refresh {
+    if !shards {
+        Refresh::Receipts
+    } else if resume {
+        Refresh::Resume
+    } else {
+        Refresh::Pending
+    }
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
     yes == (missing > 0)
 ))]
@@ -125,11 +146,12 @@ fn worker_layout(
 pub(crate) mod runtime {
     use super::*;
     use crate::compiler_receipts::runtime::{
-        Selected, assembly_rows, checked_results, complete_rows,
+        Selected, assembly_rows, assigned_results, checked_results, complete_rows,
+        verify_refreshed_receipts,
     };
     use crate::module_promotion::runtime::{
-        checked_compiler_plan, coherent_units, expand, load_splits, recover_rows, unit_entries,
-        verify_checkout,
+        checked_compiler_plan, coherent_units, compiler_receipts, expand, load_splits,
+        recover_rows, unit_entries, validate_compiler_plan, verify_checkout,
     };
     use crate::module_publication::runtime::check_publisher;
     use crate::staged_compiler::runtime::matches_plan;
@@ -137,6 +159,7 @@ pub(crate) mod runtime {
     use serde_json::ser::{CompactFormatter, Formatter};
     use serde_json::{Map, Value, json};
     use std::{
+        borrow::Cow,
         collections::{BTreeMap, BTreeSet},
         env,
         ffi::{OsStr, OsString},
@@ -483,14 +506,22 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    struct Selection {
+    struct Selection<'a> {
         pending: Value,
-        resume_plan: Value,
+        resume_plan: Cow<'a, Value>,
     }
 
-    fn execute(path: &OsStr, resume: bool) -> Result<Selection> {
-        let (source, mut original) = checked_compiler_plan(path)?;
-        let mut plan = original.clone();
+    fn execute(path: &OsStr, resume: bool) -> Result<Selection<'static>> {
+        let (source, plan) = checked_compiler_plan(path)?;
+        select_pending(&source, Cow::Owned(plan), resume)
+    }
+
+    fn select_pending<'a>(
+        source: &str,
+        mut original: Cow<'a, Value>,
+        resume: bool,
+    ) -> Result<Selection<'a>> {
+        let mut plan = original.as_ref().clone();
         let coherent = plan["compiler_dag"]["coherent"] == true;
         let mut receipts = None;
         let selected = if coherent {
@@ -522,7 +553,7 @@ pub(crate) mod runtime {
             coherent,
             original["compiler_dag"].get("seeds").is_some(),
         ) {
-            let dag = &mut original["compiler_dag"];
+            let dag = &mut original.to_mut()["compiler_dag"];
             dag["units"] = Value::Object(remaining);
             for (field, entries) in [("rows", archives), ("owners", warm)] {
                 dag["seeds"][field]
@@ -531,7 +562,7 @@ pub(crate) mod runtime {
                     .extend(entries);
             }
         }
-        verify_checkout(&source)?;
+        verify_checkout(source)?;
         Ok(Selection {
             pending,
             resume_plan: original,
@@ -557,6 +588,43 @@ pub(crate) mod runtime {
 
     pub fn run(args: &[OsString]) -> ExitCode {
         write_result(query(args))
+    }
+
+    fn scan_pending(plan: &Value, resume: bool) -> Result<Value> {
+        let source = validate_compiler_plan(plan)?;
+        Ok(select_pending(&source, Cow::Borrowed(plan), resume)?.pending)
+    }
+
+    pub(crate) fn refresh(
+        plan: &Value,
+        resume: bool,
+        shards: bool,
+    ) -> Result<(Value, Option<Value>)> {
+        refresh_with(plan, resume, shards, compiler_receipts, scan_pending)
+    }
+
+    fn refresh_with(
+        plan: &Value,
+        resume: bool,
+        shards: bool,
+        read_receipts: impl FnOnce(&Value) -> Result<Value>,
+        read_pending: impl FnOnce(&Value, bool) -> Result<Value>,
+    ) -> Result<(Value, Option<Value>)> {
+        let (receipts, pending) = match refresh_mode(resume, shards) {
+            Refresh::Receipts => (read_receipts(plan)?, None),
+            Refresh::Pending => (read_receipts(plan)?, Some(read_pending(plan, false)?)),
+            Refresh::Resume => {
+                let mut pending = read_pending(plan, true)?;
+                let receipts = pending
+                    .as_object_mut()
+                    .ok_or("invalid compiler resume snapshot")?
+                    .remove("receipts")
+                    .ok_or("missing compiler resume receipts")?;
+                (receipts, Some(pending))
+            }
+        };
+        verify_refreshed_receipts(plan, &receipts)?;
+        Ok((receipts, pending))
     }
 
     // Match the coordinator's compact json.dumps output.
@@ -613,7 +681,7 @@ pub(crate) mod runtime {
         }
     }
 
-    fn resume_bytes(value: &Value) -> Result<Vec<u8>> {
+    pub(crate) fn resume_bytes(value: &Value) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         value.serialize(&mut serde_json::Serializer::with_formatter(
             &mut bytes,
@@ -654,18 +722,30 @@ pub(crate) mod runtime {
         }
     }
 
-    fn check_schedule(input: &Value) -> Result<()> {
-        let (units, receipts) = checked_results(input)?;
-        let pending = &input["pending"];
+    pub(crate) fn verify_schedule(plan: &Value, pending: &Value, receipts: &Value) -> Result<()> {
+        let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
+        check_schedule(
+            &plan["compiler_dag"]["units"],
+            pending,
+            receipts,
+            u64::try_from(lanes.len()).ok(),
+        )
+    }
+
+    fn check_schedule(
+        units: &Value,
+        pending: &Value,
+        receipts: &Value,
+        lane_count: Option<u64>,
+    ) -> Result<()> {
+        let (units, receipts) = checked_results(units, receipts)?;
         let mut keys = BTreeSet::new();
         for key in names(&pending["units"])? {
             if !pending_key(key.as_bytes(), units.contains_key(key), keys.insert(key)) {
                 return Err("unknown or duplicate pending compiler unit".into());
             }
         }
-        let count = input["lane_count"]
-            .as_u64()
-            .ok_or("invalid physical lane count")?;
+        let count = lane_count.ok_or("invalid physical lane count")?;
         let lane_units = rows(&pending["lane_units"])?;
         let lanes = pending["lanes"]
             .as_array()
@@ -706,7 +786,15 @@ pub(crate) mod runtime {
     }
 
     pub fn schedule_command(path: &OsString) -> ExitCode {
-        let check = || check_schedule(&serde_json::from_slice(&std::fs::read(path)?)?);
+        let check = || {
+            let input: Value = serde_json::from_slice(&fs::read(path)?)?;
+            check_schedule(
+                &input["units"],
+                &input["pending"],
+                &input["receipts"],
+                input["lane_count"].as_u64(),
+            )
+        };
         match check() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -716,16 +804,45 @@ pub(crate) mod runtime {
         }
     }
 
-    fn receipt_scopes(input: &Value) -> Result<Value> {
-        let units = rows(&input["units"])?;
-        let receipts = names(&input["received"])?;
-        let received: BTreeSet<_> = receipts.iter().copied().collect();
-        let groups = input["groups"]
-            .as_array()
-            .ok_or("missing compiler groups")?;
-        if !scope_request(groups.len(), receipts.len(), received.len()) {
-            return Err("invalid compiler scope request".into());
+    pub(crate) fn receipt_groups(
+        plan: &Value,
+        receipts: &Value,
+        groups: &Value,
+    ) -> Result<Vec<Value>> {
+        let groups = groups.as_array().ok_or("missing compiler groups")?;
+        if groups.is_empty() {
+            return Ok(Vec::new());
         }
+        let receipts = rows(receipts)?;
+        let received = receipts.keys().map(String::as_str).collect();
+        scope_keys(
+            rows(&plan["compiler_dag"]["units"])?,
+            &received,
+            groups,
+            &plan["lanes"],
+            &plan["shards"],
+        )?
+        .into_iter()
+        .map(|keys| {
+            let rows = keys
+                .into_iter()
+                .map(|key| {
+                    let row = receipts.get(key).ok_or("missing scoped compiler receipt")?;
+                    Ok((key.to_owned(), row.clone()))
+                })
+                .collect::<Result<Rows>>()?;
+            Ok(Value::Object(rows))
+        })
+        .collect()
+    }
+
+    fn scope_keys<'a>(
+        units: &'a Rows,
+        received: &BTreeSet<&'a str>,
+        groups: &'a [Value],
+        lanes: &Value,
+        shards: &Value,
+    ) -> Result<Vec<Vec<&'a str>>> {
         let mut owners = None;
         let mut scopes = Vec::new();
         for group in groups {
@@ -749,8 +866,8 @@ pub(crate) mod runtime {
                     }
                     let by_name = owners.as_ref().ok_or("missing compiler owners")?;
                     // Include assembled pieces: their receipts identify physical splits on retry.
-                    for shard in names(&input["lanes"][lane])? {
-                        for name in names(&input["shards"][shard]["members"])? {
+                    for shard in names(&lanes[lane])? {
+                        for name in names(&shards[shard]["members"])? {
                             if let Some(&key) = by_name.get(name) {
                                 roots.push(key);
                             }
@@ -767,14 +884,47 @@ pub(crate) mod runtime {
                 return Err("invalid receipt assignment".into());
             }
             let needed = ancestors(units, roots)?;
-            scopes.push(needed.intersection(&received).copied().collect::<Vec<_>>());
+            scopes.push(needed.intersection(received).copied().collect());
         }
-        Ok(json!(scopes))
+        Ok(scopes)
+    }
+
+    fn receipt_scopes(input: &Value) -> Result<Value> {
+        let units = rows(&input["units"])?;
+        let receipts = names(&input["received"])?;
+        let received: BTreeSet<_> = receipts.iter().copied().collect();
+        let groups = input["groups"]
+            .as_array()
+            .ok_or("missing compiler groups")?;
+        if !scope_request(groups.len(), receipts.len(), received.len()) {
+            return Err("invalid compiler scope request".into());
+        }
+        Ok(json!(scope_keys(
+            units,
+            &received,
+            groups,
+            &input["lanes"],
+            &input["shards"],
+        )?))
     }
 
     pub fn scope_command(path: &OsString) -> ExitCode {
         let select = || receipt_scopes(&serde_json::from_slice(&std::fs::read(path)?)?);
         write_result(select())
+    }
+
+    pub(crate) fn accept_batch(
+        plan: &Value,
+        phase: &str,
+        assignment: &Value,
+        result: &Value,
+    ) -> Result<()> {
+        assigned_results(
+            &plan["compiler_dag"]["units"],
+            Some(phase),
+            assignment,
+            result,
+        )
     }
 
     fn batch(args: &[OsString]) -> Result<Value> {
@@ -837,5 +987,69 @@ pub(crate) mod runtime {
                 ExitCode::FAILURE
             }
         }
+    }
+
+    #[test]
+    fn refresh_uses_the_expected_reads_and_checks_receipts() {
+        use std::cell::RefCell;
+
+        let key = "a".repeat(64);
+        let unit = json!({"key":"archive","asset":"archive","fingerprint":key,
+            "members":["M"],"artifact_kind":"compiler"});
+        let plan = json!({"compiler_dag":{"units":{(&key):unit}}});
+        let mut receipt = unit;
+        receipt["version"] = json!("actions-cache");
+        receipt["bytes"] = json!(16);
+        receipt["sha256"] = json!("b".repeat(64));
+        let fresh = json!({(&key):receipt});
+        let pending = json!({"lanes":[]});
+
+        for (resume, shards, reads) in [
+            (false, false, &["receipts"][..]),
+            (true, false, &["receipts"]),
+            (false, true, &["receipts", "pending"]),
+            (true, true, &["resume"]),
+        ] {
+            let calls = RefCell::new(Vec::new());
+            let result = refresh_with(
+                &plan,
+                resume,
+                shards,
+                |input| {
+                    assert_eq!(input, &plan);
+                    calls.borrow_mut().push("receipts");
+                    Ok(fresh.clone())
+                },
+                |input, resume| {
+                    assert_eq!(input, &plan);
+                    calls
+                        .borrow_mut()
+                        .push(if resume { "resume" } else { "pending" });
+                    let mut snapshot = pending.clone();
+                    if resume {
+                        snapshot["receipts"] = fresh.clone();
+                    }
+                    Ok(snapshot)
+                },
+            )
+            .unwrap();
+            assert_eq!(calls.into_inner().as_slice(), reads);
+            assert_eq!(result, (fresh.clone(), shards.then(|| pending.clone())));
+        }
+
+        let mut invalid = fresh;
+        invalid[&key]["bytes"] = json!(0);
+        let error = refresh_with(
+            &plan,
+            true,
+            true,
+            |_| panic!("must read a single resume snapshot"),
+            |_, _| Ok(json!({"lanes":[],"receipts":invalid})),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "compiler receipt differs from planned inputs"
+        );
     }
 }

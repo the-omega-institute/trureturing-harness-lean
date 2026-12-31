@@ -81,7 +81,7 @@ pub(crate) mod runtime {
     use std::{
         collections::{BTreeMap, BTreeSet},
         error::Error,
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         fs::{self, File},
         io,
         process::ExitCode,
@@ -91,7 +91,7 @@ pub(crate) mod runtime {
     type Keys = BTreeSet<String>;
     type Lanes = BTreeSet<usize>;
 
-    fn check(data: Value) -> Result<Value> {
+    pub(crate) fn check(data: &Value) -> Result<Value> {
         let source = data["source"].as_str().ok_or("missing compiler source")?;
         if !release(
             data["kind"] == "compiler",
@@ -105,18 +105,18 @@ pub(crate) mod runtime {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Wave {
-        matrix: bool,
-        active: usize,
-        maximum: Option<usize>,
-        unit_size: usize,
-        shard_size: usize,
-        sent: usize,
-        serial: usize,
-        graph: Value,
+    pub(crate) struct Wave {
+        pub(crate) matrix: bool,
+        pub(crate) active: usize,
+        pub(crate) maximum: Option<usize>,
+        pub(crate) unit_size: usize,
+        pub(crate) shard_size: usize,
+        pub(crate) sent: usize,
+        pub(crate) serial: usize,
+        pub(crate) graph: Value,
     }
 
-    fn plan(w: Wave) -> Result<Value> {
+    pub(crate) fn plan(w: Wave) -> Result<Value> {
         let slots = free_slots(w.maximum.unwrap_or(usize::MAX), w.active);
         if w.sent > w.serial || (!w.matrix && w.sent >= 20) || !w.graph.is_object() {
             return Err("invalid dispatch wave".into());
@@ -148,17 +148,17 @@ pub(crate) mod runtime {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Dispatch {
-        parent_run: String,
-        parent_attempt: String,
-        source: String,
-        batch: u64,
-        phase: String,
-        assignment: Vec<Value>,
+    pub(crate) struct Dispatch {
+        pub(crate) parent_run: String,
+        pub(crate) parent_attempt: String,
+        pub(crate) source: String,
+        pub(crate) batch: u64,
+        pub(crate) phase: String,
+        pub(crate) assignment: Vec<Value>,
         #[serde(default)]
-        dispatch_limit: Option<usize>,
+        pub(crate) dispatch_limit: Option<usize>,
         #[serde(default)]
-        inline_limit: Option<usize>,
+        pub(crate) inline_limit: Option<usize>,
     }
 
     fn envelope_fits(payload: &Value, limit: usize) -> Result<bool> {
@@ -175,7 +175,7 @@ pub(crate) mod runtime {
         ))
     }
 
-    fn encode(request: Dispatch, path: &OsString) -> Result<Value> {
+    pub(crate) fn encode(request: Dispatch, path: &OsStr) -> Result<Value> {
         let Dispatch {
             parent_run,
             parent_attempt,
@@ -246,29 +246,29 @@ pub(crate) mod runtime {
 
     #[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
     #[serde(untagged)]
-    enum Input {
+    pub(crate) enum Input {
         Unit(String),
         Lane(usize),
     }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Recovery {
-        matrix: bool,
-        required: Keys,
-        received: Keys,
-        running: Keys,
-        waiting: Keys,
-        lanes: Lanes,
-        finished: Lanes,
-        affected: Keys,
-        fresh: Option<Keys>,
-        pending: Option<Lanes>,
-        attempts: BTreeMap<String, Vec<u64>>,
-        failed: Vec<(u64, u64, String, Vec<Input>, String)>,
+    pub(crate) struct Recovery {
+        pub(crate) matrix: bool,
+        pub(crate) required: Keys,
+        pub(crate) received: Keys,
+        pub(crate) running: Keys,
+        pub(crate) waiting: Keys,
+        pub(crate) lanes: Lanes,
+        pub(crate) finished: Lanes,
+        pub(crate) affected: Keys,
+        pub(crate) fresh: Option<Keys>,
+        pub(crate) pending: Option<Lanes>,
+        pub(crate) attempts: BTreeMap<String, Vec<u64>>,
+        pub(crate) failed: Vec<(u64, u64, String, Vec<Input>, String)>,
     }
 
-    fn recover(mut r: Recovery) -> Result<Value> {
+    pub(crate) fn recover(mut r: Recovery) -> Result<Value> {
         if r.failed.is_empty()
             || !r.running.is_disjoint(&r.waiting)
             || !r.finished.is_disjoint(&r.lanes)
@@ -352,7 +352,7 @@ pub(crate) mod runtime {
     fn execute(args: &[OsString]) -> Result<Value> {
         let input = fs::read(&args[1])?;
         match args[0].to_str() {
-            Some("check-compiler-release") => check(serde_json::from_slice(&input)?),
+            Some("check-compiler-release") => check(&serde_json::from_slice(&input)?),
             Some("plan-compiler-dispatch") => plan(serde_json::from_slice(&input)?),
             Some("encode-compiler-dispatch") => encode(serde_json::from_slice(&input)?, &args[2]),
             Some("recover-compiler-dispatch") => recover(serde_json::from_slice(&input)?),

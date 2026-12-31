@@ -397,29 +397,50 @@ pub(crate) mod runtime {
         Ok((sha, size, version))
     }
 
-    // Individual jobs return only their own outputs. Full restore also binds every parent below.
-    pub(crate) fn checked_results(request: &Value) -> Result<(&Rows, &Rows)> {
-        let units = request["units"]
+    fn receipt_entries(receipts: &Value) -> Result<&Rows> {
+        receipts
             .as_object()
-            .ok_or("invalid compiler units")?;
-        let entries = request["receipts"]
-            .as_object()
-            .ok_or("missing compiler receipts")?;
+            .ok_or_else(|| "missing compiler receipts".into())
+    }
+
+    fn check_result_rows(units: &Rows, entries: &Rows) -> Result<()> {
         for (key, receipt) in entries {
             let unit = units.get(key).ok_or("unknown compiler receipt")?;
             result_identity(key, unit, receipt)?;
         }
+        Ok(())
+    }
+
+    // Individual jobs return only their own outputs. Full restore also binds every parent below.
+    pub(crate) fn checked_results<'a>(
+        units: &'a Value,
+        receipts: &'a Value,
+    ) -> Result<(&'a Rows, &'a Rows)> {
+        let units = units.as_object().ok_or("invalid compiler units")?;
+        let entries = receipt_entries(receipts)?;
+        check_result_rows(units, entries)?;
         Ok((units, entries))
     }
 
-    fn assigned_results(request: &Value) -> Result<()> {
-        let assigned = request["assignment"]
-            .as_array()
-            .ok_or("invalid assignment")?;
-        let valid = match field(request, "phase")? {
+    pub(crate) fn verify_refreshed_receipts(plan: &Value, receipts: &Value) -> Result<()> {
+        let entries = receipt_entries(receipts)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        check_result_rows(units(plan)?, entries)
+    }
+
+    pub(crate) fn assigned_results(
+        units: &Value,
+        phase: Option<&str>,
+        assignment: &Value,
+        receipts: &Value,
+    ) -> Result<()> {
+        let assigned = assignment.as_array().ok_or("invalid assignment")?;
+        let valid = match phase.ok_or("invalid compiler phase")? {
             "units" => {
-                let (_, receipts) = checked_results(request)?;
-                let keys = strings(&request["assignment"])?;
+                let (_, receipts) = checked_results(units, receipts)?;
+                let keys = strings(assignment)?;
                 let distinct = keys.iter().collect::<BTreeSet<_>>();
                 exact_batch(
                     assigned.len(),
@@ -429,9 +450,7 @@ pub(crate) mod runtime {
                 )
             }
             "shards" => {
-                let result = request["receipts"]
-                    .as_object()
-                    .ok_or("invalid shard result")?;
+                let result = receipts.as_object().ok_or("invalid shard result")?;
                 let lanes = result
                     .get("lanes")
                     .and_then(Value::as_array)
@@ -460,9 +479,14 @@ pub(crate) mod runtime {
         let run = || -> Result<()> {
             let request: Value = serde_json::from_slice(&std::fs::read(path)?)?;
             if assigned {
-                return assigned_results(&request);
+                return assigned_results(
+                    &request["units"],
+                    request["phase"].as_str(),
+                    &request["assignment"],
+                    &request["receipts"],
+                );
             }
-            checked_results(&request).map(|_| ())
+            checked_results(&request["units"], &request["receipts"]).map(|_| ())
         };
         match run() {
             Ok(()) => std::process::ExitCode::SUCCESS,
@@ -475,7 +499,7 @@ pub(crate) mod runtime {
 
     pub(crate) fn checked(plan: &Value, receipts: &Value) -> Result<Value> {
         let units = units(plan)?;
-        let entries = receipts.as_object().ok_or("missing compiler receipts")?;
+        let entries = receipt_entries(receipts)?;
         let mut rows = Rows::new();
         for (key, r) in entries {
             let unit = units.get(key).ok_or("unknown compiler receipt")?;

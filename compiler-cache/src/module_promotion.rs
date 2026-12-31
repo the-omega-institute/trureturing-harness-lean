@@ -3568,7 +3568,12 @@ pub mod runtime {
 
     pub(crate) fn checked_compiler_plan(path: &std::ffi::OsStr) -> Result<(String, Value)> {
         let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
-        let source = field(&plan, "source")?.to_owned();
+        let source = validate_compiler_plan(&plan)?;
+        Ok((source, plan))
+    }
+
+    pub(crate) fn validate_compiler_plan(plan: &Value) -> Result<String> {
+        let source = field(plan, "source")?;
         if !commit_id(source.as_bytes())
             || plan["kind"] != "compiler"
             || plan["schema"] != "lean-module-shards-v1"
@@ -3576,12 +3581,19 @@ pub mod runtime {
         {
             return Err("invalid compiler receipt plan".into());
         }
-        verify_checkout(&source)?;
-        Ok((source, plan))
+        verify_checkout(source)?;
+        Ok(source.to_owned())
     }
 
-    fn receipt_bytes(path: &std::ffi::OsStr) -> Result<Vec<u8>> {
-        let (source, mut plan) = checked_compiler_plan(path)?;
+    pub(crate) fn compiler_receipts(plan: &Value) -> Result<Value> {
+        let source = validate_compiler_plan(plan)?;
+        select_compiler_receipts(&source, std::borrow::Cow::Borrowed(plan))
+    }
+
+    fn select_compiler_receipts(
+        source: &str,
+        mut plan: std::borrow::Cow<'_, Value>,
+    ) -> Result<Value> {
         let result = if plan.get("compiler_dag").is_none()
             || (plan["compiler_dag"].is_object() && plan["compiler_dag"].get("units").is_none())
         {
@@ -3589,16 +3601,21 @@ pub mod runtime {
         } else {
             let entries = unit_entries(&plan)?;
             if plan["compiler_dag"]["coherent"] == true {
+                let plan = plan.to_mut();
                 let mut parts = Vec::new();
-                let selected = coherent_units(&mut plan, &entries, &mut parts)?;
-                crate::compiler_receipts::runtime::complete_rows(
-                    &plan, &selected, &entries, &parts,
-                )?
+                let selected = coherent_units(plan, &entries, &mut parts)?;
+                crate::compiler_receipts::runtime::complete_rows(plan, &selected, &entries, &parts)?
             } else {
                 historical_units(&plan, &entries)?
             }
         };
-        verify_checkout(&source)?;
+        verify_checkout(source)?;
+        Ok(result)
+    }
+
+    fn receipt_bytes(path: &std::ffi::OsStr) -> Result<Vec<u8>> {
+        let (source, plan) = checked_compiler_plan(path)?;
+        let result = select_compiler_receipts(&source, std::borrow::Cow::Owned(plan))?;
         Ok(serde_json::to_vec(&result)?)
     }
 

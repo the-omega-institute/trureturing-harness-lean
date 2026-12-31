@@ -567,15 +567,16 @@ mod native {
                             downloaded(file, row.bytes, &row.sha256, &row.fingerprint)
                         })?,
                         Download::Pending(data) => request.install(root, reader, |(), row| {
-                            let bytes = data.as_slice();
                             report_shard::check_archive(
-                                bytes,
+                                data.as_slice(),
                                 io::sink(),
                                 row.bytes,
                                 &row.sha256,
                                 &row.fingerprint,
                             )?;
-                            Ok(bytes)
+                            // Drop this buffer with the decoder, before source
+                            // checks, the Lake exchange and the installation.
+                            Ok(io::Cursor::new(data))
                         })?,
                     };
                     let names: Names = serde_json::from_value(installed)?;

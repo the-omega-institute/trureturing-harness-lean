@@ -43,9 +43,15 @@ The protected owner selects [the publisher profile](https://github.com/the-omega
 
 ## Final worker and base Releases
 
-The [final worker](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1194) can restore one already selected, standalone Report shard with `report-restore-base`. Run the protected publisher from the checkout with `INPUT_OPERATION=finalize-lane`. The caller owns the installation guard, the pairing of the published Report and compiler indexes, same-key selection and ordered downloads. Keep combined archives on their own reader. This command has no cache transport, projection or publication step.
+Run `report-restore-base` from the checkout with `INPUT_OPERATION=finalize-lane`. The [final worker](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1194) owns the installation guard, checkout and lane validation, skipping completed groups and subsequent publication. Keep historical combined archives on their own reader.
 
-Send one JSON object per line. Wait for the sorted array of installed or already matching names before processing the next shard. A failure exits nonzero and preserves earlier acknowledged groups. Generate only missing reports after a successful reply.
+Send one JSON object per line. Choose one request format for the entire process. Both formats use `modules` to map checkout names to `[checkoutKey, sourcePath, utilityOrNull]`. Wait for the sorted array of installed or already matching names before sending the next request. A failure exits nonzero and can leave earlier shards installed, including a successful prefix of the failed request. Generate only missing reports after a successful reply.
+
+**Selected modules.** Send `modules` and `plan`. Repeat the same four plan fields on every line. Use the current checkout's `source`, `mathlib` and `compiler_version`, with the standalone Report tag in `base_version`. The reader checks the current published compiler, pairs the base Report with its own compiler index and keeps these decisions for this process. It selects only names with matching keys. An empty selection returns `[]`. A changed plan or invalid pairing stops the reader.
+
+With `LEAN_MODULE_ACTIONS_CACHE=1`, the reader tries the original SDK key and compression format before falling back to Release. A shard can belong to an earlier physical version or a Release part. The reader uses the base row's actual version, asset, length and digest. The 128 MiB limit applies to indexes. For multiple shards totalling at most 1 GiB, downloads precede installation in selection order. The budget covers compressed bytes only. Single shards and larger batches use one private file at a time.
+
+**Local archive.** Callers that already selected and downloaded one standalone shard supply the following fields. This format uses a private snapshot and never fetches indexes or shards.
 
 | Field | Contents |
 | --- | --- |
@@ -54,7 +60,7 @@ Send one JSON object per line. Wait for the sorted array of installed or already
 | `mathlib`, `keys` | Base Mathlib revision and the entire group's map from module to base key |
 | `modules` | Selected names mapped to `[checkoutKey, sourcePath, utilityOrNull]` |
 
-[Member verification](src/final_report.rs) checks the full group fingerprint, then the selected reports in manifest order. The verified loop stops at the first rejected member. It passes the complete vector to Lake and only an accepted result to the installer. Local traces with incompatible metadata or invalid Lake status exclude their member. Unsafe paths are excluded from the Lake request and rejected before commit. Archive parsing, path and key observations, process effects and filesystem writes remain trusted. Deploy the caller and selected publisher together. An older publisher lacks this command.
+[Member verification](src/final_report.rs) checks the full group fingerprint, then the selected reports in manifest order. The verified loop stops at the first rejected member. It passes the complete vector to Lake and only an accepted result to the installer. Local traces with incompatible metadata or invalid Lake status exclude their member. Unsafe paths are excluded from the Lake request and rejected before commit. Archive parsing, path and key observations, process effects and filesystem writes remain trusted. Pin the caller and publisher together. Earlier publishers can advertise the same command while supporting only local archives.
 
 ## Build and verification
 

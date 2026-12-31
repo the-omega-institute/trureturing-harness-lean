@@ -176,6 +176,11 @@ fn check(root: &Path, input: &str, raw: &str, mode: &str, code: i32, expected: &
         assert_eq!(result.stdout, b"reader progress\n");
         if mode == "unpaired" {
             assert_eq!(err, "reader diagnostic\ncurrent portable source requires a paired measurement response\n");
+        } else if mode == "non-object" {
+            assert!(
+                err.starts_with("reader diagnostic\ninvalid type: boolean `true`, expected a map"),
+                "{err}"
+            );
         } else if mode == "duplicate" {
             assert!(
                 err.starts_with("reader diagnostic\n") && err.contains("duplicate JSON field"),
@@ -301,6 +306,7 @@ fn main() {
         r#""strictEligible":null,"strict\u0045ligible":false"#,
         r#""strictEligible":true,"strictEligible":true"#,
         r#""strictEligible":true,"module":"D5.C""#,
+        r#""strictEligible":true,"mod\u0075le":"D5.B""#,
         r#""strictEligible":true,"declarations":[{"kind":"def","k\u0069nd":"theorem"}]"#,
     ] {
         let reply = format!(
@@ -309,7 +315,8 @@ fn main() {
         );
         check(&root, batch, &reply, "duplicate", 1, "prior");
     }
-    for malformed in ["\u{feff}[]", "[] []", "{}", "[true]"] {
+    check(&root, input, "[true]", "non-object", 1, "prior");
+    for malformed in ["\u{feff}[]", "[] []", "{}"] {
         check(&root, input, malformed, "malformed", 1, "prior");
     }
     let distinct = concat!(

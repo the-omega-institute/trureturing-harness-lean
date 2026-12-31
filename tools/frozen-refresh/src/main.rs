@@ -325,11 +325,9 @@ mod refresh {
         }
         // Reject duplicates during decoding. A map would otherwise silently
         // replace a field before either the pairing check or the ledger sees it.
-        let crate::unique_json::Unique(Value::Array(modules)) =
-            serde_json::from_reader(fs::File::open(&measured)?)?
-        else {
-            return Err(io::Error::other("expected a frozen measurement array"));
-        };
+        let rows: Vec<crate::unique_json::Object> =
+            serde_json::from_reader(fs::File::open(&measured)?)?;
+        let modules: Vec<_> = rows.into_iter().map(|row| row.0).collect();
         // Only the paired reader can establish ineligibility. An official
         // Inspector row on its own has no answer, even on a clean checkout.
         let eligibility: Vec<_> = modules

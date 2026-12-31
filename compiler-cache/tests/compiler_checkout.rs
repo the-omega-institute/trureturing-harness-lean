@@ -560,21 +560,26 @@ fn plan_report_checkout(program: &str, op: &str) {
         let command = |op: &str| publication_with(&d, op, "report", program);
         let keys = command("compiler-source-keys").output().unwrap();
         let targets = key_output(&keys)["targets"].take();
-        let index=json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source,"version":tag,"mathlib":rev,
+        let index = json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source,"version":tag,"mathlib":rev,
             "targets":{"Trureturing":{"shard":"A","key":targets["Trureturing"]["key"]}},
             "shards":{"A":{"key":"k","members":["Trureturing"],"version":tag,
-                "asset":"A.tar.gz","sha256":"c".repeat(64),"bytes":32}}}).to_string();
-        d.file("index", &index);
+                "asset":"A.tar.gz","sha256":"c".repeat(64),"bytes":32}}});
         let asset = |id: u8, name: &str, data: &str| {
             json!({"id":id,"name":name,"state":"uploaded","size":data.len(),
             "digest":format!("sha256:{:x}",Sha256::digest(data.as_bytes()))})
         };
-        let mut item = asset(1, "index.json", &index);
-        item["label"] = json!("verified-compiler-index");
-        d.file(
-            "compiler",
-            json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[item]}).to_string(),
-        );
+        let publish_compiler = |index: &Value| {
+            let index = index.to_string();
+            d.file("index", &index);
+            let mut item = asset(1, "index.json", &index);
+            item["label"] = json!("verified-compiler-index");
+            d.file(
+                "compiler",
+                json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[item]})
+                    .to_string(),
+            );
+        };
+        publish_compiler(&index);
         let catalog = |assets: Value| {
             json!({"tag_name":format!("{tag}-report"),"draft":false,"prerelease":false,"assets":assets}).to_string()
         };
@@ -622,6 +627,48 @@ fn plan_report_checkout(program: &str, op: &str) {
         assert_eq!(fs::read_to_string(&file).unwrap(), "old");
         assert_eq!(fs::read_to_string(&writes).unwrap(), "");
         assert_eq!(fs::read_to_string(&outputs).unwrap(), "");
+        if pending {
+            let check = |candidate: &Value, reason: &str| {
+                publish_compiler(candidate);
+                let out = command(op).output().unwrap();
+                assert_eq!(out.status.code(), Some(1), "{out:?}");
+                assert!(out.stdout.is_empty(), "{out:?}");
+                assert_eq!(
+                    out.stderr,
+                    format!("report publication: {reason}\n").as_bytes()
+                );
+                assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+                assert_eq!(fs::read_to_string(&writes).unwrap(), "");
+                assert_eq!(fs::read_to_string(&outputs).unwrap(), "");
+            };
+            let ambiguous = "ambiguous compiler shard membership";
+            let mismatch = "compiler publication differs from report target Trureturing";
+            let mut duplicate = index.clone();
+            duplicate["shards"]["A"]["members"] = json!(["Trureturing", "Trureturing"]);
+            check(&duplicate, ambiguous);
+
+            let mut overlap = index.clone();
+            overlap["shards"]["B"] = index["shards"]["A"].clone();
+            check(&overlap, ambiguous);
+            // Duplicate owners precede input errors. With exactly one owner,
+            // both the input and the declared shard have to match.
+            overlap["targets"]["Trureturing"]["compiler_input"] = json!("wrong");
+            check(&overlap, ambiguous);
+            overlap["shards"]["B"]["members"] = json!([]);
+            check(&overlap, mismatch);
+            overlap["targets"]["Trureturing"]["compiler_input"] = Value::Null;
+            overlap["targets"]["Trureturing"]["shard"] = json!("B");
+            check(&overlap, mismatch);
+            overlap["shards"]["A"]["members"] = json!([]);
+            check(&overlap, "missing compiler shard member");
+            overlap["targets"] = json!({});
+            check(&overlap, "missing compiler target");
+
+            // Repeated compiler-only names must leave the exact plan unchanged.
+            let mut extra = index.clone();
+            extra["shards"]["A"]["members"] = json!(["Other", "Trureturing", "Other"]);
+            publish_compiler(&extra);
+        }
         // The remote upload survives a local rename failure. A fresh process must reuse it.
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();

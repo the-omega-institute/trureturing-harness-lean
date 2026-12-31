@@ -8,6 +8,7 @@ mod cache;
 mod catalog;
 #[path = "../../../compiler-cache/src/catalog_rate.rs"]
 mod catalog_rate;
+mod child;
 #[path = "../../compiled-judge-runtime/src/composition.rs"]
 mod composition;
 mod deployment;
@@ -70,11 +71,12 @@ fn main() -> std::process::ExitCode {
         Cache,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 15] = [
+    let entries: [(&[u8], Entry); 16] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
         (b"report-cache", Entry::Cache),
+        (b"report-cache-batch", Entry::Run(report_cache::batch)),
         (
             b"report-compiler-inventory",
             Entry::Run(report_cache::inventory),

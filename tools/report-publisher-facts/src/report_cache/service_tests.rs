@@ -28,7 +28,7 @@ struct State {
     interrupted: bool,
 }
 #[derive(Default)]
-struct Service(Mutex<State>);
+pub(super) struct Service(Mutex<State>);
 impl Service {
     fn fault(&self, mode: &'static str) {
         let mut state = self.0.lock().unwrap();
@@ -196,7 +196,7 @@ impl Remote for Service {
     }
 }
 
-fn environment(name: &str) -> String {
+pub(super) fn environment(name: &str) -> String {
     match name{
         "GITHUB_EVENT_NAME"=>"workflow_dispatch",
         "GITHUB_REPOSITORY"=>"the-omega-institute/trureturing",
@@ -218,7 +218,7 @@ fn args(root: &Path, operation: &str, request: Value, output: &Path) -> Vec<Stri
         output.to_str().unwrap().into(),
     ]
 }
-fn row(root: &Path, id: &str, data: &[u8]) -> Value {
+pub(super) fn row(root: &Path, id: &str, data: &[u8]) -> Value {
     let input = root.join(id);
     fs::write(&input, data).unwrap();
     json!({"path":input,"id":id,"sha256":digest(data),"bytes":data.len(),"source":SOURCE})

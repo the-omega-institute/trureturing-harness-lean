@@ -164,6 +164,7 @@ mod cases {
         for name in [
             "report-publisher-bindings",
             "report-cache",
+            "report-cache-batch",
             "report-compiler-inventory",
             "report-merge-catalog",
             "report-discover-units",
@@ -255,6 +256,38 @@ mod cases {
         let empty = cache("get-unit");
         assert!(empty.status.success() && empty.stderr.is_empty());
         assert_eq!(fs::read(output.join("hits.json")).unwrap(), b"{}");
+        let batch = |operation: &str, entries: Value| {
+            invoke(
+                install,
+                "report-cache-batch",
+                json!({"operation":operation, "entries":entries, "directory":output})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        fs::write(output.join("hits.json"), b"stale").unwrap();
+        for op in [
+            "get-unit-assigned",
+            "get-catalog-base",
+            "put-unit",
+            "put-catalog",
+        ] {
+            let denied = batch(op, json!({}));
+            assert_eq!(denied.status.code(), Some(1));
+            assert!(denied.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&denied.stderr).contains("protected report publisher"));
+        }
+        assert_eq!(fs::read(output.join("hits.json")).unwrap(), b"stale");
+        let bad = batch("get-catalog-base", json!([]));
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(bad.stdout.is_empty() && !output.join("hits.json").exists());
+        let restored = batch("get-unit", json!([]));
+        assert!(restored.status.success());
+        assert_eq!(restored.stdout, b"{}\n");
+        assert!(String::from_utf8_lossy(&restored.stderr)
+            .contains(r#"Report cache verified bytes {"family":"unit","blobs":0,"bytes":0}"#));
+        assert_eq!(fs::read(output.join("hits.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(output.join("requested.json")).unwrap(), b"[]\n");
         publisher_bindings(install, &words);
         observation_retry(install);
         let version = invoke(install, "--version", b"");

@@ -3,11 +3,15 @@
 use vstd::prelude::*;
 
 mod addresses;
+mod batch;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use batch::run as batch;
 mod blob;
 mod inventory;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use inventory::run as inventory;
 mod read;
+mod receipt;
 mod request;
 mod sdk;
 #[cfg(any(test, verus_keep_ghost))]

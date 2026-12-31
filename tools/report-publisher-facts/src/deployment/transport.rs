@@ -1,12 +1,13 @@
 //! GitHub operations used by the protected deployment observer.
 #![cfg(not(verus_keep_ghost))]
 use super::{Api, ApiFailure, Result, REPO};
+use crate::child::Managed;
 use serde_json::Value;
 use std::{
     io::{self, Read, Seek, Write},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{ChildStdout, Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub(super) struct GitHub;
@@ -25,7 +26,7 @@ impl GitHub {
         } else {
             Stdio::null()
         };
-        let mut job = Managed(
+        let job = Managed(
             Command::new("gh")
                 .arg("api")
                 .args(args)
@@ -34,19 +35,9 @@ impl GitHub {
                 .stderr(diagnostics.try_clone()?)
                 .spawn()?,
         );
-        let deadline = Instant::now() + Duration::from_secs(seconds);
-        let mut interval = Duration::from_millis(1);
-        let status = loop {
-            if let Some(status) = job.0.try_wait()? {
-                break status;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err("GitHub observation timed out".into());
-            }
-            thread::sleep(interval.min(deadline - now));
-            interval = (interval * 2).min(Duration::from_millis(20));
-        };
+        let status = job
+            .wait_for(seconds)?
+            .ok_or("GitHub observation timed out")?;
         diagnostics.rewind()?;
         let mut stderr = String::new();
         diagnostics.read_to_string(&mut stderr)?;
@@ -65,17 +56,6 @@ impl GitHub {
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes)?;
         Ok(bytes)
-    }
-}
-
-struct Managed(Child);
-
-impl Drop for Managed {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
     }
 }
 

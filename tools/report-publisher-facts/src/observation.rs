@@ -148,26 +148,69 @@ pub(crate) fn read_signal(stderr: &[u8]) -> Option<&'static str> {
     let text = String::from_utf8_lossy(stderr)
         .to_lowercase()
         .replace("the requested url returned error: ", "http ");
-    if text.match_indices("http 429").any(|(i, value)| {
-        !text[..i].chars().next_back().is_some_and(word)
-            && !text[i + value.len()..].chars().next().is_some_and(word)
-    }) {
+    let has_status = |status: &str| {
+        text.match_indices(status).any(|(i, value)| {
+            !text[..i].chars().next_back().is_some_and(word)
+                && !text[i + value.len()..].chars().next().is_some_and(word)
+        })
+    };
+    if has_status("http 429") {
         return Some("HTTP 429");
     }
-    ["API rate limit exceeded", "secondary rate limit"]
+    if let Some(quota) = ["API rate limit exceeded", "secondary rate limit"]
         .into_iter()
         .find(|s| text.contains(&s.to_lowercase()))
-        .or_else(|| transient_http(&text))
-        .or_else(|| {
-            [
-                "github connection interrupted",
-                "recv failure: connection reset by peer",
-                "remote end hung up unexpectedly",
-                "empty reply from server",
-            ]
-            .iter()
-            .any(|s| text.contains(s))
-            .then_some("GitHub connection interrupted")
+    {
+        return Some(quota);
+    }
+    let denied = has_status("http 401") || has_status("http 403");
+    let status = transient_http(&text);
+    let interrupted = [
+        "github connection interrupted",
+        "recv failure: connection reset by peer",
+        "remote end hung up unexpectedly",
+        "empty reply from server",
+    ]
+    .iter()
+    .any(|s| text.contains(s));
+    if retry_transport(denied, status.is_some(), interrupted || stream_reset(&text)) {
+        Some(status.unwrap_or("GitHub connection interrupted"))
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(retry => ensures
+    retry <==> !denied && (transient || interrupted)
+))]
+fn retry_transport(denied: bool, transient: bool, interrupted: bool) -> bool {
+    !denied && (transient || interrupted)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn stream_reset(text: &str) -> bool {
+    // Git may report HTTP 200 before a curl error in the response stream.
+    text.lines()
+        .filter_map(|line| line.strip_prefix("error: rpc failed; "))
+        .map(|rpc| rpc.strip_prefix("http 200 ").unwrap_or(rpc))
+        .filter_map(|rpc| rpc.strip_prefix("curl 92 http/2 stream "))
+        .filter_map(|stream| stream.split_once(' '))
+        .any(|(id, detail)| {
+            if id.parse::<u32>().is_err() {
+                return false;
+            }
+            if detail == "was reset" {
+                return true;
+            }
+            detail
+                .strip_prefix("was not closed cleanly: ")
+                .and_then(|error| error.split_once(" (err "))
+                .is_some_and(|(reason, code)| {
+                    !reason.is_empty()
+                        && code
+                            .strip_suffix(')')
+                            .is_some_and(|code| code.parse::<u32>().is_ok())
+                })
         })
 }
 
@@ -262,4 +305,75 @@ fn word(c: char) -> bool {
                 | DecimalNumber
                 | OtherNumber
         )
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::{read_signal, response};
+    use serde_json::json;
+
+    const HISTORY_RESET: &str = "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: INTERNAL_ERROR (err 2)\n\
+                                fatal: expected flush after ref listing\n";
+
+    #[test]
+    fn history_stream_reset_uses_the_existing_read_retry_budget() {
+        for diagnostic in [
+            HISTORY_RESET,
+            "error: RPC failed; HTTP 200 curl 92 HTTP/2 stream 3 was not closed cleanly: CANCEL (err 8)\r\n",
+            "error: RPC failed; curl 92 HTTP/2 stream 19 was reset\n",
+        ] {
+            let signal = read_signal(diagnostic.as_bytes());
+            assert_eq!(signal, Some("GitHub connection interrupted"));
+            for (attempt, delay) in [5, 10, 20, 40, 80].into_iter().enumerate() {
+                assert_eq!(
+                    response(&json!(["read", signal, "", attempt])),
+                    Some(json!(["transient", delay]))
+                );
+            }
+            assert_eq!(
+                response(&json!(["read", signal, "", 5])),
+                Some(json!("propagate"))
+            );
+            for stderr in [diagnostic, "GitHub connection interrupted"] {
+                assert_eq!(
+                    response(&json!(["reconcile", "", stderr, 0])),
+                    Some(json!("propagate"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_stream_reset_respects_http_errors_and_requires_a_git_rpc_diagnostic() {
+        for diagnostic in [
+            "error: RPC failed; curl 92 Stream error in the HTTP/2 framing layer",
+            "error: RPC failed; curl 18 HTTP/2 stream 5 was not closed cleanly: INTERNAL_ERROR (err 2)",
+            "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly",
+            "error: RPC failed; curl 92 HTTP/2 stream invalid was reset",
+            "remote: error: RPC failed; curl 92 HTTP/2 stream 5 was reset",
+            "error: RPC failed; curl 92\nremote: HTTP/2 stream 5 was reset",
+            "fatal: Authentication failed for 'https://github.com/example/repo.git/'",
+            "fatal: unable to access 'https://github.com/example/repo.git/': The requested URL returned error: 403",
+            "error: RPC failed; HTTP 401 curl 92 HTTP/2 stream 5 was reset",
+        ] {
+            assert_eq!(read_signal(diagnostic.as_bytes()), None, "{diagnostic}");
+        }
+        for status in [401, 403] {
+            let denied =
+                format!("{HISTORY_RESET}fatal: The requested URL returned error: {status}");
+            assert_eq!(read_signal(denied.as_bytes()), None);
+            let closed = format!("{denied}\nfatal: the remote end hung up unexpectedly");
+            assert_eq!(read_signal(closed.as_bytes()), None);
+        }
+        for (status, signal, decision) in [
+            (429, "HTTP 429", json!("quota")),
+            (503, "HTTP 503", json!(["transient", 5])),
+        ] {
+            let diagnostic = format!(
+                "{HISTORY_RESET}error: RPC failed; HTTP {status} curl 22 The requested URL returned error: {status}"
+            );
+            assert_eq!(read_signal(diagnostic.as_bytes()), Some(signal));
+            assert_eq!(response(&json!(["read", signal, "", 0])), Some(decision));
+        }
+    }
 }

@@ -92,39 +92,8 @@ mod native {
     }
 
     // The historical reader passed groups in the writer's insertion order.
-    // Reject duplicate names before converting the object to ordered pairs.
     pub(crate) fn layout(data: &[u8]) -> Result<Value> {
-        use serde::de::{Deserializer, MapAccess, Visitor};
-        fn pairs<'de, D: Deserializer<'de>>(
-            d: D,
-        ) -> std::result::Result<Vec<(String, Value)>, D::Error> {
-            struct Groups;
-            impl<'de> Visitor<'de> for Groups {
-                type Value = Vec<(String, Value)>;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("Report group map")
-                }
-                fn visit_map<M: MapAccess<'de>>(
-                    self,
-                    mut map: M,
-                ) -> std::result::Result<Self::Value, M::Error> {
-                    let mut rows = Vec::new();
-                    while let Some(pair) = map.next_entry()? {
-                        rows.push(pair)
-                    }
-                    Ok(rows)
-                }
-            }
-            d.deserialize_map(Groups)
-        }
-        #[derive(Deserialize)]
-        struct Layout {
-            #[serde(deserialize_with = "pairs")]
-            groups: Vec<(String, Value)>,
-        }
-        let mut doc = unique_json::decode(data)?;
-        doc["groups"] = json!(serde_json::from_slice::<Layout>(data)?.groups);
-        Ok(doc)
+        unique_json::decode_with_order(data, Some("groups"))
     }
 
     #[derive(Deserialize)]
@@ -250,18 +219,61 @@ mod tests {
         }
     }
     #[test]
-    fn layout_preserves_group_order_and_rejects_alternate_shapes() {
-        let doc = layout(br#"{"groups":{"z":{},"a":{"key":"x"}}}"#).unwrap();
-        assert_eq!(
-            doc["groups"],
-            serde_json::json!([["z",{}],["a",{"key":"x"}]])
-        );
-        for bad in [
-            r#"{"groups":{"a":{},"a":{}}}"#,
+    fn layout_preserves_order_and_recovers_after_invalid_input_in_each_encoding() {
+        type Encode = fn(&str) -> Vec<u8>;
+        let encodings: [(&str, &[u8], Encode); 5] = [
+            ("UTF-8", b"\xef\xbb\xbf", |s| s.as_bytes().to_vec()),
+            ("UTF-16 LE", b"\xff\xfe", |s| {
+                s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            }),
+            ("UTF-16 BE", b"\xfe\xff", |s| {
+                s.encode_utf16().flat_map(u16::to_be_bytes).collect()
+            }),
+            ("UTF-32 LE", b"\xff\xfe\x00\x00", |s| {
+                s.chars().flat_map(|c| (c as u32).to_le_bytes()).collect()
+            }),
+            ("UTF-32 BE", b"\x00\x00\xfe\xff", |s| {
+                s.chars().flat_map(|c| (c as u32).to_be_bytes()).collect()
+            }),
+        ];
+        let valid = r#" {"groups":{"z🚀":{},"a":{"key":"é"}},"extra":[{"name":"Ω"}]}"#;
+        let expected = serde_json::json!({
+            "groups": [["z🚀",{}],["a",{"key":"é"}]],
+            "extra": [{"name":"Ω"}],
+        });
+        let duplicates = [
+            r#"{"groups":{},"\u0067roups":{}}"#,
+            r#"{"groups":{"a":{},"\u0061":{}}}"#,
+            r#"{"groups":{"a":{"key":0,"key":1}}}"#,
+            r#"{"groups":{},"extra":[{"key":0,"key":1}]}"#,
+        ];
+        let invalid = [
+            r#"[{"groups":{}}]"#,
+            r#"{"extra":{}}"#,
             r#"{"groups":[["a",{}]]}"#,
             r#"{"groups":null}"#,
-        ] {
-            assert!(layout(bad.as_bytes()).is_err());
+            r#"{"groups":{}"#,
+            r#"{"groups":{}} {}"#,
+        ];
+        for (name, bom, encode) in encodings {
+            for prefix in [b"".as_slice(), bom] {
+                let label = format!("{name}, BOM={}", !prefix.is_empty());
+                let wire = |json| [prefix, encode(json).as_slice()].concat();
+                let bytes = wire(valid);
+                assert_eq!(layout(&bytes).unwrap(), expected, "{label}");
+                for json in duplicates {
+                    let error = layout(&wire(json)).unwrap_err();
+                    assert!(
+                        error.to_string().contains("duplicate JSON field"),
+                        "{label}: {json}: {error}"
+                    );
+                }
+                for json in invalid {
+                    assert!(layout(&wire(json)).is_err(), "{label}: {json}");
+                }
+                assert!(layout(&bytes[..bytes.len() - 1]).is_err(), "{label}");
+                assert_eq!(layout(&bytes).unwrap(), expected, "{label}: recovery");
+            }
         }
     }
     #[test]

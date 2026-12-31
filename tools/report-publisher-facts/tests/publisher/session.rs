@@ -454,6 +454,14 @@ pub(super) fn installed(install: &Path) {
             "fatal: unable to access 'private-url': The requested URL returned error: 403",
             None,
         ),
+        (
+            "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: INTERNAL_ERROR (err 2)",
+            Some("GitHub connection interrupted"),
+        ),
+        (
+            "error: RPC failed; curl 92 HTTP/2 stream 7 was reset\nfatal: HTTP 403 denied",
+            None,
+        ),
         ("fatal: The requested URL returned error: 5030", None),
         ("fatal: private-url HTTP 503", Some("HTTP 503")),
         ("remote: secondary rate limit", Some("secondary rate limit")),

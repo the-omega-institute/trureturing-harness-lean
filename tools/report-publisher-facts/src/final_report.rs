@@ -72,25 +72,6 @@ fn prefetch(sizes: &[u64]) -> bool {
     fits && i > 1
 }
 
-// Leave half the soft descriptor limit for the worker, network and
-// extraction. A single-file window keeps the streaming path available.
-#[cfg_attr(verus_keep_ghost, verus_spec(window =>
-    ensures
-        window >= 1,
-        !prefetch ==> window == 1,
-        prefetch && limit is None ==> window == u64::MAX,
-        prefetch && limit is Some && limit.unwrap() >= 2 ==> window == limit.unwrap() / 2,
-        limit is Some && limit.unwrap() < 2 ==> window == 1,
-))]
-fn download_window(prefetch: bool, limit: Option<u64>) -> u64 {
-    match (prefetch, limit) {
-        (false, _) => 1,
-        (true, None) => u64::MAX,
-        (true, Some(n)) if n >= 2 => n / 2,
-        _ => 1,
-    }
-}
-
 enum Failure<E> {
     Member(usize, E),
     Lake(E),
@@ -232,11 +213,11 @@ mod native {
             Ok(())
         }
 
-        fn install(
+        fn install<R: io::Read>(
             self,
             root: &Path,
             reader: &mut Option<report_trace::Reader>,
-            open: impl FnOnce(A, &Descriptor) -> Result<fs::File>,
+            open: impl FnOnce(A, &Descriptor) -> Result<R>,
         ) -> Result<Value> {
             // Keep the mask through staging cleanup and child reaping.
             // Lake may already have replied when a later link is interrupted.
@@ -250,11 +231,11 @@ mod native {
             result
         }
 
-        fn install_masked(
+        fn install_masked<R: io::Read>(
             self,
             root: &Path,
             reader: &mut Option<report_trace::Reader>,
-            open: impl FnOnce(A, &Descriptor) -> Result<fs::File>,
+            open: impl FnOnce(A, &Descriptor) -> Result<R>,
             mask: &report_shard::InstallMask,
         ) -> Result<Value> {
             let Self {
@@ -536,11 +517,10 @@ mod native {
                 .map(|(name, _)| self.shards[name].row["bytes"].as_u64().unwrap_or(u64::MAX))
                 .collect();
             let mut restored = Names::new();
-            use rustix::process::{getrlimit, Resource};
-            let limit = getrlimit(Resource::Nofile).current;
+            let prefetch = super::prefetch(&sizes);
             in_order(
                 selected,
-                super::download_window(super::prefetch(&sizes), limit),
+                prefetch,
                 |(name, members)| {
                     let group = &self.shards[&name];
                     let row = Shard::deserialize(&group.row)?;
@@ -568,8 +548,7 @@ mod native {
                     };
                     request.validate(final_lane)?;
                     // Discard a failed transfer before draining the verified
-                    // prefix, even if it filled the disk. A pending shard owns
-                    // one anonymous file until its snapshot has been checked.
+                    // prefix, even if it filled the disk.
                     let file = tempfile::tempfile_in(&lake)?;
                     remote.shard(
                         &row.version,
@@ -579,22 +558,70 @@ mod native {
                         request.descriptor.bytes,
                         &file,
                     )?;
-                    if file.metadata()?.len() != request.descriptor.bytes {
-                        return Err("incomplete Report download".into());
-                    }
-                    Ok((request, file))
+                    let archive = Download::keep(file, request.descriptor.bytes, prefetch)?;
+                    Ok((request, archive))
                 },
-                |(request, file)| {
-                    let names: Names =
-                        serde_json::from_value(request.install(root, reader, |(), row| {
+                |(request, archive)| {
+                    let installed = match archive {
+                        Download::Single(file) => request.install(root, reader, |(), row| {
                             downloaded(file, row.bytes, &row.sha256, &row.fingerprint)
-                        })?)?;
+                        })?,
+                        Download::Pending(data) => request.install(root, reader, |(), row| {
+                            let bytes = data.as_slice();
+                            report_shard::check_archive(
+                                bytes,
+                                io::sink(),
+                                row.bytes,
+                                &row.sha256,
+                                &row.fingerprint,
+                            )?;
+                            Ok(bytes)
+                        })?,
+                    };
+                    let names: Names = serde_json::from_value(installed)?;
                     restored.extend(names);
                     Ok(())
                 },
             )?;
             Ok(restored)
         }
+    }
+
+    // Finish bounded transfers before spending the Release deadline on
+    // local checks. Keep only compressed bytes, never an open descriptor
+    // per pending archive. Single or oversized batches stay file-backed.
+    enum Download {
+        Single(fs::File),
+        Pending(Vec<u8>),
+    }
+
+    impl Download {
+        fn keep(mut file: fs::File, length: u64, prefetch: bool) -> Result<Self> {
+            use std::io::Read;
+            private_file(&file, length)?;
+            if !prefetch {
+                return Ok(Self::Single(file));
+            }
+            if length == 0 || length > 1 << 30 {
+                return Err("invalid Report prefetch size".into());
+            }
+            let length = usize::try_from(length)?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(length)?;
+            data.resize(length, 0);
+            file.rewind()?;
+            file.read_exact(&mut data)?;
+            Ok(Self::Pending(data))
+        }
+    }
+
+    fn private_file(file: &fs::File, length: u64) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let stat = file.metadata()?;
+        if !stat.is_file() || stat.nlink() != 0 || stat.len() != length {
+            return Err("invalid private Report download".into());
+        }
+        Ok(())
     }
 
     // Only the lane's own unlinked download can be decoded in place.
@@ -605,11 +632,7 @@ mod native {
         digest: &str,
         fingerprint: &str,
     ) -> Result<fs::File> {
-        use std::os::unix::fs::MetadataExt;
-        let stat = file.metadata()?;
-        if !stat.is_file() || stat.nlink() != 0 || stat.len() != length {
-            return Err("invalid private Report download".into());
-        }
+        private_file(&file, length)?;
         file.rewind()?;
         report_shard::check_archive(&mut file, io::sink(), length, digest, fingerprint)?;
         file.rewind()?;
@@ -620,24 +643,20 @@ mod native {
     // Drain only the successfully downloaded prefix before returning it.
     fn in_order<G, T>(
         groups: Vec<G>,
-        window: u64,
+        prefetch: bool,
         mut fetch: impl FnMut(G) -> Result<T>,
         mut install: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
-        let mut pending = std::collections::VecDeque::new();
+        let mut pending = Vec::new();
         let mut result = Ok(());
         for group in groups {
             match fetch(group) {
-                Ok(piece) => pending.push_back(piece),
+                Ok(piece) if prefetch => pending.push(piece),
+                Ok(piece) => install(piece)?,
                 Err(error) => {
                     result = Err(error);
                     break;
                 }
-            }
-            // Retire just the oldest archive when the next download would
-            // exceed the window. Keep both download and install order.
-            if pending.len() as u64 >= window {
-                install(pending.pop_front().unwrap())?;
             }
         }
         for piece in pending {
@@ -735,7 +754,7 @@ mod native {
                     let order = RefCell::new(Vec::new());
                     let result = in_order(
                         vec![1, 2, 3],
-                        super::super::download_window(prefetch, None),
+                        prefetch,
                         |i| {
                             order.borrow_mut().push(i);
                             if i == 2 {
@@ -770,37 +789,32 @@ mod native {
         }
 
         #[test]
-        fn constrained_window_drains_the_prefix_in_order_and_reports_the_first_error() {
-            use super::super::download_window;
-            assert_eq!(download_window(true, Some(1)), 1);
-            assert_eq!(download_window(false, Some(256)), 1);
-            assert_eq!(download_window(true, Some(256)), 128);
-            for invalid in [false, true] {
-                let order = RefCell::new(Vec::new());
-                let result = in_order(
-                    vec![1, 2, 3, 4],
-                    download_window(true, Some(5)),
-                    |i| {
-                        order.borrow_mut().push(i);
-                        if i == 3 {
-                            return Err("download".into());
-                        }
-                        Ok(i)
-                    },
-                    |i| {
-                        order.borrow_mut().push(-i);
-                        if invalid && i == 2 {
-                            return Err("install".into());
-                        }
-                        Ok(())
-                    },
-                );
-                assert_eq!(*order.borrow(), [1, 2, -1, 3, -2]);
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    if invalid { "install" } else { "download" }
-                );
-            }
+        fn queued_archives_keep_order_and_release_the_download_handles() {
+            let dir = tempfile::tempdir().unwrap();
+            let fetched = std::cell::Cell::new(0);
+            let mut installed = 0;
+            in_order(
+                (0..256u32).collect(),
+                true,
+                |n| {
+                    let mut file = tempfile::tempfile_in(dir.path())?;
+                    file.write_all(&n.to_le_bytes())?;
+                    fetched.set(fetched.get() + 1);
+                    Download::keep(file, 4, true)
+                },
+                |archive| {
+                    assert_eq!(fetched.get(), 256);
+                    let Download::Pending(data) = archive else {
+                        panic!("prefetch retained an open file");
+                    };
+                    assert_eq!(data.as_slice(), u32::to_le_bytes(installed));
+                    installed += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(installed, 256);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         }
 
         #[test]
@@ -853,7 +867,7 @@ mod native {
             }
             let result = in_order(
                 vec![1, 2, 3],
-                super::super::download_window(true, None),
+                true,
                 |n| {
                     let mut piece = Piece(tempfile::tempfile_in(dir.path())?, &live);
                     live.set(live.get() + 1);

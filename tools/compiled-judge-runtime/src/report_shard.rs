@@ -396,7 +396,7 @@ mod native {
         }
     }
 
-    fn manifest(entries: &mut tar::Entries<'_, GzDecoder<File>>) -> Result<Manifest> {
+    fn manifest<R: Read>(entries: &mut tar::Entries<'_, GzDecoder<R>>) -> Result<Manifest> {
         let header = entries.next().ok_or("missing report manifest")??;
         if header.path_bytes().as_ref() != b"shard-members.json"
             || !super::report_manifest(header.header().entry_type().is_file(), header.size())
@@ -641,13 +641,13 @@ mod native {
         Ok(json!({"members":members,"proofs":proofs}))
     }
 
-    pub(crate) fn extract(
+    pub(crate) fn extract<R: Read>(
         indexed: Names,
         wanted: Names,
         stage: &Path,
         candidates: Names,
         wire_order: bool,
-        open: impl FnOnce() -> Result<File>,
+        open: impl FnOnce() -> Result<R>,
     ) -> Result<(Inventory, BTreeMap<String, Value>, Vec<String>)> {
         if wanted.is_empty() || !wanted.is_subset(&indexed) || !candidates.is_subset(&wanted) {
             return Err("invalid requested reports".into());

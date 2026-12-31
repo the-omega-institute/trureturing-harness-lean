@@ -1,6 +1,7 @@
 //! Pure shard planning shared by report and compiler publication.
+use std::collections::BTreeMap;
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(split => ensures
     split == (count > 1 && size > capacity)
@@ -62,6 +63,72 @@ fn report_member(input: &[u8], published: &[u8], group: &[u8], owner: &[u8]) -> 
     !input.is_empty() && equal_bytes(input, published) && equal_bytes(group, owner)
 }
 
+// Only Report targets participate. An earlier shard and an earlier position
+// in this shard are both conflicts, even if the declared owner is correct.
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn unique_owners<K>(prior: Set<&K>, selected: Set<K>, members: Seq<K>, end: int) -> bool {
+        forall|i: int| 0 <= i < end && selected.contains(#[trigger] members[i]) ==>
+            !prior.contains(&members[i]) && !members.take(i).contains(members[i])
+    }
+
+    spec fn recorded<K>(
+        prior: Map<&K, &K>, owners: Map<&K, &K>, selected: Set<K>, members: Seq<K>, shard: &K,
+    ) -> bool {
+        forall|k: &K| {
+            let added = selected.contains(*k) && members.contains(*k);
+            (owners.dom().contains(k) == (#[trigger] prior.dom().contains(k) || added))
+            && (prior.dom().contains(k) ==> owners[k] == prior[k])
+            && (added ==> owners[k] == shard)
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires obeys_cmp::<K>(), obeys_cmp::<&K>(),
+    ensures
+        ok == unique_owners(old(owners)@.dom(), targets@.dom(), members@, members@.len() as int),
+        ok ==> recorded(old(owners)@, owners@, targets@.dom(), members@, shard),
+))]
+fn record_owners<'a, K: Ord, T>(
+    owners: &mut BTreeMap<&'a K, &'a K>,
+    targets: &BTreeMap<K, T>,
+    members: &'a [K],
+    shard: &'a K,
+) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<K>(), obeys_cmp::<&K>(), i <= members.len(),
+            unique_owners(old(owners)@.dom(), targets@.dom(), members@, i as int),
+            recorded(old(owners)@, owners@, targets@.dom(), members@.take(i as int), shard),
+        decreases members.len() - i,
+    ))]
+    while i < members.len() {
+        let member = &members[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            members@.lemma_take_succ_push(i as int);
+            let prefix = members@.take(i as int);
+            assert forall|k: K| #[trigger] members@.take(i + 1).contains(k)
+                == (prefix.contains(k) || k == *member) by {
+                if k == *member {
+                    assert(members@.take(i + 1)[i as int] == k);
+                }
+            }
+            assert(owners@.dom().contains(member) == (old(owners)@.dom().contains(member)
+                || (targets@.dom().contains(*member) && members@.take(i as int).contains(*member))));
+        }
+        if targets.contains_key(member) && owners.insert(member, shard).is_some() {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(members@.take(i as int) =~= members@); }
+    true
+}
+
 #[path = "../../tools/compiled-judge-runtime/src/lane_distribution.rs"]
 mod lane_distribution;
 
@@ -72,11 +139,7 @@ pub mod runtime {
     use crate::staged_compiler::runtime::fingerprint;
     use serde::Deserialize;
     use serde_json::{Value, json};
-    use std::{
-        cmp::Reverse,
-        collections::{BTreeMap, BTreeSet},
-        error::Error,
-    };
+    use std::{cmp::Reverse, collections::BTreeSet, error::Error};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Groups = BTreeMap<String, Vec<String>>;
@@ -407,10 +470,8 @@ pub mod runtime {
         }
         let mut ownership = BTreeMap::new();
         for (name, shard) in &index.shards {
-            for member in &shard.members {
-                if req.targets.contains_key(member) && ownership.insert(member, name).is_some() {
-                    return Err("ambiguous compiler shard membership".into());
-                }
+            if !record_owners(&mut ownership, &req.targets, &shard.members, name) {
+                return Err("ambiguous compiler shard membership".into());
             }
         }
         let mut groups = Groups::new();

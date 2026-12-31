@@ -207,22 +207,41 @@ pub(super) fn save_module(
         });
         if !read {
             result?;
-            return Err(Failure::invalid("module readback disabled"));
         }
     }
-    module_request(remote, || {
-        let location = locate()?
-            .filter(|loc| loc.key == key)
-            .ok_or_else(|| Failure::invalid("module cache entry unavailable"))?;
-        unpack(
-            codec,
-            remote.get(&location.url)?,
-            &member,
-            sha,
-            bytes,
-            &mut io::sink(),
-        )
-    })
+    if !read {
+        return Err(Failure::invalid("module readback disabled"));
+    }
+    // Match restoreCheckpoint(waitForPublication=true). A delayed index
+    // does not authorize a second reservation or a different key.
+    for delay in [0, 1000, 2000, 4000, 8000, 16000] {
+        if delay != 0 {
+            if std::time::Duration::from_millis(delay) >= remote.remaining() {
+                break;
+            }
+            remote.wait(delay);
+        }
+        if module_request(remote, || {
+            let Some(location) = locate()? else {
+                return Ok(false);
+            };
+            if location.key != key {
+                return Err(Failure::invalid("unexpected module cache key"));
+            }
+            unpack(
+                codec,
+                remote.get(&location.url)?,
+                &member,
+                sha,
+                bytes,
+                &mut io::sink(),
+            )?;
+            Ok(true)
+        })? {
+            return Ok(());
+        }
+    }
+    Err(Failure::invalid("module cache entry unavailable"))
 }
 
 enum Action {
@@ -523,6 +542,161 @@ mod tests {
         assert!(!dest.exists());
     }
 
+    #[test]
+    fn module_writes_preserve_the_sdk_version_and_wait_for_exact_readback() {
+        use super::{save_module, Compression, Failure};
+        use crate::report_cache::transport::{Remote, Result};
+        use serde_json::{json, Value};
+        use std::{io::Write, sync::Mutex};
+
+        const KEY: &str = "v4.35.0-D5.tar.gz-report";
+        #[derive(Default)]
+        struct State {
+            calls: Vec<&'static str>,
+            waits: Vec<u64>,
+            archive: Vec<u8>,
+            visible: bool,
+        }
+        struct Service {
+            case: &'static str,
+            version: String,
+            state: Mutex<State>,
+        }
+        impl Remote for Service {
+            fn page(&self, _: &str, _: u64) -> Result<Value> {
+                panic!("unexpected inventory")
+            }
+            fn wait(&self, delay: u64) {
+                self.state.lock().unwrap().waits.push(delay);
+            }
+            fn rpc(&self, method: &'static str, args: Value) -> Result<Value> {
+                let mut state = self.state.lock().unwrap();
+                assert_eq!(args["key"], KEY);
+                assert_eq!(args["version"], self.version);
+                assert!(args.get("restore_keys").is_none());
+                state.calls.push(method);
+                match method {
+                    "GetCacheEntryDownloadURL" => {
+                        if !state.visible || self.case == "delayed" && state.waits.len() < 5 {
+                            return Ok(json!({"ok":false}));
+                        }
+                        Ok(
+                            json!({"ok":true,"matched_key":if self.case=="wrong"{"wrong"}else{KEY},"signed_download_url":"https://blob.invalid/read"}),
+                        )
+                    }
+                    "CreateCacheEntry" => Ok(
+                        json!({"ok":self.case!="decline","signed_upload_url":"https://blob.invalid/write"}),
+                    ),
+                    "FinalizeCacheEntryUpload" => {
+                        assert_eq!(args["size_bytes"], state.archive.len().to_string());
+                        state.visible = true;
+                        if self.case == "lost" {
+                            return Err(Failure::invalid("lost receipt"));
+                        }
+                        Ok(json!({"ok":true}))
+                    }
+                    _ => panic!("unexpected method {method}"),
+                }
+            }
+            fn get(&self, url: &str) -> Result<Box<dyn Read>> {
+                assert_eq!(url, "https://blob.invalid/read");
+                let mut state = self.state.lock().unwrap();
+                state.calls.push("get");
+                let bytes = if self.case == "corrupt" {
+                    vec![0]
+                } else {
+                    state.archive.clone()
+                };
+                Ok(Box::new(io::Cursor::new(bytes)))
+            }
+            fn put(&self, url: &str, size: u64, data: &mut dyn Read) -> Result<()> {
+                assert_eq!(url, "https://blob.invalid/write");
+                let mut state = self.state.lock().unwrap();
+                state.calls.push("put");
+                assert!(state.archive.is_empty());
+                assert_eq!(data.read_to_end(&mut state.archive)? as u64, size);
+                Ok(())
+            }
+        }
+
+        for (codec, method) in [
+            (Compression::Gzip, "gzip"),
+            (Compression::Zstd, "zstd-without-long"),
+        ] {
+            let sha = digest();
+            let version = format!(
+                "{:x}",
+                Sha256::digest(format!(
+                    "build/lean-cache/modules/{sha}/payload|{method}|1.0"
+                ))
+            );
+            for case in [
+                "normal",
+                "delayed",
+                "decline",
+                "lost",
+                "wrong",
+                "corrupt",
+                "write-only",
+                "disabled",
+            ] {
+                let service = Service {
+                    case,
+                    version: version.clone(),
+                    state: Mutex::default(),
+                };
+                let mut file = tempfile::tempfile().unwrap();
+                file.write_all(PAYLOAD).unwrap();
+                let save = |file: &mut fs::File, read, write| {
+                    save_module(
+                        &service,
+                        codec,
+                        KEY,
+                        &sha,
+                        PAYLOAD.len() as u64,
+                        file,
+                        read,
+                        write,
+                    )
+                };
+                let result = save(
+                    &mut file,
+                    !matches!(case, "disabled" | "write-only"),
+                    case != "disabled",
+                );
+                assert_eq!(
+                    result.is_ok(),
+                    matches!(case, "normal" | "delayed" | "lost"),
+                    "{case} {result:?}"
+                );
+                if case == "normal" {
+                    save(&mut file, true, false).unwrap();
+                }
+                let state = service.state.lock().unwrap();
+                if matches!(case, "delayed" | "decline") {
+                    assert_eq!(state.waits, [1000, 2000, 4000, 8000, 16000]);
+                } else {
+                    assert!(state.waits.is_empty(), "{case}");
+                }
+                let count = |name: &str| state.calls.iter().filter(|&&s| s == name).count();
+                assert_eq!(count("CreateCacheEntry"), usize::from(case != "disabled"));
+                assert_eq!(
+                    count("put"),
+                    usize::from(!matches!(case, "disabled" | "decline"))
+                );
+                assert_eq!(count("FinalizeCacheEntryUpload"), count("put"));
+                if case == "normal" {
+                    assert_eq!(count("get"), 2);
+                }
+                if matches!(case, "wrong" | "disabled" | "write-only" | "decline") {
+                    assert_eq!(count("get"), 0);
+                }
+                if matches!(case, "write-only" | "disabled") {
+                    assert_eq!(count("GetCacheEntryDownloadURL"), 0);
+                }
+            }
+        }
+    }
     // Unlike a compiler unit, a module is looked up by the original key and
     // a content-specific version. A retry suffix must never select a hit.
     #[test]

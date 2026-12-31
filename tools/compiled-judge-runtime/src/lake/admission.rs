@@ -160,7 +160,10 @@ fn acquire(root: &Path, config: &Path) -> std::result::Result<Admission, Failure
     if lake.is_symlink() {
         return Err(Failure::Symlink(pins.identity));
     }
-    let checkout = checkout(root, &pins)?;
+    let checkout = match env::var_os("TRURETURING_REPORT_CHECKOUT_FD") {
+        None => checkout(root, &pins)?,
+        Some(raw) => inherited_checkout(root, &raw)?,
+    };
     let workspace = reg::check(root, config).map_err(|e| Failure::Workspace(e.to_string()))?;
     Ok(Admission {
         checkout,
@@ -170,6 +173,34 @@ fn acquire(root: &Path, config: &Path) -> std::result::Result<Admission, Failure
         pins,
         workspace,
     })
+}
+
+// The native final worker has already locked this directory while it
+// restored prerequisites. Require the same physical checkout and still
+// take the exclusive lock on the inherited open file description.
+#[cfg(not(verus_keep_ghost))]
+fn inherited_checkout(root: &Path, raw: &OsStr) -> std::result::Result<File, Failure> {
+    use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
+    let invalid = || Failure::Producer("invalid inherited Report checkout".to_owned());
+    let fd = raw
+        .to_str()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|n| *n > 2)
+        .ok_or_else(invalid)?;
+    // SAFETY: fcntl checks the supplied descriptor before duplicating it.
+    let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(invalid());
+    }
+    // SAFETY: duplicate belongs exclusively to this File.
+    let file = unsafe { File::from_raw_fd(duplicate) };
+    let actual = file.metadata().map_err(|_| invalid())?;
+    let expected = fs::symlink_metadata(root).map_err(|_| invalid())?;
+    if !expected.is_dir() || actual.dev() != expected.dev() || actual.ino() != expected.ino() {
+        return Err(invalid());
+    }
+    file.try_lock().map_err(|_| invalid())?;
+    Ok(file)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -269,6 +300,29 @@ impl Failure {
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_writer_reuses_only_the_same_locked_checkout() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let locked = File::open(root.path())?;
+        locked.try_lock()?;
+        let raw = OsString::from(locked.as_raw_fd().to_string());
+        let owned = inherited_checkout(root.path(), &raw).unwrap();
+        assert!(inherited_checkout(other.path(), &raw).is_err());
+        assert!(inherited_checkout(root.path(), OsStr::new("1")).is_err());
+        let contender = File::open(root.path())?;
+        assert!(inherited_checkout(
+            root.path(),
+            &OsString::from(contender.as_raw_fd().to_string())
+        )
+        .is_err());
+        drop(locked);
+        assert!(contender.try_lock().is_err());
+        drop(owned);
+        contender.try_lock()?;
+        Ok(())
+    }
 
     #[test]
     fn literal_units_match_the_receipt_encoder() {

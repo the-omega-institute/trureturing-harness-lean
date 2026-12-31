@@ -565,17 +565,25 @@ impl Http {
     // All destinations are fixed here. A signed blob URL must never receive
     // the publisher credential. A lost response is reconciled by the caller.
     pub(super) fn create_report_volume(&self, credential: &str, page: &Value) -> Result<Value> {
-        decoded(
-            self.agent
-                .post("https://api.github.com/repos/the-omega-institute/trureturing/releases")
-                .config()
-                .timeout_global(Some(self.timeout(REQUEST_TIMEOUT)?))
-                .build()
-                .header("Authorization", credential)
-                .content_type("application/json")
-                .send(page.to_string().as_bytes())
-                .map_err(|_| Failure::invalid("Report Release creation failed"))?,
-        )
+        let bytes = page.to_string();
+        decoded(release_response(
+            "Create Report Release",
+            "https://api.github.com/repos/the-omega-institute/trureturing/releases",
+            true,
+            || self.remaining(),
+            |url, timeout| {
+                self.agent
+                    .post(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Authorization", credential)
+                    .content_type("application/json")
+                    .send(bytes.as_bytes())
+                    .map_err(|_| Failure::invalid("Report Release creation failed"))
+            },
+            thread::sleep,
+        )?)
     }
 
     pub(super) fn upload_report(
@@ -590,18 +598,27 @@ impl Http {
             return Err(Failure::invalid("invalid Report upload address"));
         }
         let url=format!("https://uploads.github.com/repos/the-omega-institute/trureturing/releases/{id}/assets?name={name}");
-        decoded(
-            self.agent
-                .post(&url)
-                .config()
-                .timeout_global(Some(self.timeout(self.remaining())?))
-                .build()
-                .header("Authorization", credential)
-                .content_type("application/octet-stream")
-                .header("Content-Length", bytes.to_string())
-                .send(SendBody::from_reader(file))
-                .map_err(|_| Failure::invalid("Report asset upload failed"))?,
-        )
+        use std::io::Seek;
+        decoded(release_response(
+            "Upload Report asset",
+            &url,
+            true,
+            || self.remaining(),
+            |url, timeout| {
+                file.rewind()?;
+                self.agent
+                    .post(url)
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .header("Authorization", credential)
+                    .content_type("application/octet-stream")
+                    .header("Content-Length", bytes.to_string())
+                    .send(SendBody::from_reader(&mut *file))
+                    .map_err(|_| Failure::invalid("Report asset upload failed"))
+            },
+            thread::sleep,
+        )?)
     }
 
     pub(super) fn catalog(&self, url: &str, credential: &str) -> Result<Value> {

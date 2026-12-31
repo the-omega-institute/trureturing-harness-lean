@@ -1295,7 +1295,7 @@ mod native {
         imports: Imports,
         ambiguous: Names,
         installed: Names,
-        verified: Option<Names>,
+        verified: Option<BTreeMap<String, Names>>,
     }
 
     impl Prerequisites {
@@ -1473,8 +1473,9 @@ mod native {
                     self.projection.recheck(root)
                 },
                 || mask.check(),
-                |_, files| {
+                |member, files| {
                     if let Some(verified) = &mut self.verified {
+                        let verified = verified.entry(member.to_owned()).or_default();
                         for path in files.as_array().ok_or("missing verified compiler files")? {
                             verified.insert(
                                 path.as_str()
@@ -1598,9 +1599,9 @@ mod native {
             let mut generated = 0;
             let mut saved = 0;
             let mut outputs = final_outputs::Outputs::default();
+            self.compiler.verified = Some(BTreeMap::new());
             while let Some((name, _, _)) = self.queue.front() {
                 let name = name.clone();
-                self.compiler.verified = Some(Names::new());
                 let guard = final_outputs::lock(root)?;
                 let (restored, facets) = self.prepare_group(
                     root,
@@ -1609,16 +1610,22 @@ mod native {
                     },
                     &mut reader,
                 )?;
-                outputs.capture(
-                    &guard,
-                    self.compiler
+                // Previously installed dependencies can be reused only if
+                // their verified files still have their original identities.
+                if let Some(request) = &facets {
+                    let verified = self
+                        .compiler
                         .verified
-                        .take()
-                        .ok_or("missing compiler inventory")?,
-                )?;
+                        .as_ref()
+                        .ok_or("missing compiler inventory")?;
+                    for name in self.compiler.imports.scope(request)? {
+                        let files = verified
+                            .get(&name)
+                            .ok_or("missing verified compiler input")?;
+                        outputs.capture(&guard, files.iter().cloned())?;
+                    }
+                }
                 outputs.reports(&guard, restored.iter())?;
-                // The Lake shim acquires this same lock in the child.
-                drop(guard);
                 let count = facets.as_ref().map_or(0, Facets::count);
                 // Keep the same validated assignment across restoration, generation
                 // and packing. Never expand an inherited group into a new write.
@@ -1629,14 +1636,24 @@ mod native {
                     sources: &self.compiler.sources,
                     modules,
                 };
-                let physical = worker.publish(root, group, facets, &mut outputs, |archive| {
-                    self.compiler.projection.recheck(root)?;
-                    destination.save(&mut self.remote, planned, archive)
-                })?;
+                let physical =
+                    worker.publish(root, guard, group, facets, &mut outputs, |archive| {
+                        let identity = &self.compiler.identity;
+                        crate::archives::publication(json!([
+                            root,
+                            identity[0],
+                            identity[1],
+                            identity[2],
+                            [destination.lane, destination.width]
+                        ]))?;
+                        self.compiler.projection.recheck(root)?;
+                        destination.save(&mut self.remote, planned, archive)
+                    })?;
                 eprintln!("Final Report group {name} saved in {physical}");
                 // Leave the private packing directory before measuring space.
                 if outputs.after_save(root)? {
                     self.compiler.installed.clear();
+                    self.compiler.verified = Some(BTreeMap::new());
                 }
                 generated += count;
                 saved += 1usize;

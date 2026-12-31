@@ -833,6 +833,7 @@ mod native {
             .env_remove(crate::lake::git::STAGE)
             .env_remove("TRURETURING_SHARD_READER_DOTNET")
             .env(READER_GIT, git)
+            .env_remove("TRURETURING_REPORT_CHECKOUT_FD")
             .env(WORKER_STAGE, stage.path());
         child.env(
             "PATH",

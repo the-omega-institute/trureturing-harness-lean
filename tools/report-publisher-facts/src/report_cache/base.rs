@@ -752,6 +752,16 @@ mod native {
         use super::*;
         #[test]
         fn module_reads_follow_the_runner_mode_and_the_literal_opt_in() {
+            for mode in ["none", "read", " READ "] {
+                assert!(!super::super::module_writes(
+                    b"1",
+                    normalized(mode).as_bytes()
+                ));
+            }
+            for mode in ["write-only", "read-only", "write", "unknown", ""] {
+                assert!(super::super::module_writes(b"1", mode.as_bytes()));
+                assert!(!super::super::module_writes(b"true", mode.as_bytes()));
+            }
             for mode in ["none", "write-only", " NONE\t", "\u{feff}Write-Only\u{a0}"] {
                 assert!(!cache_enabled("1", mode), "{mode:?}");
             }

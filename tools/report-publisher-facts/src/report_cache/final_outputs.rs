@@ -37,7 +37,7 @@ mod native {
 
     // Use the locked checkout descriptor as anchor. Never follow a link in
     // .lake, a nested build path or the final component, even during eviction.
-    fn inspect(root: &File, path: &Path) -> io::Result<(File, Identity)> {
+    fn inspect(root: &File, path: &Path) -> io::Result<(File, File, Identity)> {
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut parent = root.try_clone()?;
         for part in Path::new(".lake/build")
@@ -68,21 +68,25 @@ mod native {
         };
         Ok((
             parent,
-            Identity(
-                meta.dev(),
-                meta.ino(),
-                meta.len(),
-                meta.mtime(),
-                meta.mtime_nsec(),
-                meta.ctime(),
-                meta.ctime_nsec(),
+            file,
+            Identity {
+                inode: (meta.dev(), meta.ino()),
+                bytes: meta.len(),
+                modified: (meta.mtime(), meta.mtime_nsec()),
+                changed: (meta.ctime(), meta.ctime_nsec()),
                 digest,
-            ),
+            },
         ))
     }
 
-    #[derive(PartialEq, Eq)]
-    struct Identity(u64, u64, u64, i64, i64, i64, i64, Option<[u8; 32]>);
+    #[derive(Clone, PartialEq, Eq)]
+    struct Identity {
+        inode: (u64, u64),
+        bytes: u64,
+        modified: (i64, i64),
+        changed: (i64, i64),
+        digest: Option<[u8; 32]>,
+    }
 
     #[derive(Default)]
     pub(crate) struct Outputs(BTreeMap<PathBuf, Identity>);
@@ -96,7 +100,7 @@ mod native {
             for path in paths {
                 let relative = PathBuf::from(path);
                 clean_path(&relative)?;
-                let (_, current) = inspect(root, &relative)?;
+                let (_, _, current) = inspect(root, &relative)?;
                 if self.0.get(&relative).is_some_and(|prior| *prior != current) {
                     return Err(format!("Report output changed: {}", relative.display()).into());
                 }
@@ -130,18 +134,30 @@ mod native {
             let guard = lock(root)?;
             // Validate the entire prefix before any removal. Reopen each
             // parent immediately before unlinking without holding N fds.
+            let mut unlinked = BTreeMap::new();
             for remove in [false, true] {
                 for (file, prior) in &self.0 {
-                    let (parent, current) = match inspect(&guard, file) {
+                    let (parent, handle, current) = match inspect(&guard, file) {
                         Ok(found) => found,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                         Err(e) => return Err(e.into()),
                     };
-                    if *prior != current {
+                    // A successful unlink changes ctime on every hard link.
+                    // Carry forward only the ctime observed through our open
+                    // descriptor. All paths were checked before this pass.
+                    let mut expected = prior.clone();
+                    if let Some(changed) = unlinked.get(&prior.inode) {
+                        expected.changed = *changed;
+                    }
+                    if expected != current {
                         return Err(format!("Report output changed: {}", file.display()).into());
                     }
                     if remove {
                         unlinkat(parent, file.file_name().unwrap(), AtFlags::empty())?;
+                        let after = handle.metadata()?;
+                        if after.nlink() > 0 {
+                            unlinked.insert(prior.inode, (after.ctime(), after.ctime_nsec()));
+                        }
                     }
                 }
             }
@@ -183,6 +199,23 @@ mod native {
             assert_eq!(dir.read_dir()?.count(), 0);
             assert!(!build.join("A.olean").exists());
             assert_eq!(fs::read(build.join("B.olean"))?, b"unrelated");
+            Ok(())
+        }
+
+        #[test]
+        fn remove_verified_hard_links_without_claiming_other_names() -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            let build = root.join(".lake/build");
+            fs::create_dir_all(&build)?;
+            fs::write(build.join("a"), "same")?;
+            fs::hard_link(build.join("a"), build.join("b"))?;
+            fs::hard_link(build.join("b"), build.join("keep"))?;
+            let mut outputs = Outputs::default();
+            outputs.capture(&lock(root)?, ["a".into(), "b".into()])?;
+            assert!(outputs.evict(root, 0)?);
+            assert_eq!(build.read_dir()?.count(), 1);
+            assert_eq!(fs::read(build.join("keep"))?, b"same");
             Ok(())
         }
 

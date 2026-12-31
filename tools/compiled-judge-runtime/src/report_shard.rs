@@ -198,6 +198,18 @@ verus! {
 
 impl<K: Ord> MemberPaths<K> {
     #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+        requires obeys_cmp::<K>(),
+        ensures ok@ == self.expected(false),
+    ))]
+    fn triplet(self) -> BTreeSet<K> {
+        let mut paths = BTreeSet::new();
+        paths.insert(self.archive);
+        paths.insert(self.hash);
+        paths.insert(self.trace);
+        paths
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
         requires obeys_cmp::<K>(), self.distinct(), files@.finite(),
         ensures ok == (files@ == self.expected(files@.contains(self.facts))),
     ))]
@@ -294,7 +306,7 @@ mod native {
             return Err("invalid report address".into());
         }
         let mut data = tempfile::tempfile()?;
-        check_archive(source, &mut data, length, digest, fingerprint)?;
+        check_archive(source, &mut data, length, digest, Some(fingerprint))?;
         data.rewind()?;
         Ok(data)
     }
@@ -304,14 +316,15 @@ mod native {
         mut data: impl Write,
         length: u64,
         digest: &str,
-        fingerprint: &str,
+        // Combined archives predate the Report-only FNAME contract.
+        fingerprint: Option<&str>,
     ) -> Result<()> {
         if length < 75 || !policy::report_digest(digest.as_bytes()) {
             return Err("invalid report address".into());
         }
         let mut header = [0; 75];
         source.read_exact(&mut header)?;
-        if !policy::report_header(&header, fingerprint.as_bytes()) {
+        if fingerprint.is_some_and(|fp| !policy::report_header(&header, fp.as_bytes())) {
             return Err("wrong report fingerprint".into());
         }
         let mut hash = Sha256::new();
@@ -635,11 +648,14 @@ mod native {
         };
         let (path, length, digest, key, indexed, wanted, stage): Request =
             serde_json::from_value(request)?;
-        let (members, proofs, _) = extract(indexed, wanted, &stage, candidates, false, || {
-            snapshot(&path, length, &digest, &key)
-        })?;
+        let (members, proofs, _) =
+            extract(indexed, wanted, &stage, candidates, false, None, || {
+                snapshot(&path, length, &digest, &key)
+            })?;
         Ok(json!({"members":members,"proofs":proofs}))
     }
+
+    type CombinedPaths = fn(&str, &Value, bool) -> Result<Names>;
 
     pub(crate) fn extract<R: Read>(
         indexed: Names,
@@ -647,6 +663,7 @@ mod native {
         stage: &Path,
         candidates: Names,
         wire_order: bool,
+        combined: Option<CombinedPaths>,
         open: impl FnOnce() -> Result<R>,
     ) -> Result<(Inventory, BTreeMap<String, Value>, Vec<String>)> {
         if wanted.is_empty() || !wanted.is_subset(&indexed) || !candidates.is_subset(&wanted) {
@@ -670,13 +687,28 @@ mod native {
         for name in &order {
             let row = &rows[name];
             let keep = wanted.contains(name);
-            let files = paths(name, row)?;
+            let files = if let Some(inventory) = combined {
+                inventory(name, row, keep)?
+            } else {
+                paths(name, row)?
+            };
+            // Validate every compiler path and account for its archive entry,
+            // but never extract it into a Report worker's staging directory.
+            let report = (keep && combined.is_some()).then(|| member_paths(name).triplet());
             for file in &files {
-                if all.insert(file.clone(), keep).is_some() {
+                let stage_file = keep && report.as_ref().is_none_or(|paths| paths.contains(file));
+                if all.insert(file.clone(), stage_file).is_some() {
                     return Err("duplicate report file".into());
                 }
             }
             if keep {
+                if report
+                    .as_ref()
+                    .is_some_and(|paths| !paths.is_subset(&files))
+                {
+                    return Err("incomplete combined Report".into());
+                }
+                let files = report.unwrap_or(files);
                 if let Some(classification) = row.get("classification") {
                     proofs.insert(name.clone(), classification.clone());
                 }

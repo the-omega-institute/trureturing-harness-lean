@@ -1388,10 +1388,13 @@ mod native {
         Ok(Value::String(source))
     }
 
-    // The final lane consumes exact, independent Report hits only. Keep
-    // physical order by first selected member, not by shard name.
-    pub(crate) fn final_groups(rows: Vec<(String, super::IndexRow)>) -> Vec<(String, Vec<String>)> {
-        super::report_plan(rows, true, false)
+    // Combined indexes also require report_inputs. Both formats select exact
+    // hits in order of the first selected member of each physical shard.
+    pub(crate) fn final_groups(
+        rows: Vec<(String, super::IndexRow)>,
+        separate: bool,
+    ) -> Vec<(String, Vec<String>)> {
+        super::report_plan(rows, separate, false)
             .ordered_groups()
             .into_iter()
             .map(|(name, members)| (name.clone(), members.clone()))

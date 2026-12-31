@@ -11,6 +11,8 @@ mod catalog;
 #[path = "../../../compiler-cache/src/catalog_rate.rs"]
 mod catalog_rate;
 mod child;
+#[path = "../../../compiler-cache/src/compiler_paths.rs"]
+mod compiler_paths;
 #[path = "../../compiled-judge-runtime/src/composition.rs"]
 mod composition;
 mod deployment;

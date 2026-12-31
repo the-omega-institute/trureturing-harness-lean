@@ -141,6 +141,7 @@ mod native {
         fn index(&mut self, tag: &str, compiler: bool) -> Result<Value>;
         fn shard(
             &mut self,
+            combined: bool,
             version: &str,
             asset: &str,
             key: &str,
@@ -575,6 +576,7 @@ mod native {
 
         fn shard(
             &mut self,
+            combined: bool,
             version: &str,
             asset: &str,
             key: &str,
@@ -582,14 +584,14 @@ mod native {
             size: u64,
             dest: &fs::File,
         ) -> Result<()> {
-            version_source(version, true, true)?;
+            version_source(version, !combined, true)?;
             if !segment(asset)
                 || !super::complete(false, true, policy::report_digest(sha.as_bytes()), size)
             {
                 return Err("invalid versioned shard metadata".into());
             }
             super::resolve(self.cached(key, sha, size, dest)?, || {
-                let catalog = self.catalog(version, false)?;
+                let catalog = self.catalog(version, combined)?;
                 let row = catalog.get(asset).ok_or("missing versioned shard")?;
                 let meta = entry(row, false)?;
                 if meta.size != size || meta.sha != sha {
@@ -813,6 +815,9 @@ mod native {
             let tag = format!("lean-modules-{source}-report");
             assert_eq!(version_source(&tag, true, false).unwrap(), source);
             assert!(version_source(&tag, false, false).is_err());
+            let old = format!("lean-modules-{source}-part-2");
+            assert_eq!(version_source(&old, false, true).unwrap(), source);
+            assert!(version_source(&old, true, true).is_err());
             let part = format!("{tag}-part-10");
             assert_eq!(version_source(&part, true, true).unwrap(), source);
             assert!(version_source(&part, true, false).is_err());

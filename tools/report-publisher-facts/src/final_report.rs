@@ -2,6 +2,72 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+// A specified Report version always wins. A combined compiler is its
+// own history, even if it also carries a previous publication pointer.
+enum Origin<T> {
+    Separate,
+    Current(T),
+    Previous(String),
+    Empty,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(route => ensures
+    (route is Separate) == pinned,
+    (route is Current) == (!pinned && untyped.is_some()),
+    (route is Previous) == (!pinned && untyped.is_none() && previous.is_some()),
+    (route is Empty) == (!pinned && untyped.is_none() && previous.is_none()),
+    match route {
+        Origin::Current(index) => untyped == Some(index),
+        Origin::Previous(version) => previous == Some(version),
+        _ => true,
+    },
+))]
+fn origin<T>(pinned: bool, untyped: Option<T>, previous: Option<String>) -> Origin<T> {
+    if pinned {
+        Origin::Separate
+    } else if let Some(index) = untyped {
+        Origin::Current(index)
+    } else if let Some(version) = previous {
+        Origin::Previous(version)
+    } else {
+        Origin::Empty
+    }
+}
+
+// The installer returns only committed names. A later shard may fail,
+// including after a successful prefix was drained from the prefetch queue.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires vstd::laws_cmp::obeys_cmp::<String>(),
+    ensures match added {
+        Ok(names) => result.is_ok() && restored@ == old(restored)@.union(names@.to_set()),
+        Err(reason) => result == Err::<(), E>(reason) && restored@ == old(restored)@,
+    },
+))]
+fn acknowledge<E>(
+    restored: &mut std::collections::BTreeSet<String>,
+    added: Result<Vec<String>, E>,
+) -> Result<(), E> {
+    let mut pending = match added {
+        Ok(names) => names,
+        Err(reason) => return Err(reason),
+    };
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            vstd::laws_cmp::obeys_cmp::<String>(),
+            restored@.union(pending@.to_set()) == old(restored)@.union((added->Ok_0)@.to_set()),
+        decreases pending.len(),
+    ))]
+    while !pending.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(pending@ =~= pending@.drop_last().push(pending@.last()));
+            assert(pending@.to_set() =~= pending@.drop_last().to_set().insert(pending@.last()));
+        }
+        restored.insert(pending.pop().unwrap());
+    }
+    Ok(())
+}
+
 // Only an exact final-lane selection may enter the Release reader. In
 // particular, even a single different module key invalidates that request.
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed =>
@@ -203,7 +269,7 @@ pub(crate) use native::run;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{restore, Failure};
+    use super::{origin, restore, Failure, Origin};
     use crate::publication_policy::{addressed_tag, matches_plan};
     use crate::report_cache::base::{outstanding, Checkpoints, Publications, Reader};
     use crate::report_cache::catalog_checkout::{self, Projection, Sources};
@@ -226,8 +292,8 @@ mod native {
     // bindings (current key, source, utility claim) for the selected names.
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Request<A = PathBuf> {
-        archive: A,
+    struct Request {
+        archive: PathBuf,
         descriptor: Descriptor,
         mathlib: String,
         keys: BTreeMap<String, String>,
@@ -243,15 +309,15 @@ mod native {
         sha256: String,
     }
 
-    impl<A> Request<A> {
-        fn validate(&self, final_lane: bool) -> Result<()> {
-            let Self {
-                descriptor: row,
-                mathlib,
-                keys,
-                modules,
-                ..
-            } = self;
+    impl Descriptor {
+        fn validate(
+            &self,
+            final_lane: bool,
+            mathlib: &str,
+            keys: &BTreeMap<String, String>,
+            modules: &Modules,
+        ) -> Result<()> {
+            let row = self;
             let wanted: Vec<_> = modules.keys().collect();
             if !super::admitted(
                 final_lane,
@@ -274,21 +340,54 @@ mod native {
             }
             Ok(())
         }
+    }
 
+    // The compiler inventory includes siblings and compiler outputs. Only a
+    // selected member must declare a Report, and only its triplet is staged.
+    fn combined_paths(name: &str, row: &Value, selected: bool) -> Result<Names> {
+        use crate::compiler_paths::{archive_owner, runtime::declared_paths};
+        if !inputs::report_name(name) || (selected && row["report"] != true) {
+            return Err("invalid combined module".into());
+        }
+        let allowed = declared_paths(name, row, true, !selected)?;
+        let mut files = Names::new();
+        for path in row["paths"]
+            .as_array()
+            .ok_or("missing combined file inventory")?
+        {
+            let path = path.as_str().ok_or("invalid combined path")?;
+            if !archive_owner(allowed.contains(path), files.insert(path.to_owned())) {
+                return Err("unsafe or repeated combined file".into());
+            }
+        }
+        if files.is_empty() {
+            return Err("empty combined file inventory".into());
+        }
+        Ok(files)
+    }
+
+    struct Selection {
+        indexed: Names,
+        modules: Modules,
+        combined: bool,
+    }
+
+    impl Selection {
         fn install<R: io::Read>(
             self,
             root: &Path,
             reader: &mut Option<report_trace::Reader>,
-            open: impl FnOnce(A, &Descriptor) -> Result<R>,
+            open: impl FnOnce() -> Result<R>,
         ) -> Result<Value> {
             // Keep the mask through staging cleanup and child reaping.
             // Lake may already have replied when a later link is interrupted.
             let mask = report_shard::InstallMask::block()?;
             let result = self.install_masked(root, reader, open, &mask);
-            if mask.check().is_err() {
+            if let Err(error) = mask.check() {
                 if let Some(mut stream) = reader.take() {
                     stream.stop();
                 }
+                return Err(error.into());
             }
             result
         }
@@ -297,14 +396,13 @@ mod native {
             self,
             root: &Path,
             reader: &mut Option<report_trace::Reader>,
-            open: impl FnOnce(A, &Descriptor) -> Result<R>,
+            open: impl FnOnce() -> Result<R>,
             mask: &report_shard::InstallMask,
         ) -> Result<Value> {
             let Self {
-                archive,
-                descriptor: row,
+                indexed,
                 modules,
-                ..
+                combined,
             } = self;
             let lake = root.join(".lake");
             let live = lake.join("build");
@@ -317,12 +415,13 @@ mod native {
                 .tempdir_in(&lake)?;
             let stage = temp.path().join("verified");
             let (mut groups, _, order) = report_shard::extract(
-                row.members.iter().cloned().collect(),
+                indexed,
                 modules.keys().cloned().collect(),
                 &stage,
                 Names::new(),
                 true,
-                || open(archive, &row),
+                if combined { Some(combined_paths) } else { None },
+                open,
             )?;
             let directory = stage.join("lean-inspector/modules");
             let inspect = |i: usize| -> Result<_> {
@@ -407,7 +506,16 @@ mod native {
         source: String,
         mathlib: String,
         compiler_version: String,
-        base_version: String,
+        #[serde(deserialize_with = "base_version")]
+        base_version: Option<String>,
+    }
+
+    // The planner writes an explicit null for a missing base. A missing
+    // field is a truncated plan, not permission to discard its base.
+    fn base_version<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<String>, D::Error> {
+        Ok(Option::<String>::deserialize(d)?.filter(|s| !s.is_empty()))
     }
 
     #[derive(Deserialize)]
@@ -640,8 +748,9 @@ mod native {
         version: String,
         key: String,
         asset: String,
-        #[serde(flatten)]
-        descriptor: Descriptor,
+        members: Vec<String>,
+        bytes: u64,
+        sha256: String,
     }
 
     // Ownership is checked for the whole paired index. Decode and check
@@ -652,14 +761,23 @@ mod native {
         row: Value,
     }
 
-    struct Base {
+    enum Base {
+        Separate(Paired),
+        Combined(Value),
+        Empty,
+    }
+
+    struct Paired {
         mathlib: String,
         targets: BTreeMap<String, (String, String)>,
         shards: BTreeMap<String, Group>,
     }
 
     impl Plan {
-        fn current(&self, remote: &mut impl Publications) -> Result<CompilerIndex> {
+        fn current(
+            &self,
+            remote: &mut impl Publications,
+        ) -> Result<(CompilerIndex, Origin<Value>)> {
             if !addressed_tag(
                 self.compiler_version.as_bytes(),
                 self.source.as_bytes(),
@@ -674,33 +792,74 @@ mod native {
             {
                 return Err("published compiler prerequisite unavailable".into());
             }
-            Ok(serde_json::from_value(current)?)
+            let pinned = self.base_version.is_some();
+            let previous = current["combined_report_version"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            // Retain the raw index only when the current compiler is
+            // itself the combined archive. Consume all split indexes.
+            let (layout, untyped) = if !pinned && current.get("kind").is_none() {
+                (CompilerIndex::deserialize(&current)?, Some(current))
+            } else {
+                (serde_json::from_value(current)?, None)
+            };
+            Ok((layout, origin(pinned, untyped, previous)))
         }
     }
 
     impl Base {
         fn paired(
             plan: Plan,
-            current: CompilerIndex,
+            (current, history): (CompilerIndex, Origin<Value>),
             remote: &mut impl Publications,
         ) -> Result<Self> {
+            match history {
+                Origin::Current(index) => return Ok(Self::Combined(index)),
+                Origin::Empty => return Ok(Self::Empty),
+                Origin::Previous(version) => {
+                    drop(current);
+                    let historical = remote.index(&version, true).and_then(|index| {
+                        if index.get("kind").is_some()
+                            || index["schema"] != "lean-module-shards-v1"
+                            || index["version"] != version
+                            || index["mathlib"] != plan.mathlib
+                        {
+                            return Err("ineligible historical combined module publication".into());
+                        }
+                        Ok(index)
+                    });
+                    return match historical {
+                        Ok(index) => Ok(Self::Combined(index)),
+                        Err(error) if interrupted(error.as_ref()) => Err(error),
+                        Err(error) => {
+                            eprintln!("Historical reports unavailable: {error}");
+                            Ok(Self::Empty)
+                        }
+                    };
+                }
+                Origin::Separate => (),
+            }
+            let version = plan
+                .base_version
+                .ok_or("missing independent Report version")?;
             // Drop the current compiler's full index before opening
             // the Report index. Only an exact same-source base can use it.
-            let current = if plan.base_version == format!("{}-report", plan.compiler_version) {
+            let current = if version == format!("{}-report", plan.compiler_version) {
                 Some(current)
             } else {
                 drop(current);
                 None
             };
-            let mut report = remote.index(&plan.base_version, false)?;
+            let mut report = remote.index(&version, false)?;
             let field = |name: &str| report[name].as_str().ok_or("missing base Report identity");
             let paired = field("compiler_version")?;
             let source = field("source")?.to_owned();
             let mathlib = field("mathlib")?.to_owned();
             if field("kind")? != "report"
-                || field("version")? != plan.base_version
+                || field("version")? != version
                 || !crate::publication_policy::addressed_tag(
-                    plan.base_version.as_bytes(),
+                    version.as_bytes(),
                     source.as_bytes(),
                     true,
                 )
@@ -762,34 +921,72 @@ mod native {
                     },
                 );
             }
-            Ok(Self {
+            Ok(Self::Separate(Paired {
                 mathlib,
                 targets,
                 shards,
-            })
+            }))
         }
 
         fn restore_selected(
             &self,
             root: &Path,
             final_lane: bool,
-            mut modules: Modules,
+            modules: Modules,
             remote: &mut impl Publications,
             reader: &mut Option<report_trace::Reader>,
         ) -> Result<Names> {
+            if !final_lane {
+                return Err("base Report restoration requires finalize-lane".into());
+            }
+            let mut restored = Names::new();
+            if let Err(error) = self.restore_into(root, modules, remote, reader, &mut restored) {
+                if !matches!(self, Self::Combined(_)) || interrupted(error.as_ref()) {
+                    return Err(error);
+                }
+                eprintln!("Historical report shard unavailable: {error}");
+            }
+            Ok(restored)
+        }
+
+        fn restore_into(
+            &self,
+            root: &Path,
+            mut modules: Modules,
+            remote: &mut impl Publications,
+            reader: &mut Option<report_trace::Reader>,
+            restored: &mut Names,
+        ) -> Result<()> {
+            let combined = matches!(self, Self::Combined(_));
             let rows = modules
                 .iter()
                 .map(|(name, (key, _, _))| {
-                    let previous = self
-                        .targets
-                        .get(name)
-                        .map(|(old, owner)| (old.clone(), owner.clone(), true));
+                    let previous = match self {
+                        Self::Separate(base) => base
+                            .targets
+                            .get(name)
+                            .map(|(old, owner)| (old.clone(), owner.clone(), true)),
+                        Self::Combined(index) => {
+                            let row = &index["targets"][name];
+                            row["key"]
+                                .as_str()
+                                .zip(row["shard"].as_str())
+                                .map(|(old, owner)| {
+                                    (
+                                        old.to_owned(),
+                                        owner.to_owned(),
+                                        row.get("report_inputs").is_some(),
+                                    )
+                                })
+                        }
+                        Self::Empty => None,
+                    };
                     (name.clone(), (Some(key.clone()), previous))
                 })
                 .collect();
-            let selected = crate::archives::final_groups(rows);
+            let selected = crate::archives::final_groups(rows, !combined);
             if selected.is_empty() {
-                return Ok(Names::new());
+                return Ok(());
             }
             let lake = root.join(".lake");
             // The download directory must itself be safe. Check the live
@@ -798,80 +995,104 @@ mod native {
                 return Err("unsafe restore destination".into());
             }
             fs::create_dir_all(&lake)?;
+            let physical = |name: &str| -> &Value {
+                match self {
+                    Self::Separate(base) => &base.shards[name].row,
+                    Self::Combined(index) => &index["shards"][name],
+                    Self::Empty => &Value::Null,
+                }
+            };
             let sizes: Vec<_> = selected
                 .iter()
-                .map(|(name, _)| self.shards[name].row["bytes"].as_u64().unwrap_or(u64::MAX))
+                .map(|(name, _)| physical(name)["bytes"].as_u64().unwrap_or(u64::MAX))
                 .collect();
-            let mut restored = Names::new();
             let prefetch = super::prefetch(&sizes);
             in_order(
                 selected,
                 prefetch,
                 |(name, members)| {
-                    let group = &self.shards[&name];
-                    let row = Shard::deserialize(&group.row)?;
-                    if row.key != group.key
-                        || row.asset != group.key
-                        || row.descriptor.members != group.members
-                    {
-                        return Err("Report shard differs from paired compiler release".into());
-                    }
-                    let keys = group
-                        .members
-                        .iter()
-                        .map(|n| (n.clone(), self.targets[n].0.clone()))
-                        .collect();
+                    let raw = physical(&name);
+                    let row = Shard::deserialize(raw)?;
                     let bindings = members
                         .into_iter()
                         .map(|n| modules.remove_entry(&n).ok_or("missing Report binding"))
-                        .collect::<std::result::Result<_, _>>()?;
-                    let request = Request {
-                        archive: (),
-                        descriptor: row.descriptor,
-                        mathlib: self.mathlib.clone(),
-                        keys,
-                        modules: bindings,
+                        .collect::<std::result::Result<Modules, _>>()?;
+                    let fingerprint = match self {
+                        Self::Separate(base) => {
+                            let group = &base.shards[&name];
+                            if row.key != group.key
+                                || row.asset != group.key
+                                || row.members != group.members
+                            {
+                                return Err(
+                                    "Report shard differs from paired compiler release".into()
+                                );
+                            }
+                            let keys = group
+                                .members
+                                .iter()
+                                .map(|n| (n.clone(), base.targets[n].0.clone()))
+                                .collect();
+                            let descriptor = Descriptor::deserialize(raw)?;
+                            descriptor.validate(true, &base.mathlib, &keys, &bindings)?;
+                            Some(descriptor.fingerprint)
+                        }
+                        Self::Combined(_) if raw.get("artifact_kind").is_none() => None,
+                        _ => return Err("shard content differs from publication index".into()),
                     };
-                    request.validate(final_lane)?;
+                    let indexed: Names = row.members.into_iter().collect();
+                    if !bindings.keys().all(|name| indexed.contains(name)) {
+                        return Err("requested module is outside the indexed shard".into());
+                    }
+                    let selection = Selection {
+                        indexed,
+                        modules: bindings,
+                        combined,
+                    };
                     // Discard a failed transfer before draining the verified
                     // prefix, even if it filled the disk.
                     let file = tempfile::tempfile_in(&lake)?;
                     remote.shard(
+                        combined,
                         &row.version,
                         &row.asset,
                         &row.key,
-                        &request.descriptor.sha256,
-                        request.descriptor.bytes,
+                        &row.sha256,
+                        row.bytes,
                         &file,
                     )?;
-                    let archive = Download::keep(file, request.descriptor.bytes, prefetch)?;
-                    Ok((request, archive))
+                    let archive = Download::keep(file, row.bytes, prefetch)?;
+                    Ok((selection, archive, row.bytes, row.sha256, fingerprint))
                 },
-                |(request, archive)| {
+                |(selection, archive, size, sha, fingerprint)| {
                     let installed = match archive {
-                        Download::Single(file) => request.install(root, reader, |(), row| {
-                            downloaded(file, row.bytes, &row.sha256, &row.fingerprint)
-                        })?,
-                        Download::Pending(data) => request.install(root, reader, |(), row| {
+                        Download::Single(file) => selection.install(root, reader, || {
+                            downloaded(file, size, &sha, fingerprint.as_deref())
+                        }),
+                        Download::Pending(data) => selection.install(root, reader, || {
                             report_shard::check_archive(
                                 data.as_slice(),
                                 io::sink(),
-                                row.bytes,
-                                &row.sha256,
-                                &row.fingerprint,
+                                size,
+                                &sha,
+                                fingerprint.as_deref(),
                             )?;
-                            // Drop this buffer with the decoder, before source
-                            // checks, the Lake exchange and the installation.
                             Ok(io::Cursor::new(data))
-                        })?,
+                        }),
                     };
-                    let names: Names = serde_json::from_value(installed)?;
-                    restored.extend(names);
-                    Ok(())
+                    super::acknowledge(
+                        restored,
+                        installed.and_then(|value| Ok(serde_json::from_value(value)?)),
+                    )
                 },
-            )?;
-            Ok(restored)
+            )
         }
+    }
+
+    fn interrupted(error: &(dyn std::error::Error + 'static)) -> bool {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
     }
 
     // Finish bounded transfers before spending the Release deadline on
@@ -917,7 +1138,7 @@ mod native {
         mut file: fs::File,
         length: u64,
         digest: &str,
-        fingerprint: &str,
+        fingerprint: Option<&str>,
     ) -> Result<fs::File> {
         private_file(&file, length)?;
         file.rewind()?;
@@ -982,7 +1203,7 @@ mod native {
             let bindings = checked_modules(&start, read(&start)?)?;
             let mut remote = connect()?;
             let current = plan.current(&mut remote)?;
-            let work = Work::bind(start, &plan, &current, bindings)?;
+            let work = Work::bind(start, &plan, &current.0, bindings)?;
             let base = Base::paired(plan, current, &mut remote)?;
             let queue = work.pending(&mut remote)?;
             Ok(Self {
@@ -1051,9 +1272,25 @@ mod native {
         };
         if let Ok(request) = serde_json::from_str::<Request>(&first) {
             let mut local = |request: Request| -> Result<()> {
-                request.validate(final_lane)?;
-                let restored = request.install(root, &mut reader, |path, row| {
-                    report_shard::snapshot(&path, row.bytes, &row.sha256, &row.fingerprint)
+                let row = request.descriptor;
+                row.validate(
+                    final_lane,
+                    &request.mathlib,
+                    &request.keys,
+                    &request.modules,
+                )?;
+                let selection = Selection {
+                    indexed: row.members.into_iter().collect(),
+                    modules: request.modules,
+                    combined: false,
+                };
+                let restored = selection.install(root, &mut reader, || {
+                    report_shard::snapshot(
+                        &request.archive,
+                        row.bytes,
+                        &row.sha256,
+                        &row.fingerprint,
+                    )
                 })?;
                 writeln!(output, "{restored}")?;
                 output.flush()?;
@@ -1186,7 +1423,7 @@ mod native {
 
             let mut named = tempfile::NamedTempFile::new().unwrap();
             named.write_all(&bytes).unwrap();
-            assert!(downloaded(named.reopen().unwrap(), len, &digest, &key).is_err());
+            assert!(downloaded(named.reopen().unwrap(), len, &digest, Some(&key)).is_err());
             let mut copy = report_shard::snapshot(named.path(), len, &digest, &key).unwrap();
             named.as_file().set_len(0).unwrap();
             let mut read = Vec::new();
@@ -1198,12 +1435,12 @@ mod native {
                 file.write_all(&bytes).unwrap();
                 file
             };
-            assert!(downloaded(private(), len, &key, &key).is_err());
-            assert!(downloaded(private(), len, &digest, &"f".repeat(64)).is_err());
-            assert!(downloaded(private(), len - 1, &digest, &key).is_err());
+            assert!(downloaded(private(), len, &key, Some(&key)).is_err());
+            assert!(downloaded(private(), len, &digest, Some(&"f".repeat(64))).is_err());
+            assert!(downloaded(private(), len - 1, &digest, Some(&key)).is_err());
             let file = private();
             let inode = file.metadata().unwrap().ino();
-            let mut ready = downloaded(file, len, &digest, &key).unwrap();
+            let mut ready = downloaded(file, len, &digest, Some(&key)).unwrap();
             assert_eq!(ready.metadata().unwrap().ino(), inode);
             read.clear();
             ready.read_to_end(&mut read).unwrap();
@@ -1293,8 +1530,12 @@ mod native {
         impl Publications for Source {
             fn index(&mut self, tag: &str, compiler: bool) -> Result<Value> {
                 self.calls.push(tag.to_owned());
-                if !compiler {
-                    return Ok(self.report.clone());
+                if !compiler || self.compiler["combined_report_version"] == tag {
+                    return if self.report.is_null() {
+                        Err("unavailable index".into())
+                    } else {
+                        Ok(self.report.clone())
+                    };
                 }
                 let mut row = self.compiler.clone();
                 row["version"] = json!(tag);
@@ -1303,6 +1544,7 @@ mod native {
             }
             fn shard(
                 &mut self,
+                combined: bool,
                 version: &str,
                 asset: &str,
                 key: &str,
@@ -1310,6 +1552,14 @@ mod native {
                 _: u64,
                 _: &fs::File,
             ) -> Result<()> {
+                if combined {
+                    assert_eq!(
+                        (version, asset, key),
+                        ("physical-part-2", "old.tgz", "old-key")
+                    );
+                    self.calls.push(key.to_owned());
+                    return Err("historical shard unavailable".into());
+                }
                 assert_eq!(version, "older");
                 assert_eq!(key, "Z.tar.gz-report");
                 assert_eq!(key, asset);
@@ -1322,7 +1572,7 @@ mod native {
             let base = if same { source.clone() } else { "b".repeat(40) };
             let plan = Plan {
                 compiler_version: format!("lean-modules-{source}"),
-                base_version: format!("lean-modules-{base}-report"),
+                base_version: Some(format!("lean-modules-{base}-report")),
                 source,
                 mathlib: "math".into(),
             };
@@ -1696,10 +1946,214 @@ mod native {
         }
 
         #[test]
+        fn no_base_allows_only_the_current_or_linked_combined_index() -> Result<()> {
+            let previous = format!("lean-modules-{}", "e".repeat(40));
+            for case in [
+                "current",
+                "earlier",
+                "absent",
+                "unpublished",
+                "split",
+                "mathlib",
+                "version",
+                "pinned",
+                "truncated",
+            ] {
+                let (mut start, mut remote) = assigned();
+                let current = start.plan["compiler_version"].as_str().unwrap().to_owned();
+                let mut expected = vec![current];
+                if case != "absent" {
+                    remote.compiler["combined_report_version"] = json!(previous);
+                }
+                if case == "pinned" {
+                    let tag = start.plan["base_version"].as_str().unwrap().to_owned();
+                    remote.report = Value::Null;
+                    let plan = Plan::deserialize(&start.plan)?;
+                    assert!(Base::open(plan, &mut remote).is_err());
+                    assert_eq!(remote.calls, [expected[0].clone(), tag]);
+                    continue;
+                }
+                start.plan["base_version"] = Value::Null;
+                remote.report =
+                    json!({"schema":"lean-module-shards-v1","version":previous,"mathlib":"math"});
+                match case {
+                    "truncated" => {
+                        start.plan.as_object_mut().unwrap().remove("base_version");
+                        assert!(Lane::<Source>::open(start, |_| panic!(), || panic!()).is_err());
+                        continue;
+                    }
+                    "current" => {
+                        remote.compiler.as_object_mut().unwrap().remove("kind");
+                    }
+                    "unpublished" => remote.report = Value::Null,
+                    "split" => remote.report["kind"] = json!("compiler"),
+                    "mathlib" => remote.report["mathlib"] = json!("different"),
+                    "version" => remote.report["version"] = json!("wrong"),
+                    _ => (),
+                }
+                if !matches!(case, "absent" | "current") {
+                    expected.push(previous.clone());
+                }
+                let mut lane = Lane::open(start, observed, || Ok(remote))?;
+                assert_eq!(
+                    matches!(lane.base, Base::Combined(_)),
+                    matches!(case, "earlier" | "current")
+                );
+                assert_eq!(&lane.remote.calls[..expected.len()], expected);
+                assert_eq!(lane.remote.calls.len(), expected.len() + 2);
+                let dir = tempfile::tempdir()?;
+                for shard in ["Z", "Y"] {
+                    assert!(lane
+                        .selected(
+                            dir.path(),
+                            Selected {
+                                shard: shard.into()
+                            },
+                            &mut None
+                        )?
+                        .is_empty());
+                }
+                assert!(!dir.path().join(".lake").exists());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn combined_uses_the_old_key_only_for_report_inputs_and_keeps_the_committed_prefix(
+        ) -> Result<()> {
+            let (_, mut source) = fixture(false);
+            let dir = tempfile::tempdir()?;
+            let bind = |name: &str| {
+                (
+                    name.to_owned(),
+                    ("match".to_owned(), format!("{name}.lean"), Value::Null),
+                )
+            };
+            let modules = ["A", "B", "C"].map(bind).into_iter().collect::<Modules>();
+            let mut raw = json!({"targets":{
+                "A":{"key":"match","shard":"A"},
+                "B":{"key":"changed","shard":"B","report_inputs":[]},
+                "C":{"key":"match","shard":"C","report_inputs":[]}
+            },"shards":{}});
+            for name in ["A", "B", "C"] {
+                raw["shards"][name] = json!({"version":"physical-part-2","members":[name],"key":"old-key",
+                    "asset":"old.tgz","bytes":100,"sha256":"a".repeat(64)});
+            }
+            for invalid in ["owner", "kind", "valid"] {
+                let mut index = raw.clone();
+                match invalid {
+                    "owner" => index["shards"]["C"]["members"] = json!(["D"]),
+                    "kind" => index["shards"]["C"]["artifact_kind"] = json!("compiler"),
+                    _ => (),
+                }
+                let base = Base::Combined(index);
+                assert!(base
+                    .restore_selected(dir.path(), true, modules.clone(), &mut source, &mut None)?
+                    .is_empty());
+                assert_eq!(source.calls.len(), usize::from(invalid == "valid"));
+            }
+            for prefetch in [false, true] {
+                let mut restored = Names::new();
+                let result = in_order(vec!["A", "B", "C"], prefetch, Ok, |name| {
+                    let added = match name {
+                        "A" => Ok(vec![name.to_owned()]),
+                        "B" => Err("damaged second shard".into()),
+                        _ => panic!("processed after a damaged shard"),
+                    };
+                    super::super::acknowledge(&mut restored, added)
+                });
+                assert_eq!(result.unwrap_err().to_string(), "damaged second shard");
+                assert_eq!(restored, Names::from(["A".to_string()]));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn combined_checks_compiler_siblings_but_extracts_only_selected_triplets() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let triple =
+                ["", ".hash", ".trace"].map(|s| format!("lean-inspector/modules/A.zip{s}"));
+            let extra = "variant/lib/lean/A.olean";
+            let sibling = "lib/lean/B.olean";
+            for case in [
+                "valid",
+                "duplicate",
+                "missing",
+                "truncated",
+                "undeclared",
+                "facts",
+                "no-report",
+            ] {
+                let stage = dir.path().join(case);
+                let mut manifest = json!({
+                    "A":{"build":".","extra_builds":["variant"],"report":true,
+                         "paths":[triple[0], triple[1], triple[2], extra]},
+                    "B":{"build":".","paths":[sibling]}
+                });
+                match case {
+                    "duplicate" => manifest["A"]["paths"][3] = json!(triple[0]),
+                    "missing" => manifest["A"]["paths"][1] = json!("lib/lean/A.trace"),
+                    "undeclared" => manifest["B"]["paths"][0] = json!("../entry"),
+                    "facts" => manifest["B"]["report_facts"] = json!(true),
+                    "no-report" => manifest["A"]["report"] = json!(false),
+                    _ => (),
+                }
+                let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                let mut tar = tar::Builder::new(gzip);
+                let mut add = |path: &str, data: &[u8]| {
+                    let mut header = tar::Header::new_ustar();
+                    header.set_mode(0o644);
+                    header.set_size(data.len() as u64);
+                    tar.append_data(&mut header, path, data)
+                };
+                add("shard-members.json", &serde_json::to_vec(&manifest)?)?;
+                for path in &triple {
+                    add(path, b"report")?;
+                }
+                add(extra, b"compiler")?;
+                if case != "truncated" {
+                    add(sibling, b"other")?;
+                }
+                let data = tar.into_inner()?.finish()?;
+                use sha2::{Digest, Sha256};
+                let sha = format!("{:x}", Sha256::digest(&data));
+                let verify = |fp| {
+                    report_shard::check_archive(&data[..], io::sink(), data.len() as u64, &sha, fp)
+                };
+                verify(None)?;
+                assert!(verify(Some(&"a".repeat(64))).is_err());
+                let result = report_shard::extract(
+                    Names::from(["A".into(), "B".into()]),
+                    Names::from(["A".into()]),
+                    &stage,
+                    Names::new(),
+                    true,
+                    Some(combined_paths),
+                    || Ok(&data[..]),
+                );
+                assert!(!stage.join(extra).exists() && !stage.join(sibling).exists());
+                if case == "valid" {
+                    let (groups, _, order) = result?;
+                    assert_eq!(order, ["A"]);
+                    assert_eq!(groups["A"], Names::from(triple.clone()));
+                    for path in &triple {
+                        assert_eq!(fs::read(stage.join(path))?, b"report");
+                    }
+                } else {
+                    assert!(result.is_err(), "{case}");
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
         fn paired_compiler_is_reused_only_for_the_same_version_and_mismatches_are_fatal() {
             for same in [false, true] {
                 let (plan, mut remote) = fixture(same);
-                let mut expected = vec![plan.compiler_version.clone(), plan.base_version.clone()];
+                let mut expected = vec![
+                    plan.compiler_version.clone(),
+                    plan.base_version.clone().unwrap(),
+                ];
                 if !same {
                     expected.push(remote.report["compiler_version"].as_str().unwrap().into());
                 }

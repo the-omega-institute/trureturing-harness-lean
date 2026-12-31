@@ -99,6 +99,15 @@ fn verified_bytes(family: &str, hits: &serde_json::Map<String, Value>) {
 
 pub(super) type Attempt<'a> = dyn FnMut(&[String], u64) -> Result<Outcome> + 'a;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mirror {
+    units: Vec<Value>,
+    names: Vec<String>,
+    path: PathBuf,
+    descriptor: Value,
+}
+
 impl Batch {
     pub(super) fn execute(
         self,
@@ -106,6 +115,9 @@ impl Batch {
         wait: impl FnMut(Duration),
         environment: impl Fn(&str) -> String,
     ) -> Result<Value> {
+        if self.operation == "mirror-unit" {
+            return self.mirror(attempt, wait, environment);
+        }
         let op = self.operation.as_str();
         let catalog = matches!(op, "get-catalog" | "get-catalog-base");
         let writing = matches!(op, "put-unit" | "put-catalog");
@@ -137,6 +149,79 @@ impl Batch {
             source: None,
         }
         .download(attempt, false, false)
+    }
+
+    fn mirror(
+        self,
+        attempt: &mut Attempt<'_>,
+        wait: impl FnMut(Duration),
+        environment: impl Fn(&str) -> String,
+    ) -> Result<Value> {
+        let source = self
+            .source
+            .as_deref()
+            .filter(|s| crate::policy::report_hex(s.as_bytes(), 40))
+            .ok_or("Invalid Report mirror source")?;
+        let Mirror {
+            units,
+            mut names,
+            path,
+            descriptor,
+        } = serde_json::from_value(self.entries)?;
+        let mut rows = Vec::with_capacity(units.len());
+        for unit in &units {
+            let members = unit["members"]
+                .as_array()
+                .ok_or("Missing Report unit members")?;
+            rows.push((serde_json::to_vec(members)?, unit.get("facts").is_some()));
+        }
+        // The plan uses a sorted tuple. Only the physical coverage check uses sets.
+        names.sort_unstable();
+        let requested = serde_json::to_vec(&names)?;
+        let Some(index) = super::unit_plan::mirror_slot(&rows, &requested) else {
+            return Ok(json!([]));
+        };
+        names.dedup();
+        let members: BTreeSet<String> = serde_json::from_value(descriptor["members"].clone())?;
+        if !crate::inspector_rows::equal_bytes(
+            &serde_json::to_vec(&names)?,
+            &serde_json::to_vec(&members)?,
+        ) {
+            return Ok(json!([]));
+        }
+        let expected = units[index]["fingerprint"]
+            .as_str()
+            .ok_or("Missing Report unit fingerprint")?;
+        let Some(fingerprint) = descriptor["fingerprint"].as_str() else {
+            return Ok(json!([]));
+        };
+        if !crate::inspector_rows::equal_bytes(expected.as_bytes(), fingerprint.as_bytes()) {
+            return Ok(json!([]));
+        }
+        let sha = descriptor
+            .get("sha256")
+            .ok_or("Missing Report archive digest")?;
+        let bytes = descriptor
+            .get("bytes")
+            .ok_or("Missing Report archive length")?;
+        let id = units[index]["id"]
+            .as_str()
+            .filter(|id| report_digest(id.as_bytes()))
+            .ok_or("Invalid Report mirror identity")?;
+        request::authorize("put-unit", false, &environment)?;
+        let batch = Batch {
+            operation: "put-unit".into(),
+            directory: self.directory,
+            entries: json!([{"id":id, "path":path, "source":source, "sha256":sha,
+                             "bytes":bytes, "verify_existing":true}]),
+            source: None,
+        };
+        let saved: BTreeSet<String> = serde_json::from_value(batch.upload(attempt, wait)?)?;
+        let confirmed = super::unit_plan::acknowledged(&saved, &[(index, id.to_owned())]);
+        if confirmed.is_empty() {
+            return Ok(json!([]));
+        }
+        Ok(json!(names))
     }
 
     fn download(self, attempt: &mut Attempt<'_>, strict: bool, catalog: bool) -> Result<Value> {
@@ -252,7 +337,7 @@ pub(crate) fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::service_tests::{environment, row, Service};
+    use super::super::service_tests::{environment, row, Service, SOURCE};
     use super::*;
 
     fn batch(dir: &Path, op: &str, entries: Value) -> Batch {
@@ -262,6 +347,250 @@ mod tests {
             entries,
             source: None,
         }
+    }
+
+    fn mirror(root: &Path) -> (Batch, Value) {
+        let upload = row(root, &"b".repeat(64), b"archive\x00\xff");
+        let fingerprint = "e".repeat(64);
+        let entries = json!({
+            "units": [{"id": upload["id"], "members": ["A", "B"], "fingerprint": fingerprint}],
+            "names": ["B", "A"],
+            "path": upload["path"],
+            "descriptor": {
+                "members": ["B", "A", "B"], "fingerprint": fingerprint,
+                "sha256": upload["sha256"], "bytes": upload["bytes"]
+            }
+        });
+        let mut request = batch(root, "mirror-unit", entries);
+        request.source = Some(SOURCE.into());
+        (request, upload)
+    }
+
+    #[test]
+    fn mirror_confirms_sorted_members_from_the_last_exact_unit_after_interruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let service = Service::default();
+        let (mut request, mut upload) = mirror(root);
+        upload["verify_existing"] = json!(true);
+        let selected = request.entries["units"][0].clone();
+        let mut earlier = selected.clone();
+        earlier["id"] = json!("a".repeat(64));
+        let mut reversed = earlier.clone();
+        reversed["members"] = json!(["B", "A"]);
+        request.entries["units"] = json!([earlier, selected, reversed]);
+        let mut calls = 0;
+        let result = request
+            .execute(
+                &mut |args, seconds| {
+                    calls += 1;
+                    assert_eq!(seconds, 180);
+                    assert_eq!(args[0], "put-unit");
+                    let rows: Value = serde_json::from_slice(&fs::read(&args[1])?)?;
+                    assert_eq!(rows, json!([upload]));
+                    request::dispatch(&service, args, environment)?;
+                    Ok(Outcome::Interrupted)
+                },
+                |_| panic!("A confirmed upload must not retry"),
+                environment,
+            )
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(result, json!(["A", "B"]));
+        let id = upload["id"].as_str().unwrap();
+        let hits = batch(root, "get-unit", json!([id]))
+            .execute(
+                &mut |args, _| {
+                    request::dispatch(&service, args, environment)?;
+                    Ok(Outcome::Complete)
+                },
+                |_| panic!(),
+                environment,
+            )
+            .unwrap();
+        assert_eq!(hits[id]["sha256"], upload["sha256"]);
+        let data = fs::read(root.join(format!("{id}.tar.gz"))).unwrap();
+        assert_eq!(data, b"archive\x00\xff");
+    }
+
+    #[test]
+    fn mirror_skips_incomplete_or_mismatched_groups_before_upload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (request, _) = mirror(tmp.path());
+        for (field, value) in [
+            ("/units", json!([])),
+            ("/names", json!(["A"])),
+            ("/names", json!(["A", "B", "A"])),
+            ("/units/0/members", json!(["B", "A"])),
+            ("/units/0/members", json!(["A", "B", "C"])),
+            ("/descriptor/members", json!(["A"])),
+            ("/descriptor/members", json!(["A", "B", "C"])),
+            ("/descriptor/fingerprint", json!("d".repeat(64))),
+        ] {
+            let mut candidate = batch(tmp.path(), "mirror-unit", request.entries.clone());
+            candidate.source = request.source.clone();
+            *candidate.entries.pointer_mut(field).unwrap() = value;
+            assert_skipped(candidate);
+        }
+        let mut missing = request;
+        missing.entries["descriptor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fingerprint");
+        assert_skipped(missing);
+    }
+
+    fn assert_skipped(request: Batch) {
+        let result = request
+            .execute(
+                &mut |_, _| panic!("Unmatched archive reached put-unit"),
+                |_| panic!(),
+                environment,
+            )
+            .unwrap();
+        assert_eq!(result, json!([]));
+    }
+
+    #[test]
+    fn mirror_never_falls_back_when_the_last_exact_unit_has_facts_or_a_new_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        for update in [
+            json!({"facts": null}),
+            json!({"facts": {}}),
+            json!({"fingerprint": "c".repeat(64)}),
+        ] {
+            let (mut request, _) = mirror(tmp.path());
+            let mut last = request.entries["units"][0].clone();
+            last["id"] = json!("a".repeat(64));
+            last.as_object_mut()
+                .unwrap()
+                .extend(update.as_object().unwrap().clone());
+            request.entries["units"].as_array_mut().unwrap().push(last);
+            assert_skipped(request);
+        }
+    }
+
+    #[test]
+    fn mirror_requires_fresh_confirmation_and_retries_a_lost_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        for recover in [false, true] {
+            let (request, mut upload) = mirror(tmp.path());
+            upload["verify_existing"] = json!(true);
+            let service = Service::default();
+            let mut calls = 0;
+            let mut delays = vec![];
+            let result = request
+                .execute(
+                    &mut |args, _| {
+                        calls += 1;
+                        assert_eq!(args[0], "put-unit");
+                        assert!(!Path::new(&args[2]).exists());
+                        let rows: Value = serde_json::from_slice(&fs::read(&args[1])?)?;
+                        assert_eq!(rows, json!([upload]));
+                        if recover {
+                            request::dispatch(&service, args, environment)?;
+                            if calls == 1 {
+                                fs::remove_file(&args[2])?;
+                                return Ok(Outcome::Timeout);
+                            }
+                        } else {
+                            fs::write(&args[2], b"[]")?;
+                        }
+                        Ok(Outcome::Complete)
+                    },
+                    |delay| delays.push(delay.as_secs()),
+                    environment,
+                )
+                .unwrap();
+            if recover {
+                assert_eq!(result, json!(["A", "B"]));
+                assert_eq!(delays, [1]);
+                assert_eq!(calls, 2);
+            } else {
+                assert_eq!(result, json!([]));
+                assert_eq!(delays, [1, 2]);
+                assert_eq!(calls, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_propagates_an_unrelated_upload_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (request, _) = mirror(tmp.path());
+        let error = request
+            .execute(
+                &mut |args, _| {
+                    fs::write(&args[2], json!(["a".repeat(64)]).to_string())?;
+                    Ok(Outcome::Complete)
+                },
+                |_| panic!("Invalid acknowledgements must stop retries"),
+                environment,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Unexpected Report cache write acknowledgement"
+        );
+    }
+
+    #[test]
+    fn mirror_reads_only_the_selected_fingerprint_and_requires_archive_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut request, _) = mirror(tmp.path());
+        request.entries["units"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"members":["C"]}));
+        let service = Service::default();
+        let result = request
+            .execute(
+                &mut |args, _| {
+                    request::dispatch(&service, args, environment)?;
+                    Ok(Outcome::Complete)
+                },
+                |_| panic!(),
+                environment,
+            )
+            .unwrap();
+        assert_eq!(result, json!(["A", "B"]));
+        for (pointer, field) in [
+            ("/units/0", "fingerprint"),
+            ("/descriptor", "bytes"),
+            ("/descriptor", "sha256"),
+        ] {
+            let (mut request, _) = mirror(tmp.path());
+            request
+                .entries
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            let error = request
+                .execute(&mut |_, _| panic!(), |_| panic!(), environment)
+                .unwrap_err();
+            assert!(error.to_string().starts_with("Missing Report"));
+        }
+    }
+
+    #[test]
+    fn mirror_requires_source_directory_and_publisher_authority() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut missing, _) = mirror(tmp.path());
+        missing.source = None;
+        assert!(missing
+            .execute(&mut |_, _| panic!(), |_| panic!(), environment)
+            .is_err());
+        let (protected, _) = mirror(tmp.path());
+        let invalid =
+            json!({"operation":"mirror-unit","source":SOURCE,"entries":protected.entries});
+        assert!(serde_json::from_value::<Batch>(invalid).is_err());
+        let denied = protected.execute(&mut |_, _| panic!(), |_| panic!(), |_| String::new());
+        assert!(denied
+            .unwrap_err()
+            .to_string()
+            .contains("protected report publisher"));
     }
 
     #[test]

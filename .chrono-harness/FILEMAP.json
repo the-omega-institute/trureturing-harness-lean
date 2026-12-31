@@ -1993,6 +1993,14 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/inspector_origin.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/batch.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/unit_plan.rs"
         }
       ],
       "verification": {
@@ -12246,6 +12254,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/batch.rs"
         }
       ],
       "verification": {

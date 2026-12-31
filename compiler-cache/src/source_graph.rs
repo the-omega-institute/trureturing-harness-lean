@@ -158,16 +158,7 @@ pub mod runtime {
         }
     }
 
-    pub(crate) fn clean_path(p: &Path) -> Result<()> {
-        if p.as_os_str().is_empty()
-            || !p.components().all(|c| matches!(c, Component::Normal(_)))
-            || p.to_str().is_none_or(|s| s.contains(['\r', '\n']))
-        {
-            return Err(format!("invalid source path {}", p.display()).into());
-        }
-        Ok(())
-    }
-
+    pub(crate) use crate::compiler_install::runtime::clean_path;
     fn lean_file(path: &Path) -> bool {
         path.extension().is_some_and(|v| v == "lean")
             && path.file_name().is_some_and(|v| v != "lakefile.lean")

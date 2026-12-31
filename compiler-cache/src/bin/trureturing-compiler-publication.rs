@@ -2,6 +2,8 @@
 
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+#[path = "../compiler_install.rs"]
+mod compiler_install;
 #[path = "../compiler_paths.rs"]
 mod compiler_paths;
 #[path = "../git_inventory.rs"]

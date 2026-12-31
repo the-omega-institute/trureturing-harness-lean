@@ -256,6 +256,25 @@ mod native {
             "traces": expected.iter().map(|(n,_)|paths(stage,n,".trace")).collect::<Vec<_>>(),
             "localTraces": local.iter().map(|n|paths(live,n,".trace")).collect::<Vec<_>>()
         });
+        let values = artifact_readings(reader, root, request, mask)?;
+        let hashes: Vec<_> = expected.iter().map(|(_, h)| h.as_bytes()).collect();
+        let readings: Vec<_> = values.iter().map(String::as_bytes).collect();
+        let bad = super::reconcile(&hashes, local.len(), &readings)
+            .ok_or("Lake artifact hash mismatch")?;
+        for (name, rejected) in local.into_iter().zip(bad) {
+            if rejected {
+                invalid.insert(name);
+            }
+        }
+        Ok(invalid)
+    }
+
+    pub(crate) fn artifact_readings(
+        reader: &mut Option<Reader>,
+        root: PathBuf,
+        request: Value,
+        mask: Option<&InstallMask>,
+    ) -> Result<Vec<String>> {
         // A failed exchange discards the stream. The next archive starts fresh.
         let mut stream = match reader.take() {
             Some(stream) if stream.root == root => stream,
@@ -267,16 +286,7 @@ mod native {
             }
         })?;
         *reader = Some(stream);
-        let hashes: Vec<_> = expected.iter().map(|(_, h)| h.as_bytes()).collect();
-        let readings: Vec<_> = values.iter().map(String::as_bytes).collect();
-        let bad = super::reconcile(&hashes, local.len(), &readings)
-            .ok_or("Lake artifact hash mismatch")?;
-        for (name, rejected) in local.into_iter().zip(bad) {
-            if rejected {
-                invalid.insert(name);
-            }
-        }
-        Ok(invalid)
+        Ok(values)
     }
 
     // A plain JSON Value would discard repeated keys, including keys in nested diagnostics.

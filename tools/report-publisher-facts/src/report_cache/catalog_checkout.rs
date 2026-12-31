@@ -35,6 +35,8 @@ struct Compiler<M, E> {
 #[derive(Deserialize)]
 pub(crate) struct Source {
     pub(crate) source: String,
+    #[serde(flatten)]
+    pub(crate) layout: serde_json::Map<String, Value>,
 }
 
 pub(crate) type Sources = BTreeMap<String, Source>;
@@ -44,6 +46,37 @@ pub(crate) struct Projection {
     pub(crate) targets: BTreeMap<String, serde_json::Map<String, Value>>,
     pub(crate) reported: BTreeMap<String, String>,
     pub(crate) utilities: BTreeMap<String, Value>,
+    // Derived from this checkout only. Never accept file bindings from the wire.
+    #[serde(skip)]
+    files: BTreeMap<PathBuf, Option<[u8; 32]>>,
+}
+
+fn digest(root: &Path, path: &Path) -> Result<Option<[u8; 32]>> {
+    use sha2::{Digest, Sha256};
+    crate::compiler_install::runtime::clean_path(path)?;
+    let file = root.join(path);
+    if !file.try_exists()? && !file.is_symlink() {
+        return Ok(None);
+    }
+    if !file.is_file() || file.canonicalize()? != file {
+        return Err(format!("unsafe compiler input {}", path.display()).into());
+    }
+    let mut hash = Sha256::new();
+    io::copy(&mut fs::File::open(file)?, &mut hash)?;
+    Ok(Some(hash.finalize().into()))
+}
+
+impl Projection {
+    pub(crate) fn recheck(&self, root: &Path) -> Result<()> {
+        for (path, prior) in &self.files {
+            if *prior != digest(root, path)? {
+                return Err(
+                    format!("compiler input differs from checkout: {}", path.display()).into(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 enum Scope<'a> {
@@ -131,16 +164,80 @@ pub(super) fn assigned(root: &Path, names: &[String]) -> Result<Assignment> {
     })
 }
 
+// Git excludes the hosted Inspector sources and package configuration.
+// Record both missing and present configuration before the planner reads it.
+fn bindings(root: &Path, manifest: &str) -> Result<BTreeMap<PathBuf, Option<[u8; 32]>>> {
+    let pin = Path::new("Meta/tools-release.json");
+    let mut paths = BTreeSet::from([
+        pin.to_owned(),
+        PathBuf::from("lean-toolchain"),
+        PathBuf::from("lake-manifest.json"),
+        PathBuf::from(".config/mise/conf.d/reg-interface.toml"),
+    ]);
+    if root.join(pin).is_file() {
+        let value: Value = serde_json::from_reader(fs::File::open(root.join(pin))?)?;
+        let sha = value["sha256"]
+            .as_str()
+            .filter(|s| crate::publication_policy::lowercase_hex(s.as_bytes(), 64))
+            .ok_or("invalid tools release digest")?;
+        let path = PathBuf::from(format!("build/tools-releases/{sha}.tar.gz"));
+        paths.insert(path);
+    }
+    for dir in [
+        "tools/lean-inspector",
+        "tools/lean-inspector-interface",
+        "tools/lean-inspector-reg",
+    ] {
+        for name in ["lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+            paths.insert(Path::new(dir).join(name));
+        }
+        for name in manifest
+            .lines()
+            .map(Path::new)
+            .filter(|p| p.starts_with(dir) && p.extension().is_some_and(|ext| ext == "lean"))
+        {
+            paths.insert(name.to_owned());
+        }
+    }
+    paths
+        .into_iter()
+        .map(|path| Ok((path.clone(), digest(root, &path)?)))
+        .collect()
+}
+
 pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
     let (reader, manifest) = installed()?;
-    let (sources, projection, _) = query::<_, _, IgnoredAny>(
+    let listed = fs::read_to_string(&manifest)?;
+    let files = bindings(root, &listed)?;
+    let (sources, mut projection, _) = query::<Sources, Projection, IgnoredAny>(
         reader.as_deref(),
         root,
         &manifest,
         Scope::Full,
         Command::output,
     )?;
-    Ok((sources.ok_or("missing checkout modules")?, projection))
+    let sources = sources.ok_or("missing checkout modules")?;
+    if fs::read_to_string(&manifest)? != listed {
+        return Err("Inspector input list changed during checkout".into());
+    }
+    projection.files = files;
+    projection.recheck(root)?;
+    // Keep the planner's additional bound interface sources for every install.
+    for source in sources.values() {
+        let path = Path::new(&source.source);
+        if path.starts_with("tools/lean-inspector")
+            || source
+                .layout
+                .get("package")
+                .is_some_and(|p| p == "leanInspectorInterface")
+        {
+            if !projection.files.contains_key(path) {
+                let hash = digest(root, path)?.ok_or("missing bound Inspector source")?;
+                projection.files.insert(path.to_owned(), Some(hash));
+            }
+        }
+    }
+    Ok((sources, projection))
 }
 
 fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
@@ -238,6 +335,26 @@ mod tests {
             stdout: body.as_bytes().to_vec(),
             stderr: b"reader diagnostic".to_vec(),
         }
+    }
+
+    #[test]
+    fn inspector_files_and_absent_configurations_are_bound_before_lookup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let name = "tools/lean-inspector/F.lean";
+        let source = root.join(name);
+        fs::create_dir_all(source.parent().unwrap())?;
+        fs::write(&source, "old")?;
+        let mut projection: Projection = serde_json::from_str(REPORT)?;
+        projection.files = bindings(&root, name)?;
+        projection.recheck(&root)?;
+        fs::write(&source, "new")?;
+        assert!(projection.recheck(&root).is_err());
+        fs::write(&source, "old")?;
+        projection.recheck(&root)?;
+        fs::write(root.join("tools/lean-inspector/lakefile.lean"), "changed")?;
+        assert!(projection.recheck(&root).is_err());
+        Ok(())
     }
 
     #[test]

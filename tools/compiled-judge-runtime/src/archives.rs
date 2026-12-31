@@ -318,7 +318,7 @@ fn paired_shard(members: &[(bool, bool)]) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-const REPAIR_PREFIX: &'static str = "published compiler prerequisite unavailable: ";
+pub(crate) const REPAIR_PREFIX: &'static str = "published compiler prerequisite unavailable: ";
 
 // The final lane queries the compiler index only for this exact diagnostic.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures ({
@@ -1335,15 +1335,7 @@ mod native {
     }
 
     pub(crate) fn publication(request: Value) -> Result<Value, Box<dyn Error>> {
-        type Request = (
-            std::path::PathBuf,
-            String,
-            String,
-            String,
-            Option<(usize, usize)>,
-        );
-        let (root, source, revision, release, lane): Request = serde_json::from_value(request)?;
-        let git = |args: &[&str]| -> io::Result<Vec<u8>> {
+        publication_with(request, |root, args| {
             let output = std::process::Command::new("git")
                 .current_dir(&root)
                 .args(args)
@@ -1352,22 +1344,39 @@ mod native {
                 return Err(io::Error::other("cannot inspect report checkout"));
             }
             Ok(output.stdout)
-        };
-        let head = git(&["rev-parse", "--verify", "HEAD"])?;
-        let dirty = git(&[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--",
-            "*.lean",
-            "lean-toolchain",
-            "*lake-manifest.json",
-            "*lakefile.toml",
-            "Meta/tools-release.json",
-            "lean-report-inputs.json",
-            "src/D5Checks/*.py",
-            "src/OmegaChecks/*.py",
-        ])?;
+        })
+    }
+
+    pub(crate) fn publication_with(
+        request: Value,
+        git: impl Fn(&std::path::Path, &[&str]) -> io::Result<Vec<u8>>,
+    ) -> Result<Value, Box<dyn Error>> {
+        type Request = (
+            std::path::PathBuf,
+            String,
+            String,
+            String,
+            Option<(usize, usize)>,
+        );
+        let (root, source, revision, release, lane): Request = serde_json::from_value(request)?;
+        let head = git(&root, &["rev-parse", "--verify", "HEAD"])?;
+        let dirty = git(
+            &root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--",
+                "*.lean",
+                "lean-toolchain",
+                "*lake-manifest.json",
+                "*lakefile.toml",
+                "Meta/tools-release.json",
+                "lean-report-inputs.json",
+                "src/D5Checks/*.py",
+                "src/OmegaChecks/*.py",
+            ],
+        )?;
         let manifest: Value =
             serde_json::from_reader(File::open(root.join("lake-manifest.json"))?)?;
         let mut packages = manifest["packages"]

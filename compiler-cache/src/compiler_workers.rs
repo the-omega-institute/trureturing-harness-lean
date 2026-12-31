@@ -30,37 +30,13 @@ fn environment_matches(
     same_partitions && equal_bytes(toolchain, local) && equal_bytes(elan, active)
 }
 
-// A staged selection can reach backend verification only after both fresh
-// observations succeed. Archive inspection precedes the first observation.
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires before.requires(()), stage.requires(()), after.requires(()),
-    ensures match result {
-        Ok(value) => before.ensures((), Ok(())) && stage.ensures((), Ok(value))
-            && after.ensures((), Ok(())),
-        Err(e) => before.ensures((), Err(e)) ||
-            (before.ensures((), Ok(())) && (stage.ensures((), Err(e)) ||
-                ((exists|v: T| #[trigger] stage.ensures((), Ok(v))) && after.ensures((), Err(e))))),
-    },
-))]
-fn checked_stage<T, E>(
-    before: impl FnOnce() -> Result<(), E>,
-    stage: impl FnOnce() -> Result<T, E>,
-    after: impl FnOnce() -> Result<(), E>,
-) -> Result<T, E> {
-    before()?;
-    let value = stage()?;
-    after()?;
-    Ok(value)
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
+    use crate::compiler_install::runtime::Module;
     use crate::compiler_keys::runtime::current_environment;
-    use crate::source_graph::runtime::{
-        INSPECTOR, REG, clean_path, digest, installed, interface_config,
-    };
-    use serde::{Deserialize, Serialize};
+    use crate::source_graph::runtime::{INSPECTOR, REG, digest, installed, interface_config};
+    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -69,34 +45,7 @@ pub(crate) mod runtime {
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    // Struct field order is the seven-element tuple in deployed compiler plans.
-    #[derive(Serialize, Deserialize)]
-    struct Module {
-        package: String,
-        source: PathBuf,
-        build: PathBuf,
-        extra_builds: Vec<PathBuf>,
-        conditional_backends: bool,
-        shared_builds: Vec<PathBuf>,
-        plugin_input: bool,
-    }
-
     impl Module {
-        fn check(&self) -> Result<()> {
-            clean_path(&self.source)?;
-            for build in std::iter::once(&self.build)
-                .chain(&self.extra_builds)
-                .chain(&self.shared_builds)
-            {
-                if build != Path::new(".") {
-                    clean_path(build)?;
-                }
-            }
-            if self.package.is_empty() {
-                return Err("missing compiler package".into());
-            }
-            Ok(())
-        }
         fn tuple(&self) -> Value {
             json!([
                 self.package,
@@ -278,41 +227,8 @@ pub(crate) mod runtime {
             &self.modules
         }
 
-        pub(crate) fn stage<T>(&self, select: impl FnOnce(&Value) -> Result<T>) -> Result<T> {
-            super::checked_stage(
-                || self.inputs.check(),
-                || select(&self.modules),
-                || self.inputs.check(),
-            )
-        }
-    }
-
-    #[test]
-    fn failed_observations_and_staging_preserve_the_first_error() {
-        use std::cell::RefCell;
-        for fail in [Some("before"), Some("stage"), Some("after"), None] {
-            let calls = RefCell::new(Vec::new());
-            let step = |label| {
-                calls.borrow_mut().push(label);
-                if Some(label) == fail {
-                    Err(label)
-                } else {
-                    Ok(())
-                }
-            };
-            let result = checked_stage(
-                || step("before"),
-                || step("stage").map(|()| 42),
-                || step("after"),
-            );
-            assert_eq!(result, fail.map_or(Ok(42), Err));
-            let expected = ["before", "stage", "after"];
-            let count = match fail {
-                Some("before") => 1,
-                Some("stage") => 2,
-                _ => 3,
-            };
-            assert_eq!(calls.into_inner(), &expected[..count]);
+        pub(crate) fn recheck(&self) -> Result<()> {
+            self.inputs.check()
         }
     }
 }

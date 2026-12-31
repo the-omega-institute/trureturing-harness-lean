@@ -603,7 +603,7 @@ mod native {
     // projection participates in the equality test, across *all* lanes.
     fn checked_modules(
         start: &Start,
-        (mut sources, projection): (Sources, Projection),
+        (sources, projection): &(Sources, Projection),
     ) -> Result<Modules> {
         let planned = start.plan["targets"]
             .as_object()
@@ -612,6 +612,7 @@ mod native {
             targets,
             reported,
             utilities,
+            ..
         } = projection;
         let rows: Vec<_> = targets
             .iter()
@@ -645,7 +646,7 @@ mod native {
                 .get("key")
                 .and_then(Value::as_str)
                 .ok_or("missing Report key")?;
-            let source = sources.remove(name).ok_or("missing Report module")?.source;
+            let source = &sources.get(name).ok_or("missing Report module")?.source;
             let path = reported.get(name).ok_or("unregistered Report module")?;
             let group = planned[name]["shard"]
                 .as_str()
@@ -654,7 +655,7 @@ mod native {
                 continue;
             }
             let utility = utilities.get(path).cloned().unwrap_or(Value::Null);
-            bindings.insert(name.clone(), (key.to_owned(), source, utility));
+            bindings.insert(name.clone(), (key.to_owned(), source.clone(), utility));
         }
         Ok(bindings)
     }
@@ -855,14 +856,13 @@ mod native {
     impl Base {
         fn paired(
             plan: Plan,
-            (current, history): (CompilerIndex, Origin<Value>),
+            (current, history): (&CompilerIndex, Origin<Value>),
             remote: &mut impl Publications,
         ) -> Result<Self> {
             match history {
                 Origin::Current(index) => return Ok(Self::Combined(index)),
                 Origin::Empty => return Ok(Self::Empty),
                 Origin::Previous(version) => {
-                    drop(current);
                     let historical = remote.index(&version, true).and_then(|index| {
                         if index.get("kind").is_some()
                             || index["schema"] != "lean-module-shards-v1"
@@ -887,14 +887,9 @@ mod native {
             let version = plan
                 .base_version
                 .ok_or("missing independent Report version")?;
-            // Drop the current compiler's full index before opening
-            // the Report index. Only an exact same-source base can use it.
-            let current = if version == format!("{}-report", plan.compiler_version) {
-                Some(current)
-            } else {
-                drop(current);
-                None
-            };
+            // Only an exact same-source base can use the current compiler.
+            let current =
+                (version == format!("{}-report", plan.compiler_version)).then_some(current);
             let mut report = remote.index(&version, false)?;
             let field = |name: &str| report[name].as_str().ok_or("missing base Report identity");
             let paired = field("compiler_version")?;
@@ -915,10 +910,14 @@ mod native {
             {
                 return Err("invalid base Report identity".into());
             }
+            let other;
             let compiler = match current {
                 Some(index) if index.version == paired => index,
                 Some(_) => return Err("invalid base compiler version".into()),
-                None => serde_json::from_value(remote.index(paired, true)?)?,
+                None => {
+                    other = serde_json::from_value(remote.index(paired, true)?)?;
+                    &other
+                }
             };
             let mut saved = Groups::new();
             for (name, row) in report["targets"]
@@ -1239,10 +1238,249 @@ mod native {
         super::finish_prefix(prefix, result, cancelled)
     }
 
+    // The installer masks signals until local rollback and cleanup finish.
+    // Let Git receive signals normally and reap it on parent-only cancellation.
+    fn checkout_git(
+        root: &Path,
+        args: &[&str],
+        mask: &report_shard::InstallMask,
+    ) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        mask.check()?;
+        let mut stdout = tempfile::tempfile()?;
+        let mut cmd = Command::new("git");
+        cmd.current_dir(root)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?);
+        mask.restore_in_child(&mut cmd);
+        let child = crate::child::Managed(cmd.spawn()?);
+        let status = child.wait_checked(Instant::now() + Duration::from_secs(360 * 60), || {
+            mask.check()
+        })?;
+        if !status.is_some_and(|s| s.success()) {
+            return Err(io::Error::other("cannot inspect report checkout"));
+        }
+        stdout.rewind()?;
+        let mut data = Vec::new();
+        stdout.read_to_end(&mut data)?;
+        Ok(data)
+    }
+
+    // The current compiler is paired before the first checkpoint lookup.
+    // It stays distinct from the optional older Report or combined base.
+    struct Prerequisites {
+        index: CompilerIndex,
+        sources: Sources,
+        projection: Projection,
+        identity: Value,
+        imports: crate::report_cache::lane_restore::Imports,
+        ambiguous: Names,
+        installed: Names,
+    }
+
+    impl Prerequisites {
+        fn new(
+            index: CompilerIndex,
+            (sources, projection): (Sources, Projection),
+            identity: Value,
+            imports: crate::report_cache::lane_restore::Imports,
+        ) -> Self {
+            let mut seen = BTreeSet::new();
+            let mut ambiguous = Names::new();
+            for member in index.shards.values().flat_map(|s| &s.members) {
+                if !seen.insert(member) {
+                    ambiguous.insert(member.clone());
+                }
+            }
+            Self {
+                index,
+                sources,
+                projection,
+                identity,
+                imports,
+                ambiguous,
+                installed: Names::new(),
+            }
+        }
+
+        fn groups(&self, scope: &[String]) -> Vec<(String, Vec<String>)> {
+            let rows = super::positions(scope, &self.installed, false)
+                .into_iter()
+                .map(|i| {
+                    let name = &scope[i];
+                    let row = &self.projection.targets[name];
+                    // Only absence permits fallback. An explicit null cannot match a key.
+                    let local = row
+                        .get("compiler_input")
+                        .or_else(|| row.get("key"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let published = self.index.targets.get(name).and_then(|target| {
+                        let key = target
+                            .compiler_input
+                            .as_ref()
+                            .map_or(Some(&target.key), Option::as_ref)?;
+                        Some((key.clone(), target.shard.clone(), true))
+                    });
+                    (name.clone(), (local, published))
+                })
+                .collect();
+            crate::archives::final_groups(rows, true)
+        }
+
+        fn restore(
+            &mut self,
+            root: &Path,
+            names: &[String],
+            reports: &Names,
+            remote: &mut impl Publications,
+            reader: &mut Option<report_trace::Reader>,
+        ) -> Result<()> {
+            let missing: Vec<_> = super::positions(names, reports, false)
+                .into_iter()
+                .map(|i| names[i].clone())
+                .collect();
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let scope = self.imports.scope(&self.projection, &missing)?;
+            for (owner, members) in self.groups(&scope) {
+                // Never prefetch compiler shards or retry a conflict by unlinking.
+                // A later group may need other members of this very same shard.
+                let installed = self.install(root, &owner, members, remote, reader)?;
+                self.installed.extend(installed);
+            }
+            if let Some(&i) = super::positions(&scope, &self.installed, false).first() {
+                return Err(format!("{}{}", crate::archives::REPAIR_PREFIX, scope[i]).into());
+            }
+            Ok(())
+        }
+
+        fn install(
+            &self,
+            root: &Path,
+            owner: &str,
+            members: Vec<String>,
+            remote: &mut impl Publications,
+            reader: &mut Option<report_trace::Reader>,
+        ) -> Result<Names> {
+            use crate::compiler_install::runtime::{check_space, field, RestoreRequest, Shard};
+            let shard = self
+                .index
+                .shards
+                .get(owner)
+                .ok_or("missing compiler archive owner")?;
+            let row = serde_json::to_value(shard)?;
+            let indexed: BTreeSet<_> = shard.members.iter().collect();
+            if indexed.len() != shard.members.len()
+                || !members
+                    .iter()
+                    .all(|n| indexed.contains(n) && !self.ambiguous.contains(n))
+                || match &self.index.kind {
+                    Some(kind) => row["artifact_kind"] != *kind,
+                    None => row.get("artifact_kind").is_some_and(|v| !v.is_null()),
+                }
+            {
+                return Err("shard content differs from publication index".into());
+            }
+            let size = row["bytes"].as_u64().ok_or("missing archive size")?;
+            let lake = root.join(".lake");
+            let dest = lake.join("build");
+            if lake.is_symlink() {
+                return Err("unsafe restore destination".into());
+            }
+            fs::create_dir_all(&lake)?;
+            check_space(&lake, size)?;
+            let file = tempfile::tempfile_in(&lake)?;
+            remote.shard(
+                true,
+                field(&row, "version")?,
+                field(&row, "asset")?,
+                &shard.key,
+                field(&row, "sha256")?,
+                size,
+                &file,
+            )?;
+            private_file(&file, size)?;
+            let mut modules = serde_json::Map::new();
+            for name in &members {
+                let source = self
+                    .sources
+                    .get(name)
+                    .ok_or("missing compiler worker module")?;
+                let mut fields = source.layout.clone();
+                fields.insert("source".into(), json!(source.source));
+                let module: crate::compiler_install::runtime::Module =
+                    serde_json::from_value(Value::Object(fields))?;
+                module.check()?;
+                modules.insert(name.clone(), json!(module));
+            }
+            let request = RestoreRequest {
+                members,
+                candidates: false,
+                lake_seeds: Names::new(),
+            };
+            let mask = report_shard::InstallMask::block()?;
+            let scratch = tempfile::tempdir_in(&lake)?;
+            let result = Shard {
+                row: &row,
+                modules: &Value::Object(modules),
+                request: &request,
+                dest: &dest,
+                scratch: scratch.path(),
+            }
+            .install(
+                file,
+                |name| (self.index.targets[name].shard == owner, false),
+                || self.projection.recheck(root),
+                |files, traces| {
+                    report_trace::artifact_readings(
+                        reader,
+                        root.to_owned(),
+                        json!({"files":files,"localTraces":traces,"traces":[]}),
+                        Some(&mask),
+                    )
+                },
+                || {
+                    crate::archives::publication_with(
+                        json!([
+                            root,
+                            self.identity[0],
+                            self.identity[1],
+                            self.identity[2],
+                            null
+                        ]),
+                        |dir, args| checkout_git(dir, args, &mask),
+                    )?;
+                    Ok(())
+                },
+                || mask.check(),
+            );
+            drop(scratch);
+            if let Err(error) = mask.check() {
+                if let Some(mut stream) = reader.take() {
+                    stream.stop()
+                }
+                return Err(error.into());
+            }
+            let installed = result?;
+            if installed.skipped
+                || installed.restored.len() + installed.conflicts.len() != request.members.len()
+            {
+                return Err("incomplete compiler installation result".into());
+            }
+            Ok(installed.restored)
+        }
+    }
+
     struct Lane<R> {
         remote: R,
         base: Base,
         queue: Queue,
+        compiler: Prerequisites,
     }
 
     impl<R: Publications + Checkpoints> Lane<R> {
@@ -1266,16 +1504,20 @@ mod native {
             {
                 return Err("invalid source-only Report plan or lane".into());
             }
-            let bindings = checked_modules(&start, read(&start)?)?;
+            let checkout = read(&start)?;
+            let bindings = checked_modules(&start, &checkout)?;
+            let imports = crate::report_cache::lane_restore::Imports::new(&checkout.1)?;
+            let identity = json!([value["source"], value["mathlib"], value["mathlib_version"]]);
             let mut remote = connect()?;
             let current = plan.current(&mut remote)?;
             let work = Work::bind(start, &plan, &current.0, bindings)?;
-            let base = Base::paired(plan, current, &mut remote)?;
+            let base = Base::paired(plan, (&current.0, current.1), &mut remote)?;
             let queue = work.pending(&mut remote)?;
             Ok(Self {
                 remote,
                 base,
                 queue,
+                compiler: Prerequisites::new(current.0, checkout, identity, imports),
             })
         }
 
@@ -1296,6 +1538,9 @@ mod native {
                 &mut self.remote,
                 reader,
             )?;
+            let names: Vec<_> = modules.keys().cloned().collect();
+            self.compiler
+                .restore(root, &names, &result, &mut self.remote, reader)?;
             self.queue.pop_front();
             Ok(result)
         }
@@ -1587,7 +1832,7 @@ mod native {
         impl Base {
             fn open(plan: Plan, remote: &mut impl Publications) -> Result<Self> {
                 let current = plan.current(remote)?;
-                Self::paired(plan, current, remote)
+                Self::paired(plan, (&current.0, current.1), remote)
             }
         }
 
@@ -1858,14 +2103,128 @@ mod native {
             }
             let (mut start, _) = assigned();
             start.plan["lanes"] = json!([["Z"], ["Y"]]);
-            let bindings = checked_modules(&start, observed(&start).unwrap()).unwrap();
+            let bindings = checked_modules(&start, &observed(&start).unwrap()).unwrap();
             assert_eq!(bindings.keys().collect::<Vec<_>>(), ["A"]);
+        }
+
+        // Exercise the base protocol independently of the compiler service.
+        // These checkout rows declare no compiler inputs.
+        fn base_only() -> (Start, Source) {
+            let (mut start, remote) = assigned();
+            for name in ["A", "B"] {
+                start.plan["targets"][name]["report_inputs"] = json!([]);
+            }
+            (start, remote)
+        }
+
+        fn base_checkout(start: &Start) -> Result<(Sources, Projection)> {
+            let (sources, mut projection) = observed(start)?;
+            for name in ["A", "B"] {
+                projection
+                    .targets
+                    .get_mut(name)
+                    .unwrap()
+                    .insert("report_inputs".into(), json!([]));
+            }
+            Ok((sources, projection))
+        }
+
+        #[test]
+        fn malformed_support_rows_fail_before_the_first_publication_read() {
+            let (start, _) = assigned();
+            let opened = Lane::<Source>::open(
+                start,
+                |start| {
+                    let (sources, mut projection) = observed(start)?;
+                    projection.targets.get_mut("Other").unwrap().remove("deps");
+                    Ok((sources, projection))
+                },
+                || panic!("unexpected index lookup"),
+            );
+            assert_eq!(
+                opened.err().unwrap().to_string(),
+                "missing compiler imports"
+            );
+        }
+
+        #[test]
+        fn unresolved_input_keeps_the_group_and_sends_no_reply() -> Result<()> {
+            let (start, remote) = assigned();
+            let root = tempfile::tempdir()?;
+            let mut lane = Lane::open(start, observed, || Ok(remote))?;
+            let previous = lane.remote.calls.clone();
+            let result = lane.selected(root.path(), Selected { shard: "Z".into() }, &mut None);
+            assert_eq!(result.unwrap_err().to_string(), "unknown Report input");
+            assert_eq!(lane.queue.front().unwrap().0, "Z");
+            assert_eq!(lane.remote.calls, previous);
+            assert!(lane.compiler.installed.is_empty());
+            assert!(!root.path().join(".lake").exists());
+            Ok(())
+        }
+
+        #[test]
+        fn compiler_scope_uses_report_misses_and_only_confirmed_installs() -> Result<()> {
+            let (start, remote) = assigned();
+            let root = tempfile::tempdir()?;
+            let mut lane = Lane::open(
+                start,
+                |start| {
+                    let (sources, mut projection) = observed(start)?;
+                    projection.targets.insert(
+                        "Support".into(),
+                        serde_json::from_value(json!({"key":"shared","deps":["Other","A"]}))?,
+                    );
+                    Ok((sources, projection))
+                },
+                || Ok(remote),
+            )?;
+            let c = &mut lane.compiler;
+            let names = vec!["A".to_owned(), "B".to_owned()];
+            let all = names.iter().cloned().collect();
+            c.restore(root.path(), &names, &all, &mut lane.remote, &mut None)?;
+            assert!(c.installed.is_empty());
+            c.installed.insert("A".into());
+            // B's Report hit cannot satisfy A's imports. The cycle closes at A.
+            let hit = Names::from(["B".into()]);
+            for name in ["Other", "Support"] {
+                let err = c
+                    .restore(root.path(), &names, &hit, &mut lane.remote, &mut None)
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("published compiler prerequisite unavailable: {name}")
+                );
+                c.installed.insert(name.to_owned());
+            }
+            c.restore(root.path(), &names, &hit, &mut lane.remote, &mut None)?;
+            assert!(c.groups(&names) == vec![("Y".into(), vec!["B".into()])]);
+            let row = c.projection.targets.get_mut("B").unwrap();
+            row.insert("key".into(), json!("input"));
+            row.remove("compiler_input");
+            assert_eq!(c.groups(&names).len(), 1);
+            for value in [json!(null), json!("old"), json!("")] {
+                c.projection
+                    .targets
+                    .get_mut("B")
+                    .unwrap()
+                    .insert("compiler_input".into(), value);
+                assert!(c.groups(&names).is_empty());
+            }
+            c.projection
+                .targets
+                .get_mut("B")
+                .unwrap()
+                .remove("compiler_input");
+            c.index.targets.get_mut("B").unwrap().compiler_input = Some(None);
+            assert!(c.groups(&names).is_empty());
+            assert!(!root.path().join(".lake").exists());
+            Ok(())
         }
 
         #[test]
         fn only_the_next_group_with_its_checkout_bindings_can_advance_a_lane() {
-            let (start, remote) = assigned();
-            let mut active = Lane::open(start, observed, || Ok(remote)).unwrap();
+            let (start, remote) = base_only();
+            let mut active = Lane::open(start, base_checkout, || Ok(remote)).unwrap();
             assert_eq!(active.queue.len(), 2);
             assert_eq!(
                 active.queue[0].1["A"],
@@ -1899,21 +2258,21 @@ mod native {
         #[test]
         fn lane_stream_distinguishes_completed_groups_from_empty_restores() {
             let dir = tempfile::tempdir().unwrap();
-            let (start, _) = assigned();
+            let (start, _) = base_only();
             let request = json!({"lane":0,"plan":start.plan});
             let z = json!({"shard":"Z"});
             let y = json!({"shard":"Y"});
             let forged = json!({"shard":"Z","modules":{"A":["d".repeat(64),"wrong.lean",null]}});
             let local = json!({"archive":"unused","descriptor":start.plan["shards"]["Z"],"mathlib":"math","keys":{},"modules":{}});
             let check = |input: String, ok: bool, replies: &[Value]| {
-                let (_, remote) = assigned();
+                let (_, remote) = base_only();
                 let mut output = Vec::new();
                 let result = serve(
                     dir.path(),
                     true,
                     input.as_bytes(),
                     &mut output,
-                    |_, start| observed(start),
+                    |_, start| base_checkout(start),
                     || Ok(remote),
                 );
                 assert_eq!(result.is_ok(), ok, "{result:?}");
@@ -2051,7 +2410,7 @@ mod native {
                 "pinned",
                 "truncated",
             ] {
-                let (mut start, mut remote) = assigned();
+                let (mut start, mut remote) = base_only();
                 let current = start.plan["compiler_version"].as_str().unwrap().to_owned();
                 let mut expected = vec![current];
                 if case != "absent" {
@@ -2086,7 +2445,7 @@ mod native {
                 if !matches!(case, "absent" | "current") {
                     expected.push(previous.clone());
                 }
-                let mut lane = Lane::open(start, observed, || Ok(remote))?;
+                let mut lane = Lane::open(start, base_checkout, || Ok(remote))?;
                 assert_eq!(
                     matches!(lane.base, Base::Combined(_)),
                     matches!(case, "earlier" | "current")

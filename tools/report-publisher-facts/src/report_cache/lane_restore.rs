@@ -127,7 +127,7 @@ fn extend<K: Copy>(s: &mut Vec<K>, deps: &[K]) {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::prepare;
+pub(crate) use native::{prepare, Imports};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -204,6 +204,60 @@ mod native {
             );
         }
         Ok(graph)
+    }
+
+    // Intern in module order once per full checkout. The sentinel for a
+    // missing import is outside the graph, so an unrelated gap stays lazy.
+    pub(crate) struct Imports {
+        names: Vec<String>,
+        graph: BTreeMap<usize, Vec<usize>>,
+    }
+
+    impl Imports {
+        pub(crate) fn new(projection: &Projection) -> Result<Self> {
+            let deps = dependencies(projection)?;
+            let ids: BTreeMap<_, _> = deps
+                .keys()
+                .copied()
+                .enumerate()
+                .map(|(i, name)| (name, i))
+                .collect();
+            let graph = deps
+                .into_values()
+                .enumerate()
+                .map(|(i, edges)| {
+                    (
+                        i,
+                        edges
+                            .into_iter()
+                            .map(|n| ids.get(n).copied().unwrap_or(ids.len()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            Ok(Self {
+                names: projection.targets.keys().cloned().collect(),
+                graph,
+            })
+        }
+
+        pub(crate) fn scope(
+            &self,
+            projection: &Projection,
+            missing: &[String],
+        ) -> Result<Vec<String>> {
+            let roots = direct_inputs(missing.iter().map(String::as_str), projection)?;
+            let ids = roots
+                .into_iter()
+                .map(|name| {
+                    self.names
+                        .binary_search_by(|n| n.as_str().cmp(name))
+                        .unwrap_or(self.names.len())
+                })
+                .collect();
+            let scope = closure(&self.graph, ids).ok_or("unknown Report input")?;
+            Ok(scope.into_iter().map(|i| self.names[i].clone()).collect())
+        }
     }
 
     // #631 has already asked Lean for the external imports of each module.

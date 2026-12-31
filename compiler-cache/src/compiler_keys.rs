@@ -70,10 +70,25 @@ fn restore_target(wanted: bool, supporting: bool) -> bool {
     wanted || supporting
 }
 
+// Assigned Report lanes prepare Archive imports from this exact key graph.
+#[cfg_attr(verus_keep_ghost, verus_spec(fields => ensures
+    fields@[0] == ("modules", modules),
+    fields@[1] == ("targets", targets),
+    fields@[2] == ("external", external),
+))]
+fn checkout_fields<T>(modules: T, targets: T, external: T) -> [(&'static str, T); 3] {
+    [
+        ("modules", modules),
+        ("targets", targets),
+        ("external", external),
+    ]
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::module_settings::{project, rows};
+    use crate::source_host::runtime as host;
     use crate::staged_compiler::runtime::fingerprint;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -87,7 +102,6 @@ pub mod runtime {
         process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    const OMEGA: &str = "the-omega-institute/omegamath";
 
     struct Package {
         config: Value,
@@ -96,39 +110,37 @@ pub mod runtime {
         complete: String,
     }
 
-    fn upstream(url: &str) -> bool {
-        url.strip_suffix(".git").unwrap_or(url)
-            == "https://github.com/the-omega-institute/omegamath"
-    }
-
-    fn certified(packages: &[Value], requirements: &[Value]) -> Result<bool> {
+    fn certified(
+        owner: &str,
+        packages: &[Value],
+        requirements: &[Value],
+        isolation: &std::cell::OnceCell<Option<String>>,
+    ) -> Result<bool> {
         let Some(omega) = packages.iter().find(|p| p["name"] == "omegamath") else {
             return Ok(false);
         };
-        let file = Path::new("Meta/omegamath-release.json");
-        if omega["type"] != "git"
-            || !omega["url"].as_str().is_some_and(upstream)
-            || !matches!(&omega["subDir"], Value::Null) && omega["subDir"] != ""
-            || !omega["rev"].as_str().is_some_and(|s| !s.is_empty())
-            || !file.is_file()
-            || !Path::new("src/D5Checks/host_lake.py").is_file()
-        {
+        if !host::omega_lock(omega) {
             return Ok(false);
         }
-        let receipt: Value = serde_json::from_slice(&fs::read(file)?)?;
-        Ok(receipt["repository"] == OMEGA
-            && receipt["source"] == omega["rev"]
+        let receipt = if host::legacy() {
+            let file = Path::new("Meta/omegamath-release.json");
+            if !file.is_file() {
+                return Ok(false);
+            }
+            let receipt: Value = serde_json::from_slice(&fs::read(file)?)?;
+            receipt["repository"] == host::OMEGA && receipt["source"] == omega["rev"]
+        } else {
+            matches!(owner, "trureturing" | "reg")
+                && isolation
+                    .get_or_init(host::isolation)
+                    .as_ref()
+                    .is_some_and(|rev| omega["rev"] == *rev)
+        };
+        Ok(receipt
             && requirements
                 .iter()
                 .filter(|r| r["name"] == "omegamath")
-                .all(|r| {
-                    r.as_object().is_some_and(|obj| {
-                        obj.keys()
-                            .all(|k| matches!(k.as_str(), "name" | "git" | "rev" | "scope"))
-                    }) && r
-                        .get("git")
-                        .is_none_or(|g| g.as_str().is_some_and(upstream))
-                }))
+                .all(host::declaration))
     }
 
     pub(crate) fn file_sha(path: &Path) -> Result<String> {
@@ -136,7 +148,11 @@ pub mod runtime {
     }
 
     impl Package {
-        fn load(package: &str, interface: &Path) -> Result<Self> {
+        fn load(
+            package: &str,
+            interface: &Path,
+            isolation: &std::cell::OnceCell<Option<String>>,
+        ) -> Result<Self> {
             let dir = Path::new(match package {
                 "trureturing" => ".",
                 "reg" => "Reg",
@@ -189,7 +205,7 @@ pub mod runtime {
                     .collect::<Vec<_>>()
             ]))?;
             let complete = fingerprint(&json!([lock, packages, requirements]))?;
-            let mathlib = if certified(&packages, requirements)? {
+            let mathlib = if certified(package, &packages, requirements, isolation)? {
                 fingerprint(&json!([
                     lock,
                     packages
@@ -586,6 +602,7 @@ pub mod runtime {
         let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
         let external: BTreeMap<String, Vec<String>> =
             serde_json::from_value(data["external"].clone())?;
+        let isolation = std::cell::OnceCell::new();
         let mut packages = BTreeMap::new();
         let mut targets: BTreeMap<&str, Value> = BTreeMap::new();
         for name in dependency_order(&graph)? {
@@ -595,7 +612,7 @@ pub mod runtime {
             }
             let owner = module["package"].as_str().ok_or("missing package")?;
             if !packages.contains_key(owner) {
-                packages.insert(owner, Package::load(owner, &interface)?);
+                packages.insert(owner, Package::load(owner, &interface, &isolation)?);
             }
             let pkg = &packages[owner];
             let (settings, custom) = project(&pkg.config, name)?;
@@ -626,8 +643,11 @@ pub mod runtime {
     pub fn run() -> ExitCode {
         match targets(&[]) {
             Ok(mut data) => {
-                let output =
-                    Value::from_iter(["modules", "targets"].map(|name| (name, data[name].take())));
+                let output = Value::from_iter(checkout_fields(
+                    data["modules"].take(),
+                    data["targets"].take(),
+                    data["external"].take(),
+                ));
                 println!("{output}");
                 ExitCode::SUCCESS
             }

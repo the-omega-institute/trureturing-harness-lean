@@ -250,9 +250,10 @@ pub(crate) mod runtime {
             Planner::Refuse => return Err("expected compiler or selected report checkout".into()),
             Planner::Compiler => {}
         }
-        let supported =
-            crate::module_publication::runtime::checkout_supported(&kind, "module-plan");
-        match compiler_plan(saved_compiler_plan(), supported) {
+        let observed = saved_compiler_plan();
+        let supported = matches!(&observed, Ok((_, None)))
+            && crate::module_publication::runtime::checkout_supported(&kind, "module-plan");
+        match compiler_plan(observed, supported) {
             CompilerPlan::Failed(error) => Err(error),
             CompilerPlan::Unsupported => {
                 Err("compiler checkout planning unavailable after replay miss".into())

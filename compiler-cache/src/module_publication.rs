@@ -280,11 +280,14 @@ pub mod runtime {
     }
 
     pub(crate) fn checkout_supported(kind: &str, op: &str) -> bool {
+        use crate::source_host::runtime as host;
+        let compiler = kind == "compiler";
+        let plan = op == "module-plan";
         checkout_capable(
-            kind == "compiler",
-            op == "module-plan",
-            std::path::Path::new("src/D5Checks/host_lake.py").is_file(),
-            std::path::Path::new("src/OmegaChecks/strict_lake.py").is_file(),
+            compiler,
+            plan,
+            compiler && plan && host::planner(),
+            std::path::Path::new(host::OVERLAY).is_file(),
         )
     }
 

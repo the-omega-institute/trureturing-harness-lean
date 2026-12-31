@@ -112,8 +112,16 @@ fn key_output(out: &std::process::Output) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     let data: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(data.as_object().unwrap().len(), 2);
+    assert!(data["external"].is_object(), "missing external imports");
+    assert_eq!(data.as_object().unwrap().len(), 3);
     assert!(data["modules"].is_object() && data["targets"].is_object());
+    assert!(
+        data["external"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .eq(data["targets"].as_object().unwrap().keys())
+    );
     data
 }
 
@@ -192,9 +200,221 @@ fn bound_interface_keys() {
     assert_eq!(run(true, true), first);
 }
 
+fn source_pin(d: &Fixture, planner: bool) -> PathBuf {
+    let (profile, bin, prefix, query) = if planner {
+        (
+            "publication-planner",
+            "trureturing-compiler-publication",
+            "compiler-publication-",
+            "",
+        )
+    } else {
+        (
+            "omegamath-verifier",
+            "trureturing-omega-release",
+            "",
+            "?chrono_refresh={{ now(timestamp=true) }}",
+        )
+    };
+    let name = format!("Meta/{profile}");
+    fs::create_dir_all(d.0.join(&name)).unwrap();
+    let tool = format!("tools.'http:{bin}'");
+    let mut config = format!("[{tool}]\nversion='0.1.0-alpha.1'\nbin='{bin}'\n");
+    for (platform, target) in [
+        ("linux-arm64", "linux-aarch64"),
+        ("linux-x64", "linux-x86_64"),
+        ("macos-arm64", "macos-aarch64"),
+    ] {
+        config += &format!(
+            "[{tool}.platforms.{platform}]\nurl='https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/{prefix}v0.1.0-alpha.1/{bin}-{target}{query}'\nchecksum='sha256:{}'\n",
+            "d".repeat(64)
+        );
+    }
+    d.file(&format!("{name}/mise.toml"), config)
+}
+
+fn native_source() {
+    let d = fixture("native-source");
+    checkout::sources(&d);
+    let keys =
+        || key_output(&command(&d, "compiler-source-keys").output().unwrap())["targets"].take();
+    let request = |kind, writes| {
+        let out = publication_with(&d, "module-request", kind, PUBLISHER)
+            .arg("module-plan")
+            .env(
+                "STRATALINT_CACHE_WRITES",
+                if writes { "true" } else { "false" },
+            )
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), writes, "{out:?}");
+        if !writes {
+            assert!(out.stdout.is_empty());
+            return false;
+        }
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(response.get("checkout").is_none() || response["checkout"] == true);
+        response["checkout"] == true
+    };
+    let capable = || request("compiler", true);
+    let baseline = keys();
+    let repo = "the-omega-institute/omegamath";
+    let configure = |rev: &str| {
+        d.file("lakefile.toml", format!(
+            "name='trureturing'\n[[require]]\nname='omegamath'\ngit='https://github.com/{repo}'\nrev='{rev}'"
+        ));
+        d.file(
+            "Meta/omegamath-release.json",
+            json!({
+                "source":rev, "repository":repo, "toolchain":"leanprover/lean4:v4.35.0"
+            })
+            .to_string(),
+        );
+        for (path, inherited) in [
+            ("lake-manifest.json", false),
+            ("Reg/lake-manifest.json", true),
+        ] {
+            let mut packages = vec![
+                json!({"name":"mathlib","rev":"a".repeat(40),"inherited":inherited}),
+                json!({"name":"omegamath","type":"git","url":format!("https://github.com/{repo}.git"),
+                    "rev":rev,"inputRev":rev,"subDir":null,"inherited":inherited}),
+            ];
+            if inherited {
+                packages.push(json!({"name":"trureturing","type":"path","dir":".."}));
+            }
+            d.file(path, json!({"packages":packages}).to_string());
+        }
+    };
+    d.file(
+        "Reg/lakefile.toml",
+        "name='reg'\nbuildDir='../.lake/build/reg'\n[[require]]\nname='trureturing'\npath='..'",
+    );
+    d.file("Reg/Two.lean", "import Mathlib.Data");
+    let first = "b".repeat(40);
+    configure(&first);
+    let full = keys();
+    let planner = source_pin(&d, true);
+    assert_eq!(keys(), full);
+    assert!(capable());
+    assert!(!request("compiler", false));
+    assert!(!request("report", true));
+    assert!(!d.0.join("outputs").exists());
+    fs::remove_file(&planner).unwrap();
+
+    let verifier = source_pin(&d, false);
+    assert!(!capable());
+    let isolated = keys();
+    assert_ne!(full["Leaf"], isolated["Leaf"]);
+    assert_ne!(full["Reg.Two"], isolated["Reg.Two"]);
+    assert_eq!(full["D5.Other"], isolated["D5.Other"]);
+    assert_eq!(baseline["D5.Other"], isolated["D5.Other"]);
+    fs::create_dir_all(d.0.join("src/D5Checks")).unwrap();
+    let script = d.file("src/D5Checks/host_lake.py", "historical");
+    assert_eq!(keys(), isolated);
+    assert!(capable());
+    fs::remove_file(&script).unwrap();
+    source_pin(&d, true);
+    assert!(capable());
+    assert_eq!(keys(), isolated);
+    let custom = d.file("omega-import", "");
+    let consumer = keys();
+    configure(&"c".repeat(40));
+    assert_ne!(consumer["Leaf"], keys()["Leaf"]);
+    fs::remove_file(custom).unwrap();
+    assert_eq!(keys(), isolated);
+
+    configure(&first);
+    for (path, from, to) in [
+        (
+            "Meta/omegamath-release.json",
+            "the-omega-institute",
+            "other",
+        ),
+        ("Meta/omegamath-release.json", "4.35.0", "4.36.0"),
+        (
+            "Meta/omegamath-release.json",
+            "\"source\":",
+            "\"source\":null,\"source\":",
+        ),
+        ("lakefile.toml", first.as_str(), "wrong"),
+        ("lakefile.toml", "git=", "path="),
+        ("lakefile.toml", "git=", "subDir='other'\ngit="),
+        ("Reg/lake-manifest.json", first.as_str(), "wrong"),
+        (
+            "Reg/lake-manifest.json",
+            "\"subDir\":null",
+            "\"subDir\":\"other\"",
+        ),
+        ("Reg/lake-manifest.json", "true", "false"),
+        ("Reg/lake-manifest.json", &"a".repeat(40), "wrong"),
+    ] {
+        let file = d.0.join(path);
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(saved.contains(from));
+        fs::write(&file, saved.replace(from, to)).unwrap();
+        assert_ne!(keys()["Leaf"], isolated["Leaf"], "{path} {to}");
+        assert!(capable());
+        fs::write(file, saved).unwrap();
+    }
+
+    for (pin, is_planner) in [(&planner, true), (&verifier, false)] {
+        let saved = fs::read_to_string(pin).unwrap();
+        for (from, to) in [
+            ("github.com", "example.com"),
+            ("0.1.0-alpha.1", "latest"),
+            ("macos-aarch64", "linux-x86_64"),
+            ("sha256:", "sha256:g"),
+            ("bin=", "other="),
+            ("checksum=", "bin='other'\nchecksum="),
+        ] {
+            fs::write(pin, saved.replace(from, to)).unwrap();
+            assert_eq!(capable(), !is_planner);
+            assert_eq!(&keys(), if is_planner { &isolated } else { &full });
+        }
+        let other = d.file("moved.toml", &saved);
+        fs::remove_file(pin).unwrap();
+        symlink(&other, pin).unwrap();
+        assert_eq!(capable(), !is_planner);
+        assert_eq!(keys()["Leaf"] == isolated["Leaf"], is_planner);
+        fs::remove_file(pin).unwrap();
+        fs::write(pin, saved).unwrap();
+    }
+    let receipt = d.0.join("Meta/omegamath-release.json");
+    fs::remove_file(&receipt).unwrap();
+    assert_eq!(keys(), full);
+    configure(&first);
+    let archive = d.file("Meta/tools-release.json", "{}");
+    assert!(!capable());
+    fs::remove_file(archive).unwrap();
+    symlink("absent", &script).unwrap();
+    assert!(!capable());
+    assert_eq!(keys(), full);
+    fs::remove_file(script).unwrap();
+    fs::create_dir_all(d.0.join("src/OmegaChecks")).unwrap();
+    let overlay = d.file("src/OmegaChecks/strict_lake.py", "overlay");
+    assert!(!capable());
+    let rejected = command(&d, "compiler-source-keys").output().unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("require the overlay planner"));
+    fs::remove_file(overlay).unwrap();
+    assert!(capable());
+    assert_eq!(keys(), isolated);
+}
+
 fn compiler_source_keys() {
     let d = fixture("compiler-keys");
     checkout::sources(&d);
+    let archive = d.file("archive-import", "");
+    let output = key_output(&command(&d, "compiler-source-keys").output().unwrap());
+    assert_eq!(
+        output["external"],
+        json!({
+            "D5.Other":["Init"], "D5.Root":["Init"], "Leaf":["Archive.A","Archive.Z","Mathlib.Data"]
+        })
+    );
+    assert_eq!(output["targets"]["D5.Root"]["deps"], json!(["Leaf"]));
+    fs::remove_file(archive).unwrap();
     let extra = command(&d, "compiler-source-keys")
         .arg("D5.Root")
         .output()
@@ -561,7 +781,9 @@ fn plan_report_checkout(program: &str, op: &str) {
         let (tag, rev, root) = plan_checkout_source(&d, pending);
         let command = |op: &str| publication_with(&d, op, "report", program);
         let keys = command("compiler-source-keys").output().unwrap();
-        let targets = key_output(&keys)["targets"].take();
+        let mut response = key_output(&keys);
+        assert_eq!(response["external"], json!({"Trureturing":[]}));
+        let targets = response["targets"].take();
         let index = json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source,"version":tag,"mathlib":rev,
             "targets":{"Trureturing":{"shard":"A","key":targets["Trureturing"]["key"]}},
             "shards":{"A":{"key":"k","members":["Trureturing"],"version":tag,
@@ -1734,7 +1956,9 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
                 assert_eq!(fs::read_to_string(&local).unwrap(), prior);
             }
             // Replay takes precedence on current, mixed and absent checkout layouts.
-            if code == 1 || matches!(case, "empty" | "no-newline") {
+            if matches!(case, "work" | "duplicate" | "bad-release") {
+                source_pin(&dir, true);
+            } else if code == 1 || matches!(case, "empty" | "no-newline") {
                 fs::create_dir_all(dir.0.join("src/D5Checks")).unwrap();
                 dir.file("src/D5Checks/host_lake.py", "");
             }
@@ -1844,7 +2068,12 @@ fn cold_plan_action(program: &str) {
             }
             fs::remove_file(&overlay).unwrap();
         }
-        fs::write(&host, "").unwrap();
+        let capability = if miss == "starter" {
+            source_pin(&d, true)
+        } else {
+            fs::write(&host, "").unwrap();
+            host
+        };
         if miss == "no-asset" {
             // The upload of the plan fails after the layout has been published.
             let interrupted = run().env("INTERRUPT", PLAN).output().unwrap();
@@ -1899,7 +2128,7 @@ fn cold_plan_action(program: &str) {
         assert_eq!(read(&outputs), matrix);
 
         // A completed upload can be replayed after checkout support is lost.
-        fs::remove_file(&host).unwrap();
+        fs::remove_file(&capability).unwrap();
         fs::remove_file(&file).unwrap();
         fs::write(&outputs, "earlier=kept\n").unwrap();
         if miss == "no-asset" {
@@ -3334,6 +3563,9 @@ fn git(args: &[&str]) {
                         "*lake-manifest.json",
                         "*lakefile.toml",
                         "Meta/tools-release.json",
+                        "Meta/omegamath-release.json",
+                        "Meta/omegamath-verifier/mise.toml",
+                        "Meta/publication-planner/mise.toml",
                         "lean-report-inputs.json",
                         "src/D5Checks/*.py",
                         "src/OmegaChecks/*.py"
@@ -3384,6 +3616,8 @@ fn git(args: &[&str]) {
                 } else {
                     assert!(extra.is_empty());
                 }
+            } else if Path::new("Reg/Two.lean").exists() {
+                print!("D5/Root.lean\0D5/Other.lean\0Reg/Two.lean\0src/Leaf.lean\0");
             } else if Path::new("Trureturing.lean").exists() {
                 print!("Trureturing.lean\0");
             } else {
@@ -3431,6 +3665,9 @@ fn lean(args: &[&str]) {
                     return json!({"errors":["parse"]});
                 }
                 "D5/Root.lean" => vec!["Leaf", "Init"],
+                "Reg/Two.lean" if fs::read_to_string(path).unwrap() == "import Mathlib.Data" => {
+                    vec!["Mathlib.Data"]
+                }
                 "Reg/Two.lean" => vec!["Leaf"],
                 name if name.starts_with("D5/Batch") => vec![],
                 "D5/Other.lean" | restore::FILE | restore::CATALOG | restore::REGISTRY => {
@@ -3442,6 +3679,10 @@ fn lean(args: &[&str]) {
                 {
                     vec!["LeanInformationAuditInterface.Contract.Catalog"]
                 }
+                "src/Leaf.lean" if Path::new("archive-import").exists() => {
+                    vec!["Archive.Z", "Mathlib.Data", "Archive.A", "Archive.Z"]
+                }
+                "src/Leaf.lean" if Path::new("omega-import").exists() => vec!["OmegaMath"],
                 "src/Leaf.lean" if Path::new("cycle").exists() => vec!["D5.Root"],
                 "src/Leaf.lean" => vec!["Mathlib.Data"],
                 _ => panic!("unexpected Lean input {path}"),
@@ -4339,6 +4580,7 @@ fn main() {
             catalog_requires_no_python_and_never_creates_on_interruption();
             println!("Catalog interruption, refusal and creation passed");
             restore::exercise();
+            native_source();
             compiler_loop::exercise(Path::new(PUBLISHER));
             pending_compiler_lanes(Path::new(PUBLISHER));
             worker::exercise();

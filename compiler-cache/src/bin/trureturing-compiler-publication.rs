@@ -31,6 +31,8 @@ mod unique_json;
 
 #[path = "../module_publication.rs"]
 mod module_publication;
+#[path = "../source_host.rs"]
+mod source_host;
 
 #[path = "../module_promotion.rs"]
 mod module_promotion;
@@ -323,6 +325,9 @@ const INPUT_PATHS: &[&str] = &[
     "*lake-manifest.json",
     "*lakefile.toml",
     "Meta/tools-release.json",
+    "Meta/omegamath-release.json",
+    "Meta/omegamath-verifier/mise.toml",
+    "Meta/publication-planner/mise.toml",
     "lean-report-inputs.json",
     "src/D5Checks/*.py",
     "src/OmegaChecks/*.py",

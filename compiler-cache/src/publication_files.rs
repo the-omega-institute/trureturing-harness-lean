@@ -50,13 +50,9 @@ pub(crate) fn contents(dir: &File, name: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
-// Optional publication inputs can be absent during a concurrent Lake build.
-// Walk from a pinned directory, never follow a link, and check the actual
-// open descriptor too, in case a regular file was replaced after stat.
-pub(crate) fn optional_file(root: &Path, parent: &Path, name: &str) -> Option<Vec<u8>> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = File::from(fs::open(root, flags, Mode::empty()).ok()?);
-    let dir = directory(&root, parent).ok()??;
-    regular(&dir, name).ok()??;
-    contents(&dir, name).ok()?
+// Use an open parent for the whole selection. Recheck the opened descriptor
+// in contents in case a concurrent build replaced the entry after stat.
+pub(crate) fn optional_file(dir: &File, name: &str) -> Option<Vec<u8>> {
+    regular(dir, name).ok()??;
+    contents(dir, name).ok()?
 }

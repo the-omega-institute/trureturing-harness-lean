@@ -9,6 +9,7 @@ mod lake_inputs;
 #[path = "../../shared/maintenance.rs"]
 mod maintenance;
 mod reader_git;
+mod report_inputs;
 mod workspace;
 
 #[cfg(verus_keep_ghost)]
@@ -341,79 +342,6 @@ fn inspector_keeps_the_original_operands_and_fallback() {
     );
 }
 
-// Each registered input belongs to one installation stage. Recovery
-// sources bypass this choice and never enter the host target inventory.
-enum Stage {
-    BeforeReg,
-    Reader,
-    Interface,
-    Producer,
-    Omit,
-}
-
-// The Reg owner needs the Inspector projects first. Reader helpers and
-// interface sources are copied only after that owner has returned.
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
-    r == ((inspector && (lean || manifest)) || reg || interface_lake)
-))]
-fn before_reg(
-    inspector: bool,
-    lean: bool,
-    manifest: bool,
-    reg: bool,
-    interface_lake: bool,
-) -> bool {
-    inspector && (lean || manifest) || reg || interface_lake
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == (interface && lean)))]
-fn after_reg(interface: bool, lean: bool) -> bool {
-    interface && lean
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(stage => ensures
-    (stage is BeforeReg) == early,
-    (stage is Reader) == (!early && reader),
-    (stage is Interface) == (!early && !reader && interface),
-    (stage is Producer) == (!early && !reader && !interface && producer),
-    (stage is Omit) == !(early || reader || interface || producer),
-))]
-fn stage_for(early: bool, reader: bool, interface: bool, producer: bool) -> Stage {
-    if early {
-        Stage::BeforeReg
-    } else if reader {
-        Stage::Reader
-    } else if interface {
-        Stage::Interface
-    } else if producer {
-        Stage::Producer
-    } else {
-        Stage::Omit
-    }
-}
-
-// Reader helpers and producers require exact registered paths.
-// Neither a shared prefix nor a file extension selects a runtime helper.
-#[cfg_attr(verus_keep_ghost, verus_spec(found => ensures
-    found == (exists|i: int| 0 <= i < names.len()
-        && #[trigger] names@[i].spec_bytes() == path@),
-))]
-fn registered_input(path: &[u8], names: &[&str]) -> bool {
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= names.len(),
-            forall|j: int| 0 <= j < i ==> #[trigger] names@[j].spec_bytes() != path@,
-        decreases names.len() - i,
-    ))]
-    while i < names.len() {
-        if byte_match::same_bytes(path, names[i].as_bytes()) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 enum Output {
     InvalidTools,
     InvalidReader,
@@ -444,7 +372,8 @@ const CLEAR_CACHE_ENV: [&str; 0] = [];
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{output, request, Output, Request, Stage};
+    use super::report_inputs::*;
+    use super::{output, request, Output, Request};
     use crate::workspace::native::*;
     use std::env;
     use std::ffi::{OsStr, OsString};
@@ -455,88 +384,8 @@ mod native {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
 
-    const CACHE_LAUNCHER: &str = "tools/scripts/worktree/lean-cache-run.sh";
-    const GIT_ADAPTER: &str = "tools/scripts/worktree/lean-git/git";
     const ARCHIVE_STAMP: &str = "tools/.release-sha256";
     const READERS: &str = "tools/scripts/worktree";
-    const NATIVE: &str = "tools/lean-inspector/native.py";
-    const MATERIALS: &str = "tools/lean-inspector/materials.py";
-    const RECOVERY: &str = include_str!("../recovery-sources.txt");
-    const FROZEN_INPUTS: &str = include_str!("../frozen-inputs.txt");
-
-    // The Report fingerprint also covers these runtime files. The Inspector
-    // projects, cache launcher, Git adapter and cached_roots.py are staged
-    // separately in their existing order.
-    const PRODUCER_INPUTS: &[&str] = &[
-        "tools/StrataLint.Lean/Lean/LeanUtilityInputCommand.cs",
-        "tools/lean-inspector/build_inputs.py",
-        "tools/lean-inspector/build_work.py",
-        "tools/lean-inspector/compiled_scope.py",
-        "tools/lean-inspector/direct_report.py",
-        "tools/lean-inspector/independent.py",
-        MATERIALS,
-        NATIVE,
-        "tools/lean-inspector/program_inputs.py",
-        "tools/lean-inspector/projection_cache.py",
-        "tools/lean-inspector/publication.py",
-        "tools/lean-inspector/report_trace.py",
-        "tools/lean-inspector/report_workspace.py",
-        "tools/lean-inspector/scoped.py",
-        "tools/scripts/lib/resource-observation-lib.sh",
-        "tools/scripts/report/lean-report-input.sh",
-        "tools/scripts/report/lean-report-selection.py",
-        "tools/scripts/report/report-supervisor.sh",
-        "tools/scripts/worktree/cache_material.py",
-        "tools/scripts/worktree/lean-cache-input.sh",
-        "tools/scripts/worktree/lean_cache.py",
-    ];
-
-    const READER_INPUTS: [&str; 3] = [
-        CACHE_LAUNCHER,
-        GIT_ADAPTER,
-        "tools/lean-inspector/cached_roots.py",
-    ];
-
-    #[derive(Default)]
-    struct ReportInputs {
-        manifest: String,
-        projects: Vec<&'static str>,
-        interfaces: Vec<&'static str>,
-        producers: Vec<&'static str>,
-    }
-
-    // The target reader consumes names in registration order. The installer
-    // consumes the same selection in stage order, including the three reader
-    // helpers in their original order immediately after Reg.
-    fn report_inputs() -> ReportInputs {
-        let mut inputs = ReportInputs::default();
-        for name in RUNTIME_FILES.lines() {
-            let lean = name.ends_with(".lean");
-            let early = super::before_reg(
-                name.starts_with("tools/lean-inspector/"),
-                lean,
-                name.ends_with("lake-manifest.json"),
-                name.starts_with("tools/lean-inspector-reg/"),
-                name.starts_with("tools/lean-inspector-interface/lake"),
-            );
-            match super::stage_for(
-                early,
-                super::registered_input(name.as_bytes(), &READER_INPUTS),
-                super::after_reg(name.starts_with("tools/lean-inspector-interface/"), lean),
-                super::registered_input(name.as_bytes(), PRODUCER_INPUTS),
-            ) {
-                Stage::BeforeReg => inputs.projects.push(name),
-                Stage::Reader => (),
-                Stage::Interface => inputs.interfaces.push(name),
-                Stage::Producer => inputs.producers.push(name),
-                Stage::Omit => continue,
-            }
-            inputs.manifest.push_str(name);
-            inputs.manifest.push('\n');
-        }
-        inputs
-    }
-
     fn installed_archive(root: &Path) -> Result<()> {
         let stamp = root.join(ARCHIVE_STAMP);
         require_file(&stamp)?;
@@ -614,7 +463,7 @@ mod native {
             .prefix(".compile-layer-workspace-")
             .tempdir_in(cache)?;
         let stage = stage.path();
-        let inputs = report_inputs();
+        let inputs = report_inputs(RUNTIME_FILES);
         if !crate::byte_match::same_bytes(
             &fs::read(package.join("runtime-files.txt"))?,
             inputs.manifest.as_bytes(),

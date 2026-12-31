@@ -138,6 +138,23 @@ TRURETURING_RUNTIME_ISSUER="lake/$PLATFORM" "$CARGO_TARGET_DIR/release/package-r
 
 The finite dependency query first asks Make to build `leanInspector/dependencyReadout` with the requested modules. The same profile receives `read-dependencies compiled-dependencies-NAME`. The directory must be an immediate child of the checkout's .lake directory. The launcher runs the compiled reader on request.json through the private Reg Lake environment, then publishes raw.json without replacing any destination. A missing or invalid request fails. Reader failures propagate to the query command, which owns completeness and counts.
 
+## Report worker distribution
+
+The runtime matrix builds the worker and six-command companion from one
+checkout with separate Cargo locks. The `report/$PLATFORM` issuer takes the
+directory containing `858.tar.gz`, the Cargo release directory and a new
+output path. Run it at the checkout root. CI supplies the checked Git tree
+in `PACKAGE_TREE` and the SHA-256 of each fresh executable in its adjacent
+`.sha256` file. The packager checks the target paths and actual Cargo
+dependency lists against `report-sources.txt`. The source receipt associates
+the tree and archive digest with the run's exact commit.
+
+The issuer authenticates the platform archive before selecting the worker
+inputs and private files in `report-readers.txt`. It generates a new manifest
+and provenance, checks every archived member and publishes by exclusive link.
+CI extracts the result and exercises both installed names. Host selection,
+the final publisher and the dependency-only installation remain independent.
+
 ## Report shard inputs
 
 Run `trureturing-report-worker --host-root HOST report-worker prepare`

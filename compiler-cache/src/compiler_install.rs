@@ -703,7 +703,7 @@ pub(crate) mod runtime {
     impl std::fmt::Display for ArtifactError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str(match self {
-                Self::UnsafeLink(_) => "unsafe local compiler link",
+                Self::UnsafeLink(_path) => "unsafe local compiler link",
                 Self::Digest => "compiler archive digest mismatch",
             })
         }
@@ -1160,9 +1160,9 @@ pub(crate) mod runtime {
     }
     #[test]
     fn compiler_diagnostics_preserve_link_and_digest_failures() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        std::os::unix::fs::symlink("missing", root.path().join("A.olean"))?;
-        let err = local_match(root.path(), root.path(), "A.olean", false).unwrap_err();
+        let root = crate::observer_io::Scratch::named(&env::temp_dir(), "compiler-link-test")?;
+        std::os::unix::fs::symlink("missing", root.0.join("A.olean"))?;
+        let err = local_match(&root.0, &root.0, "A.olean", false).unwrap_err();
         assert_eq!(err.to_string(), "unsafe local compiler link");
         assert!(
             matches!(err.downcast_ref::<ArtifactError>(), Some(ArtifactError::UnsafeLink(path)) if path == "A.olean")

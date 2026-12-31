@@ -3552,15 +3552,7 @@ pub mod runtime {
         {
             return Err("wrong compiler archive members".into());
         }
-        if let Some(origins) = row.get("origins") {
-            let group = field(row, "group")?;
-            if !origins.is_object()
-                || manifest[*indexed.first().unwrap()]["compiler_assembly"]
-                    != json!({"group":group,"origins":origins})
-            {
-                return Err("wrong compiler archive provenance".into());
-            }
-        }
+        crate::compiler_paths::runtime::provenance(row, &manifest[*indexed.first().unwrap()])?;
         let mut paths = BTreeSet::new();
         for (name, member) in &manifest {
             if !name.split('.').all(|p| {

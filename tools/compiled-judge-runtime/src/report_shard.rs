@@ -655,7 +655,11 @@ mod native {
         Ok(json!({"members":members,"proofs":proofs}))
     }
 
-    type CombinedPaths = fn(&str, &Value, bool) -> Result<Names>;
+    pub(crate) struct Combined<'a> {
+        pub(crate) descriptor: &'a Value,
+        pub(crate) provenance: fn(&Value, &Value) -> Result<()>,
+        pub(crate) paths: fn(&str, &Value, bool) -> Result<Names>,
+    }
 
     pub(crate) fn extract<R: Read>(
         indexed: Names,
@@ -663,7 +667,7 @@ mod native {
         stage: &Path,
         candidates: Names,
         wire_order: bool,
-        combined: Option<CombinedPaths>,
+        combined: Option<Combined<'_>>,
         open: impl FnOnce() -> Result<R>,
     ) -> Result<(Inventory, BTreeMap<String, Value>, Vec<String>)> {
         if wanted.is_empty() || !wanted.is_subset(&indexed) || !candidates.is_subset(&wanted) {
@@ -676,6 +680,10 @@ mod native {
         if !rows.keys().eq(indexed.iter()) {
             return Err("manifest differs from index".into());
         }
+        if let Some(history) = &combined {
+            let first = rows.first_key_value().ok_or("empty combined archive")?.1;
+            (history.provenance)(history.descriptor, first)?;
+        }
         let mut all = BTreeMap::new();
         let mut selected = BTreeMap::new();
         let mut proofs = BTreeMap::new();
@@ -687,8 +695,8 @@ mod native {
         for name in &order {
             let row = &rows[name];
             let keep = wanted.contains(name);
-            let files = if let Some(inventory) = combined {
-                inventory(name, row, keep)?
+            let files = if let Some(history) = &combined {
+                (history.paths)(name, row, keep)?
             } else {
                 paths(name, row)?
             };

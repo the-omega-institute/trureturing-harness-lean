@@ -23,6 +23,21 @@ pub(crate) mod runtime {
     use std::{collections::BTreeSet, env};
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+    // Assembly is stored on the least module name, independent of wire
+    // order or the subset selected for installation.
+    pub(crate) fn provenance(row: &Value, first: &Value) -> Result<()> {
+        if let Some(origins) = row.get("origins") {
+            let group = row["group"].as_str().ok_or("invalid group")?;
+            if !origins.is_object()
+                || first["compiler_assembly"]
+                    != serde_json::json!({"group":group,"origins":origins})
+            {
+                return Err("wrong compiler archive provenance".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn plugin_paths(name: &str, root: &str, portable: bool) -> BTreeSet<String> {
         let prefix = if root == "." {
             String::new()

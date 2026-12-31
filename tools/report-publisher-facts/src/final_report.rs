@@ -366,13 +366,21 @@ mod native {
         Ok(files)
     }
 
-    struct Selection {
-        indexed: Names,
-        modules: Modules,
-        combined: bool,
+    fn combined_manifest(descriptor: &Value) -> report_shard::Combined<'_> {
+        report_shard::Combined {
+            descriptor,
+            provenance: crate::compiler_paths::runtime::provenance,
+            paths: combined_paths,
+        }
     }
 
-    impl Selection {
+    struct Selection<'a> {
+        indexed: Names,
+        modules: Modules,
+        combined: Option<&'a Value>,
+    }
+
+    impl Selection<'_> {
         fn install<R: io::Read>(
             self,
             root: &Path,
@@ -420,7 +428,7 @@ mod native {
                 &stage,
                 Names::new(),
                 true,
-                if combined { Some(combined_paths) } else { None },
+                combined.map(combined_manifest),
                 open,
             )?;
             let directory = stage.join("lean-inspector/modules");
@@ -958,32 +966,41 @@ mod native {
             restored: &mut Names,
         ) -> Result<()> {
             let combined = matches!(self, Self::Combined(_));
-            let rows = modules
-                .iter()
-                .map(|(name, (key, _, _))| {
-                    let previous = match self {
-                        Self::Separate(base) => base
-                            .targets
-                            .get(name)
-                            .map(|(old, owner)| (old.clone(), owner.clone(), true)),
-                        Self::Combined(index) => {
-                            let row = &index["targets"][name];
-                            row["key"]
-                                .as_str()
-                                .zip(row["shard"].as_str())
-                                .map(|(old, owner)| {
-                                    (
-                                        old.to_owned(),
-                                        owner.to_owned(),
-                                        row.get("report_inputs").is_some(),
-                                    )
-                                })
+            let mut rows = Vec::with_capacity(modules.len());
+            for (name, (key, _, _)) in &modules {
+                let previous = match self {
+                    Self::Separate(base) => base
+                        .targets
+                        .get(name)
+                        .map(|(old, owner)| (old.clone(), owner.clone(), true)),
+                    Self::Combined(index) => {
+                        let targets = index["targets"]
+                            .as_object()
+                            .ok_or("missing combined targets")?;
+                        let Some(row) = targets.get(name) else {
+                            continue;
+                        };
+                        // The old worker reads the key only for a report, and
+                        // the owner only for an exact match. A missing required
+                        // field aborts selection before the first download.
+                        if key.is_empty() || row.get("report_inputs").is_none() {
+                            continue;
                         }
-                        Self::Empty => None,
-                    };
-                    (name.clone(), (Some(key.clone()), previous))
-                })
-                .collect();
+                        let old = row.get("key").ok_or("missing combined key")?;
+                        let Some(old) = old.as_str() else {
+                            continue;
+                        };
+                        let owner = match row["shard"].as_str() {
+                            Some(owner) => owner,
+                            None if old != key => continue,
+                            None => return Err("missing combined owner".into()),
+                        };
+                        Some((old.to_owned(), owner.to_owned(), true))
+                    }
+                    Self::Empty => return Ok(()),
+                };
+                rows.push((name.clone(), (Some(key.clone()), previous)));
+            }
             let selected = crate::archives::final_groups(rows, !combined);
             if selected.is_empty() {
                 return Ok(());
@@ -1047,7 +1064,7 @@ mod native {
                     let selection = Selection {
                         indexed,
                         modules: bindings,
-                        combined,
+                        combined: combined.then_some(raw),
                     };
                     // Discard a failed transfer before draining the verified
                     // prefix, even if it filled the disk.
@@ -1282,7 +1299,7 @@ mod native {
                 let selection = Selection {
                     indexed: row.members.into_iter().collect(),
                     modules: request.modules,
-                    combined: false,
+                    combined: None,
                 };
                 let restored = selection.install(root, &mut reader, || {
                     report_shard::snapshot(
@@ -2039,9 +2056,18 @@ mod native {
                 raw["shards"][name] = json!({"version":"physical-part-2","members":[name],"key":"old-key",
                     "asset":"old.tgz","bytes":100,"sha256":"a".repeat(64)});
             }
-            for invalid in ["owner", "kind", "valid"] {
+            for invalid in ["owner", "kind", "missing-owner", "missing-key", "valid"] {
                 let mut index = raw.clone();
                 match invalid {
+                    "missing-owner" | "missing-key" => {
+                        let row = index["targets"]["A"].as_object_mut().unwrap();
+                        row.insert("report_inputs".into(), json!([]));
+                        row.remove(if invalid == "missing-owner" {
+                            "shard"
+                        } else {
+                            "key"
+                        });
+                    }
                     "owner" => index["shards"]["C"]["members"] = json!(["D"]),
                     "kind" => index["shards"]["C"]["artifact_kind"] = json!("compiler"),
                     _ => (),
@@ -2083,6 +2109,8 @@ mod native {
                 "undeclared",
                 "facts",
                 "no-report",
+                "wrong-origin",
+                "no-origin",
             ] {
                 let stage = dir.path().join(case);
                 let mut manifest = json!({
@@ -2090,12 +2118,21 @@ mod native {
                          "paths":[triple[0], triple[1], triple[2], extra]},
                     "B":{"build":".","paths":[sibling]}
                 });
+                manifest["A"]["compiler_assembly"] =
+                    json!({"group":"A","origins":{"A":"revision"}});
                 match case {
                     "duplicate" => manifest["A"]["paths"][3] = json!(triple[0]),
                     "missing" => manifest["A"]["paths"][1] = json!("lib/lean/A.trace"),
                     "undeclared" => manifest["B"]["paths"][0] = json!("../entry"),
                     "facts" => manifest["B"]["report_facts"] = json!(true),
                     "no-report" => manifest["A"]["report"] = json!(false),
+                    "wrong-origin" => manifest["A"]["compiler_assembly"]["group"] = json!("B"),
+                    "no-origin" => {
+                        manifest["A"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("compiler_assembly");
+                    }
                     _ => (),
                 }
                 let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -2106,7 +2143,9 @@ mod native {
                     header.set_size(data.len() as u64);
                     tar.append_data(&mut header, path, data)
                 };
-                add("shard-members.json", &serde_json::to_vec(&manifest)?)?;
+                // Assembly belongs to the least name, even with B first on the wire.
+                let header = format!(r#"{{"B":{},"A":{}}}"#, manifest["B"], manifest["A"]);
+                add("shard-members.json", header.as_bytes())?;
                 for path in &triple {
                     add(path, b"report")?;
                 }
@@ -2122,13 +2161,14 @@ mod native {
                 };
                 verify(None)?;
                 assert!(verify(Some(&"a".repeat(64))).is_err());
+                let descriptor = json!({"group":"A","origins":{"A":"revision"}});
                 let result = report_shard::extract(
                     Names::from(["A".into(), "B".into()]),
                     Names::from(["A".into()]),
                     &stage,
                     Names::new(),
                     true,
-                    Some(combined_paths),
+                    Some(combined_manifest(&descriptor)),
                     || Ok(&data[..]),
                 );
                 assert!(!stage.join(extra).exists() && !stage.join(sibling).exists());

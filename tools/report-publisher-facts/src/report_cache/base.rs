@@ -591,7 +591,9 @@ mod native {
                 return Err("invalid versioned shard metadata".into());
             }
             super::resolve(self.cached(key, sha, size, dest)?, || {
-                let catalog = self.catalog(version, combined)?;
+                // Only the compiler index requires publication. A pinned
+                // physical part may be a non-draft prerelease in either format.
+                let catalog = self.catalog(version, false)?;
                 let row = catalog.get(asset).ok_or("missing versioned shard")?;
                 let meta = entry(row, false)?;
                 if meta.size != size || meta.sha != sha {
@@ -788,7 +790,7 @@ mod native {
         }
 
         #[test]
-        fn prereleases_can_only_be_read_as_uncached_reports() {
+        fn prereleases_are_uncached_and_cannot_authorize_a_compiler_index() {
             let mut release = json!({"tag_name":"t","draft":false,"prerelease":true,"assets":[{"name":"index.json"}]});
             assert!(decode_catalog(release.clone(), "t", true).is_err());
             assert!(!decode_catalog(release.clone(), "t", false).unwrap().1);

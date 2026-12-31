@@ -2,11 +2,30 @@
 #![cfg(not(verus_keep_ghost))]
 use std::{
     io,
-    os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus},
     thread,
     time::{Duration, Instant},
 };
+
+#[path = "../../compiled-judge-runtime/src/child_group.rs"]
+mod child_group;
+
+// Group ownership failures must stop the worker. An ordinary Lake
+// failure, including a signal sent only to Lake, is still recoverable.
+#[derive(Debug)]
+pub(crate) struct GroupCleanup(io::Error);
+
+impl std::fmt::Display for GroupCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not finish the Report build process group: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for GroupCleanup {}
 
 pub(crate) struct Managed(pub Child);
 
@@ -19,29 +38,36 @@ impl Drop for Managed {
     }
 }
 
-impl Managed {
-    // Keep build diagnostics streaming. A cancellation addressed only to the
-    // worker must also stop Lake's helpers before we reap their group leader.
-    pub(crate) fn group_status(
-        command: &mut Command,
-        check: impl Fn() -> io::Result<()>,
-    ) -> io::Result<ExitStatus> {
-        use rustix::process::{kill_process_group, Pid, Signal};
-        check()?;
-        let child = Self(command.process_group(0).spawn()?);
-        let group = Pid::from_child(&child.0);
-        let status = child.wait(None, || {
-            // The callback runs only while this process still owns the PID.
-            if let Err(error) = check() {
-                let _ = kill_process_group(group, Signal::KILL);
-                return Err(error);
-            }
-            Ok(())
-        })?;
-        check()?;
-        status.ok_or_else(|| io::Error::other("unexpected Report build timeout"))
-    }
+// Keep build diagnostics streaming. A worker cancellation can arrive
+// concurrently with a successful exit while a helper is still running.
+pub(crate) fn group_status(
+    command: &mut Command,
+    check: impl Fn() -> io::Result<()>,
+) -> Result<ExitStatus, Box<dyn std::error::Error>> {
+    use child_group::{finish_group, group_exited, spawn_group};
+    check()?;
+    let mut child = spawn_group(command)?;
+    let observed = loop {
+        if let Err(error) = check() {
+            break Err(error);
+        }
+        match group_exited(&child) {
+            Ok(false) => thread::sleep(Duration::from_millis(10)),
+            Ok(true) => break Ok(()),
+            // Never signal a group by a PID we no longer own.
+            Err(e) if e.raw_os_error() == Some(libc::ECHILD) => return Err(GroupCleanup(e).into()),
+            Err(e) => break Err(e),
+        }
+    };
+    // WNOWAIT keeps the group leader reserved until all helpers have
+    // been signalled, including when only the leader has already exited.
+    let status = finish_group(&mut child).map_err(GroupCleanup)?;
+    observed?;
+    check()?;
+    Ok(status)
+}
 
+impl Managed {
     pub fn wait_for(self, seconds: u64) -> io::Result<Option<ExitStatus>> {
         self.wait_until(Instant::now() + Duration::from_secs(seconds))
     }
@@ -51,16 +77,8 @@ impl Managed {
     }
 
     pub(crate) fn wait_checked(
-        self,
-        deadline: Instant,
-        check: impl Fn() -> io::Result<()>,
-    ) -> io::Result<Option<ExitStatus>> {
-        self.wait(Some(deadline), check)
-    }
-
-    fn wait(
         mut self,
-        deadline: Option<Instant>,
+        deadline: Instant,
         check: impl Fn() -> io::Result<()>,
     ) -> io::Result<Option<ExitStatus>> {
         let mut interval = Duration::from_millis(1);
@@ -69,14 +87,11 @@ impl Managed {
             if let Some(status) = self.0.try_wait()? {
                 return Ok(Some(status));
             }
-            let delay = match deadline {
-                Some(end) => interval.min(end.saturating_duration_since(Instant::now())),
-                None => interval,
-            };
-            if delay.is_zero() {
+            let now = Instant::now();
+            if now >= deadline {
                 return Ok(None);
             }
-            thread::sleep(delay);
+            thread::sleep(interval.min(deadline - now));
             interval = (interval * 2).min(Duration::from_millis(20));
         }
     }

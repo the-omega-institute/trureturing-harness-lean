@@ -139,7 +139,7 @@ mod native {
         unit_install::{Cancelled, Installer},
         unit_restore,
     };
-    use crate::{child::Managed, final_report, inputs, policy, report_shard::InstallMask};
+    use crate::{child, final_report, inputs, policy, report_shard::InstallMask};
     use serde_json::{json, Value};
     use std::{
         env,
@@ -310,7 +310,7 @@ mod native {
         names: &[String],
         projection: &Projection,
         external: Option<&External>,
-        run: impl FnOnce(&mut Command) -> std::io::Result<std::process::ExitStatus>,
+        run: impl FnOnce(&mut Command) -> Result<std::process::ExitStatus>,
     ) -> Result<()> {
         if !root.join(".lake/packages/mathlib/Archive").is_dir() {
             return Ok(());
@@ -462,7 +462,7 @@ mod native {
         names: &[String],
         checkout: Assignment,
         environment: &impl Fn(&str) -> String,
-        run: impl FnOnce(&mut Command) -> std::io::Result<std::process::ExitStatus>,
+        run: impl FnOnce(&mut Command) -> Result<std::process::ExitStatus>,
         attempt: &mut Attempt<'_>,
     ) -> Result<Option<Names>> {
         let Assignment {
@@ -509,7 +509,7 @@ mod native {
                 |cmd| {
                     let mask = InstallMask::block()?;
                     mask.restore_in_child(cmd);
-                    Managed::group_status(cmd, || mask.check())
+                    child::group_status(cmd, || mask.check())
                 },
                 &mut |args, seconds| batch::final_read(args, seconds, &mut pending),
             )? {
@@ -538,6 +538,7 @@ mod native {
         }
         if let Err(error) = read(&names) {
             if error.is::<Cancelled>()
+                || error.is::<child::GroupCleanup>()
                 || error.is::<crate::report_cache::catalog_reader::InvalidMapping>()
                 || error
                     .downcast_ref::<std::io::Error>()
@@ -847,6 +848,8 @@ mod native {
         #[test]
         fn cancellation_during_a_cache_read_reaps_the_child_before_removing_downloads() -> Result<()>
         {
+            use crate::child::Managed;
+            use std::time::{Duration, Instant};
             const MODE: &str = "REPORT_FINAL_DOWNLOAD_TEST_MODE";
             const TEST: &str = "report_cache::lane_restore::native::tests::cancellation_during_a_cache_read_reaps_the_child_before_removing_downloads";
             let child = |mode| -> std::io::Result<Command> {
@@ -857,6 +860,24 @@ mod native {
                 Ok(cmd)
             };
             match env::var(MODE).as_deref() {
+                Ok("lake-helper") => {
+                    let lock = fs::File::create("helper.lock")?;
+                    lock.lock()?;
+                    fs::write("locked", [])?;
+                    std::thread::sleep(Duration::from_secs(12));
+                    return Ok(());
+                }
+                Ok("lake-leader") => {
+                    // Simulate a successful Lake leader leaving a helper
+                    // with a checkout lock and no open output pipes.
+                    let _helper = child("lake-helper")?.stderr(Stdio::null()).spawn()?;
+                    let start = Instant::now();
+                    while !Path::new("locked").exists() {
+                        assert!(start.elapsed() < Duration::from_secs(5));
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Ok(());
+                }
                 Ok("downloader") => {
                     std::thread::sleep(std::time::Duration::from_secs(8));
                     return Ok(());
@@ -868,18 +889,39 @@ mod native {
                         libc::SIGTERM
                     };
                     if mode.starts_with("archive-") {
+                        use rustix::process::{waitid, WaitId, WaitIdOptions};
+                        let with_helper = mode == "archive-term";
                         let mask = InstallMask::block()?;
-                        let mut cmd = child("downloader")?;
+                        let mut cmd = child(if with_helper {
+                            "lake-leader"
+                        } else {
+                            "downloader"
+                        })?;
                         mask.restore_in_child(&mut cmd);
-                        let started = std::time::Instant::now();
+                        let started = Instant::now();
                         let calls = std::cell::Cell::new(0);
                         let result = prepare_with(&plan(), 0, &environment, |_| {
-                            Managed::group_status(&mut cmd, || {
+                            child::group_status(&mut cmd, || {
                                 // First check precedes spawn. Interrupt the
                                 // worker alone once its Lake double is live.
                                 if calls.replace(calls.get() + 1) == 1 {
+                                    if with_helper {
+                                        // This isolated process has a single child.
+                                        // Observe its exit without reaping it.
+                                        waitid(
+                                            WaitId::All,
+                                            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                                        )?;
+                                        assert!(Path::new("locked").exists());
+                                        assert!(fs::File::open("helper.lock")?.try_lock().is_err());
+                                    }
                                     // SAFETY: the masked thread in this isolated test.
                                     assert_eq!(unsafe { libc::raise(signal) }, 0);
+                                    // Leave a signal pending between the last
+                                    // successful check and observing leader exit.
+                                    if with_helper {
+                                        return Ok(());
+                                    }
                                 }
                                 mask.check()
                             })?;
@@ -887,7 +929,19 @@ mod native {
                         });
                         let error = result.unwrap_err().downcast::<std::io::Error>().unwrap();
                         assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
-                        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+                        if with_helper {
+                            let lock = fs::File::open("helper.lock")?;
+                            while let Err(error) = lock.try_lock() {
+                                assert!(matches!(error, std::fs::TryLockError::WouldBlock));
+                                assert!(
+                                    started.elapsed() < Duration::from_secs(7),
+                                    "helper still holds lock"
+                                );
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        } else {
+                            assert!(started.elapsed() < Duration::from_secs(3));
+                        }
                         // SAFETY: this isolated worker owns just the Lake double.
                         assert_eq!(
                             unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) },

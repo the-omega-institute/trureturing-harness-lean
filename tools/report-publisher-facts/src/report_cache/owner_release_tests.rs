@@ -1,3 +1,4 @@
+#![cfg(not(verus_keep_ghost))]
 use super::base::Catalog;
 use super::final_group::{Archive, Releases};
 use super::owner_release::{OwnerStore, Owners};

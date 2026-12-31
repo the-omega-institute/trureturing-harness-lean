@@ -983,8 +983,21 @@ mod native {
                         // The old worker reads the key only for a report, and
                         // the owner only for an exact match. A missing required
                         // field aborts selection before the first download.
-                        if key.is_empty() || row.get("report_inputs").is_none() {
+                        if key.is_empty() {
                             continue;
+                        }
+                        // Membership on a non-iterable target failed the
+                        // whole historical lookup, even after a valid row.
+                        match row {
+                            Value::Object(fields) if !fields.contains_key("report_inputs") => {
+                                continue
+                            }
+                            Value::String(s) if !s.contains("report_inputs") => continue,
+                            Value::Array(items) if !items.iter().any(|v| v == "report_inputs") => {
+                                continue
+                            }
+                            Value::Object(_) => (),
+                            _ => return Err("invalid combined target".into()),
                         }
                         let old = row.get("key").ok_or("missing combined key")?;
                         let Some(old) = old.as_str() else {
@@ -2090,6 +2103,45 @@ mod native {
                 });
                 assert_eq!(result.unwrap_err().to_string(), "damaged second shard");
                 assert_eq!(restored, Names::from(["A".to_string()]));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn later_invalid_combined_target_stops_selection_before_the_first_download() -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let modules: Modules = ["A", "Z"]
+                .map(|n| {
+                    (
+                        n.to_owned(),
+                        ("match".to_owned(), format!("{n}.lean"), Value::Null),
+                    )
+                })
+                .into_iter()
+                .collect();
+            for (last, downloads) in [
+                (Value::Null, 0),
+                (json!(true), 0),
+                (json!(2), 0),
+                (json!(["report_inputs"]), 0),
+                (json!("report_inputs"), 0),
+                (json!([]), 1),
+                (json!(""), 1),
+                (json!({"key":"match","report_inputs":[]}), 0),
+                (json!({"shard":"Z","report_inputs":[]}), 0),
+                (json!({"key":"different","report_inputs":[]}), 1),
+                (json!({}), 1),
+            ] {
+                let (_, mut source) = fixture(false);
+                let base = Base::Combined(json!({
+                    "targets":{"A":{"key":"match","shard":"A","report_inputs":[]},"Z":last},
+                    "shards":{"A":{"version":"physical-part-2","members":["A"],"key":"old-key",
+                        "asset":"old.tgz","bytes":100,"sha256":"a".repeat(64)}}
+                }));
+                assert!(base
+                    .restore_selected(dir.path(), true, modules.clone(), &mut source, &mut None,)?
+                    .is_empty());
+                assert_eq!(source.calls.len(), downloads, "{last}");
             }
             Ok(())
         }

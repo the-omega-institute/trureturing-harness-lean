@@ -102,7 +102,13 @@ mod native {
         Ok(bytes)
     }
 
-    fn read_binding(path: &Path) -> Result<Value> {
+    struct Documents {
+        raw: Vec<u8>,
+        origin: Vec<u8>,
+        spool: fs::File,
+    }
+
+    fn documents(path: &Path) -> Result<Documents> {
         let file = fs::File::open(path)?;
         let mut outer = crate::inspector_directory::open(&file, true)?;
         let raw = member(&mut outer, &file, RAW, true, document)?;
@@ -111,8 +117,11 @@ mod native {
         member(&mut outer, &file, MATERIALS, true, |r| {
             Ok(io::copy(r, &mut spool)?)
         })?;
-        let (row, _) = crate::inspector_origin::source_row(&raw, &origin)?;
-        let mut materials = crate::inspector_directory::open(&spool, false)?;
+        Ok(Documents { raw, origin, spool })
+    }
+
+    fn materials(spool: &fs::File, row: &Value) -> Result<()> {
+        let mut materials = crate::inspector_directory::open(spool, false)?;
         let mut used = std::collections::BTreeSet::new();
         let source = row["source_path"].as_str().ok_or("missing source path")?;
         for declaration in row["declarations"]
@@ -125,7 +134,7 @@ mod native {
                 .ok_or("invalid material address")?;
             member(
                 &mut materials,
-                &spool,
+                spool,
                 &format!("sha256/{address}"),
                 false,
                 |mut reader| crate::inspector_material::validate(&mut reader, source, declaration),
@@ -135,6 +144,13 @@ mod native {
         if !super::covered(used.len(), materials.len()) {
             return Err("unreferenced material".into());
         }
+        Ok(())
+    }
+
+    fn read_binding(path: &Path) -> Result<Value> {
+        let Documents { raw, origin, spool } = documents(path)?;
+        let (row, _) = crate::inspector_origin::source_row(&raw, &origin)?;
+        materials(&spool, &row)?;
         Ok(row)
     }
 
@@ -188,23 +204,58 @@ mod native {
             return Ok(false);
         }
         let row = read_binding(&archive)?;
+        Ok(mismatch(&root, &name, &path, &utility, &row)?.is_none())
+    }
+
+    fn mismatch(
+        root: &Path,
+        name: &str,
+        path: &str,
+        utility: &Value,
+        row: &Value,
+    ) -> Result<Option<&'static str>> {
         let evidence = &row["utility_refutation"];
         let source_ok = row["module"] == name
             && row["source_path"] == path
             && matches_file(
-                &root,
-                &path,
+                root,
+                path,
                 row["source_sha256"]
                     .as_str()
                     .ok_or("missing source digest")?,
             )?;
         let expected = !utility.is_null();
         let present = !evidence.is_null();
-        let bound = source_ok
-            && expected
-            && present
-            && claim_matches(&root, &name, &path, &utility, evidence)?;
-        Ok(super::report_source(source_ok, expected, present, bound))
+        let bound =
+            source_ok && expected && present && claim_matches(root, name, path, utility, evidence)?;
+        Ok(
+            if super::report_source(source_ok, expected, present, bound) {
+                None
+            } else if !source_ok {
+                Some("report differs from the current module or source")
+            } else if !expected {
+                Some("unexpected report utility evidence")
+            } else {
+                Some("report utility differs from its current obligation")
+            },
+        )
+    }
+
+    // The final worker checks materials and the checkout before provenance.
+    pub(crate) fn verify_final(
+        root: &Path,
+        archive: &Path,
+        name: &str,
+        path: &str,
+        utility: &Value,
+    ) -> Result<()> {
+        let Documents { raw, origin, spool } = documents(archive)?;
+        let (row, _) = crate::inspector_rows::validated_row(&raw)?;
+        materials(&spool, &row)?;
+        if let Some(reason) = mismatch(root, name, path, utility, &row)? {
+            return Err(reason.into());
+        }
+        crate::inspector_origin::validate_origin(&raw, &origin, &row)
     }
 
     #[cfg(test)]

@@ -347,9 +347,41 @@ mod native {
             .ok_or_else(|| "report paths differ from manifest".into())
     }
 
-    fn manifest(
-        entries: &mut tar::Entries<'_, GzDecoder<File>>,
-    ) -> Result<BTreeMap<String, Value>> {
+    // The final worker validates members in wire order. Preserve that order
+    // during the authenticated read, independently of the sorted index.
+    struct Manifest {
+        rows: BTreeMap<String, Value>,
+        order: Vec<String>,
+    }
+
+    impl<'de> serde::Deserialize<'de> for Manifest {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct Rows;
+            impl<'de> serde::de::Visitor<'de> for Rows {
+                type Value = Manifest;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a Report member map")
+                }
+                fn visit_map<M: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: M,
+                ) -> std::result::Result<Manifest, M::Error> {
+                    let mut rows = BTreeMap::new();
+                    let mut order = Vec::new();
+                    while let Some((name, row)) = map.next_entry::<String, Value>()? {
+                        // Match JSON object replacement without moving the first key.
+                        if rows.insert(name.clone(), row).is_none() {
+                            order.push(name);
+                        }
+                    }
+                    Ok(Manifest { rows, order })
+                }
+            }
+            d.deserialize_map(Rows)
+        }
+    }
+
+    fn manifest(entries: &mut tar::Entries<'_, GzDecoder<File>>) -> Result<Manifest> {
         let header = entries.next().ok_or("missing report manifest")??;
         if header.path_bytes().as_ref() != b"shard-members.json"
             || !super::report_manifest(header.header().entry_type().is_file(), header.size())
@@ -371,7 +403,7 @@ mod native {
             return Err("invalid report file".into());
         }
         let mut archive = tar::Archive::new(GzDecoder::new(file));
-        let rows = manifest(&mut archive.entries()?)?;
+        let rows = manifest(&mut archive.entries()?)?.rows;
         if rows.is_empty() || !rows.keys().all(|n| inputs::report_name(n)) {
             return Err("invalid report members".into());
         }
@@ -470,7 +502,30 @@ mod native {
     pub fn conflicts(request: Value, apply: bool) -> Result<Value> {
         let (root, stage, groups, invalid): (PathBuf, PathBuf, Inventory, Names) =
             serde_json::from_value(request)?;
-        let mut rows = Vec::with_capacity(groups.len());
+        let mode = if apply {
+            Install::Apply
+        } else {
+            Install::Inspect
+        };
+        install_groups(&root, &stage, groups, &invalid, mode)
+    }
+
+    pub(crate) enum Install {
+        Inspect,
+        Apply,
+        Final,
+    }
+
+    pub(crate) fn install_groups(
+        root: &Path,
+        stage: &Path,
+        groups: impl IntoIterator<Item = (String, Names)>,
+        invalid: &Names,
+        mode: Install,
+    ) -> Result<Value> {
+        let apply = !matches!(mode, Install::Inspect);
+        let groups = groups.into_iter();
+        let mut rows = Vec::with_capacity(groups.size_hint().0);
         for (name, files) in groups {
             if !inputs::report_name(&name) {
                 return Err("invalid report module".into());
@@ -487,16 +542,28 @@ mod native {
                 {
                     return Err("invalid report path".into());
                 }
-                for parent in relative.ancestors().skip(1) {
-                    if root.join(parent).is_symlink() {
-                        return Err("unsafe report directory".into());
+                let unsafe_path = |reason: &'static str| -> Box<dyn Error> {
+                    if matches!(mode, Install::Final) {
+                        format!("unsafe local compiler artifact: {file}").into()
+                    } else {
+                        reason.into()
+                    }
+                };
+                let mut parent = root.to_owned();
+                if parent.is_symlink() {
+                    return Err(unsafe_path("unsafe report directory"));
+                }
+                for component in relative.parent().into_iter().flat_map(Path::components) {
+                    parent.push(component);
+                    if parent.is_symlink() {
+                        return Err(unsafe_path("unsafe report directory"));
                     }
                 }
                 let live = root.join(relative);
                 observations.push(match fs::symlink_metadata(&live) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => LocalFile::Missing(file),
                     Err(e) => return Err(e.into()),
-                    Ok(m) if m.is_symlink() => return Err("unsafe local report".into()),
+                    Ok(m) if m.is_symlink() => return Err(unsafe_path("unsafe local report")),
                     Ok(m) if !m.is_file() => LocalFile::Occupied,
                     Ok(_) if file.ends_with(".trace") => LocalFile::Trace,
                     Ok(_) => LocalFile::Compared(same_bytes(&live, &stage.join(relative))?),
@@ -504,13 +571,13 @@ mod native {
             }
             rows.push((name, observations));
         }
-        let plan = super::installation_plan(rows, &invalid);
+        let plan = super::installation_plan(rows, invalid);
         if !apply {
             return Ok(json!([plan.restored, plan.install]));
         }
         let restored = plan.commit(|install| {
             let mask = InstallMask::block()?;
-            crate::scoped_install::install(&root, &stage, &install, || {
+            crate::scoped_install::install(root, stage, &install, || {
                 #[cfg(test)]
                 if let Some(inject) = AFTER_LINK.get() {
                     inject();
@@ -527,6 +594,14 @@ mod native {
         } else {
             (request, Names::new())
         };
+        let (members, proofs, _) = extract(request, candidates)?;
+        Ok(json!({"members":members,"proofs":proofs}))
+    }
+
+    pub(crate) fn extract(
+        request: Value,
+        candidates: Names,
+    ) -> Result<(Inventory, BTreeMap<String, Value>, Vec<String>)> {
         let (path, length, digest, key, indexed, wanted, stage): Request =
             serde_json::from_value(request)?;
         if wanted.is_empty() || !wanted.is_subset(&indexed) || !candidates.is_subset(&wanted) {
@@ -535,14 +610,14 @@ mod native {
         let data = snapshot(&path, length, &digest, &key)?;
         let mut archive = tar::Archive::new(GzDecoder::new(data));
         let mut entries = archive.entries()?;
-        let manifest = manifest(&mut entries)?;
-        if !manifest.keys().eq(indexed.iter()) {
+        let Manifest { rows, mut order } = manifest(&mut entries)?;
+        if !rows.keys().eq(indexed.iter()) {
             return Err("manifest differs from index".into());
         }
         let mut all = BTreeMap::new();
         let mut selected = BTreeMap::new();
         let mut proofs = BTreeMap::new();
-        for (name, row) in manifest {
+        for (name, row) in rows {
             let keep = wanted.contains(&name);
             let files = paths(&name, &row)?;
             for file in &files {
@@ -583,7 +658,8 @@ mod native {
             return Err("missing report files".into());
         }
         io::copy(&mut archive.into_inner(), &mut io::sink())?;
-        Ok(json!({"members":selected,"proofs":proofs}))
+        order.retain(|name| selected.contains_key(name));
+        Ok((selected, proofs, order))
     }
 
     pub fn project(request: Value) -> Result<Value> {

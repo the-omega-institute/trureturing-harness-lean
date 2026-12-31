@@ -39,6 +39,21 @@ The protected owner selects [the publisher profile](https://github.com/the-omega
 * The [coordinator](https://github.com/the-omega-institute/trureturing/blob/c27107f33f45fef3d47a3b3b76b623fb7a3422d4/.github/scripts/report_progress.py#L351-L392) sends one cache page to `report-address-page` through `report-archive-checks`. It uses the returned action and ordered matches to update its listing. The host owns pagination, transport and credentials.
 * [Progress restoration](https://github.com/the-omega-institute/trureturing/blob/e6e18d7e1a1abd7cbec084c4791bc4cbacfd6737/.github/scripts/restore_report_progress.py#L204-L222) checks the source ZIP, statement materials and current claim before Lake hash reconciliation. The publisher uses Git for checkout observations and Lean for Lake's hash and trace format. The selected checkout supplies its toolchain. Keep the installed reader beside the executable at `tools/scripts/worktree/ModuleArtifactHashes.lean`.
 
+## Final worker and base Releases
+
+The [final worker](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1194) can restore one already selected, standalone Report shard with `report-restore-base`. Run the protected publisher from the checkout with `INPUT_OPERATION=finalize-lane`. The caller owns the installation guard, the pairing of the published Report and compiler indexes, same-key selection and ordered downloads. Keep combined archives on their own reader. This command has no cache transport, projection or publication step.
+
+Send one JSON object per line. Wait for the sorted array of installed or already matching names before processing the next shard. A failure exits nonzero and preserves earlier acknowledged groups. Generate only missing reports after a successful reply.
+
+| Field | Contents |
+| --- | --- |
+| `archive` | Local path of the physical asset selected by the base index |
+| `descriptor` | Original Report shard row including `artifact_kind`, `members`, `bytes`, `sha256` and `fingerprint` |
+| `mathlib`, `keys` | Base Mathlib revision and the entire group's map from module to base key |
+| `modules` | Selected names mapped to `[checkoutKey, sourcePath, utilityOrNull]` |
+
+[Member verification](src/final_report.rs) checks the full group fingerprint, then the selected reports in manifest order. The verified loop stops at the first rejected member. It passes the complete vector to Lake and only an accepted result to the installer. Local traces with incompatible metadata or invalid Lake status exclude their member. Unsafe paths are excluded from the Lake request and rejected before commit. Archive parsing, path and key observations, process effects and filesystem writes remain trusted. Deploy the caller and selected publisher together. An older publisher lacks this command.
+
 ## Build and verification
 
 Run the [publisher workflow commands](../../.github/workflows/report-publisher-facts.yml) from the repository root with a private absolute `CARGO_TARGET_DIR`. Build both release binaries in the same invocation. Run `"$CARGO_TARGET_DIR/release/package-report-publisher" OUTPUT.tar.gz` with a fresh destination. The issuer reads the adjacent release executable and embeds the registered Lake source and Apache license at build time. It never downloads a runtime or invokes a worker. Installation tests exercise the extracted binary with Git and Lean doubles.

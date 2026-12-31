@@ -13,6 +13,7 @@ mod child;
 mod composition;
 mod deployment;
 mod discovery;
+mod final_report;
 #[path = "../../compiled-judge-runtime/src/frontier.rs"]
 mod frontier;
 #[path = "../../compiled-judge-runtime/src/inputs.rs"]
@@ -71,7 +72,7 @@ fn main() -> std::process::ExitCode {
         Cache,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 21] = [
+    let entries: [(&[u8], Entry); 22] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
@@ -83,6 +84,7 @@ fn main() -> std::process::ExitCode {
             b"report-restore-units",
             Entry::Run(report_cache::restore_units),
         ),
+        (b"report-restore-base", Entry::Run(final_report::run)),
         (b"report-save-units", Entry::Run(report_cache::save_units)),
         (b"report-publish-catalog", Entry::Run(report_cache::publish)),
         (

@@ -176,14 +176,13 @@ mod native {
             .collect()
     }
 
-    // #631 has already asked Lean for the external imports of each module.
-    // Read the closure of report_inputs, including utility and registry roots.
-    fn archives<'a>(
-        names: &[String],
-        projection: &Projection,
-        external: Option<&'a External>,
+    // Materialization takes only direct inputs. Archive lookup and compiler
+    // restoration need their transitive imports from the same checked rows.
+    fn direct_inputs<'a, 'b>(
+        names: impl IntoIterator<Item = &'b str>,
+        projection: &'a Projection,
     ) -> Result<BTreeSet<&'a str>> {
-        let mut roots = Vec::new();
+        let mut roots = BTreeSet::new();
         for name in names {
             let row = projection
                 .targets
@@ -193,11 +192,10 @@ mod native {
                 row.get("report_inputs").ok_or("missing Report inputs")?,
             )?);
         }
-        let mut archives = BTreeSet::new();
-        if roots.is_empty() {
-            return Ok(archives);
-        }
-        let external = external.ok_or("missing external imports from the pinned Report planner")?;
+        Ok(roots)
+    }
+
+    fn dependencies(projection: &Projection) -> Result<BTreeMap<&str, Vec<&str>>> {
         let mut graph = BTreeMap::new();
         for (name, row) in &projection.targets {
             graph.insert(
@@ -205,7 +203,23 @@ mod native {
                 imports(row.get("deps").ok_or("missing compiler imports")?)?,
             );
         }
-        let scope = closure(&graph, roots).ok_or("unknown Report input")?;
+        Ok(graph)
+    }
+
+    // #631 has already asked Lean for the external imports of each module.
+    fn archives<'a>(
+        names: &[String],
+        projection: &Projection,
+        external: Option<&'a External>,
+    ) -> Result<BTreeSet<&'a str>> {
+        let roots = direct_inputs(names.iter().map(String::as_str), projection)?;
+        let mut archives = BTreeSet::new();
+        if roots.is_empty() {
+            return Ok(archives);
+        }
+        let external = external.ok_or("missing external imports from the pinned Report planner")?;
+        let graph = dependencies(projection)?;
+        let scope = closure(&graph, roots.into_iter().collect()).ok_or("unknown Report input")?;
         for name in scope {
             for module in external
                 .get(name)
@@ -298,9 +312,8 @@ mod native {
         mut hits: Names,
         attempt: &mut Attempt<'_>,
     ) -> Result<Names> {
-        let done: Vec<_> = names.iter().map(|name| hits.contains(name)).collect();
         let mut keys = BTreeMap::new();
-        for i in final_report::pending(&done) {
+        for i in final_report::positions(names, &hits, false) {
             let name = &names[i];
             let key = local_key(projection, name).ok_or("missing Report key")?;
             if keys.insert(key, name).is_some() {
@@ -562,6 +575,50 @@ mod native {
                 .unwrap()
                 .insert("key".into(), Value::Null);
             assert!(!matches(&plan(), &lane, &rows));
+            Ok(())
+        }
+
+        #[test]
+        fn only_unrestored_reports_need_their_own_inputs_and_uninstalled_dependencies() -> Result<()>
+        {
+            let mut rows = projection();
+            rows.targets
+                .get_mut("B")
+                .unwrap()
+                .insert("deps".into(), json!(["D"]));
+            let graph = dependencies(&rows)?;
+            let group = ["A", "B"];
+            let restored = BTreeSet::from(["A"]);
+            let pending = final_report::positions(&group, &restored, false);
+            assert_eq!(pending, [1]);
+            let roots = direct_inputs(pending.iter().map(|&i| group[i]), &rows)?;
+            assert_eq!(roots, BTreeSet::from(["B"]));
+            // A was restored as a report, but B still imports its compiler input.
+            let scope: Vec<_> = closure(&graph, roots.into_iter().collect())
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(scope, ["A", "B", "Claim", "D"]);
+            let mut installed = BTreeSet::from(["D", "Elsewhere"]);
+            assert_eq!(
+                final_report::positions(&scope, &installed, false),
+                [0, 1, 2]
+            );
+            installed.insert("A");
+            let remaining = final_report::positions(&scope, &installed, false);
+            assert_eq!(scope[remaining[0]], "B");
+            installed.extend(["Claim", "B"]);
+            assert!(final_report::positions(&scope, &installed, false).is_empty());
+            installed.clear();
+            assert_eq!(
+                final_report::positions(&scope, &installed, false),
+                [0, 1, 2, 3]
+            );
+            assert_eq!(
+                final_report::positions(&["B", "A", "B"], &restored, true),
+                [1]
+            );
+            assert!(final_report::positions(&group, &BTreeSet::from(group), false).is_empty());
             Ok(())
         }
 

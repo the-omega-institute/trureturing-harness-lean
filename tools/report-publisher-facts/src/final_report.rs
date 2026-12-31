@@ -180,39 +180,51 @@ fn prefetch(sizes: &[u64]) -> bool {
     fits && i > 1
 }
 
-// Complete the cross-lane scan first. The positions returned here
-// preserve the original assignment order, even after a repair and retry.
+// The lane consumes confirmed pending groups in assignment order. For
+// individual inputs, select the complement of the confirmed installations.
+// With sorted names the first index is the first missing prerequisite.
 #[cfg(verus_keep_ghost)]
 verus! {
-    pub(crate) open spec fn remaining(done: Seq<bool>, n: nat) -> Seq<usize>
+    pub(crate) open spec fn selected<K>(names: Seq<K>, known: Set<K>, include: bool, n: nat) -> Seq<usize>
+        recommends n <= names.len()
         decreases n
     {
         if n == 0 { Seq::empty() }
         else {
-            let prior = remaining(done, (n - 1) as nat);
-            if done[n - 1] { prior } else { prior.push((n - 1) as usize) }
+            let prior = selected(names, known, include, (n - 1) as nat);
+            if known.contains(names[n - 1]) == include { prior.push((n - 1) as usize) } else { prior }
         }
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(indices => ensures
-    indices@ == remaining(done@, done.len() as nat),
-    forall|i: int| 0 <= i < indices.len() ==> (#[trigger] indices@[i]) < done.len() &&
-        !done@[indices@[i] as int],
+#[cfg_attr(verus_keep_ghost, verus_spec(indices =>
+    requires vstd::laws_cmp::obeys_cmp::<K>(),
+    ensures
+        indices@ == selected(names@, known@, include, names.len() as nat),
+        forall|i: int| 0 <= i < indices.len() ==> (#[trigger] indices@[i]) < names.len()
+            && known@.contains(names@[indices@[i] as int]) == include,
+        forall|j: int| 0 <= j < names.len() && known@.contains(#[trigger] names@[j]) == include ==>
+            indices.len() > 0 && indices@[0] <= j,
 ))]
-pub(crate) fn pending(done: &[bool]) -> Vec<usize> {
+pub(crate) fn positions<K: Ord>(
+    names: &[K],
+    known: &std::collections::BTreeSet<K>,
+    include: bool,
+) -> Vec<usize> {
     let mut indices: Vec<usize> = Vec::new();
     let mut i = 0usize;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            i <= done.len(),
-            indices@ == remaining(done@, i as nat),
-            forall|j: int| 0 <= j < indices.len() ==> (#[trigger] indices@[j]) < i &&
-                !done@[indices@[j] as int],
-        decreases done.len() - i,
+            vstd::laws_cmp::obeys_cmp::<K>(), i <= names.len(),
+            indices@ == selected(names@, known@, include, i as nat),
+            forall|j: int| 0 <= j < indices.len() ==> (#[trigger] indices@[j]) < i
+                && known@.contains(names@[indices@[j] as int]) == include,
+            forall|j: int| 0 <= j < i && known@.contains(#[trigger] names@[j]) == include ==>
+                indices.len() > 0 && indices@[0] <= j,
+        decreases names.len() - i,
     ))]
-    while i < done.len() {
-        if !done[i] {
+    while i < names.len() {
+        if known.contains(&names[i]) == include {
             indices.push(i);
         }
         i += 1;
@@ -761,13 +773,14 @@ mod native {
                     return Err(format!("unassigned pending Report group: {name}").into());
                 }
             }
-            let done: Vec<_> = self
+            let groups: Vec<_> = self
                 .assigned
                 .iter()
-                .map(|(name, _)| !pending_groups.contains(name.as_str()))
+                .map(|(name, _)| name.as_str())
                 .collect();
+            let pending = super::positions(&groups, &pending_groups, true);
             let mut assigned = self.assigned;
-            Ok(super::pending(&done)
+            Ok(pending
                 .into_iter()
                 .map(|i| std::mem::take(&mut assigned[i]))
                 .collect())

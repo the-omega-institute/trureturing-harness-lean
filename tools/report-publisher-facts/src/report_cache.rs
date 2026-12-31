@@ -4,7 +4,7 @@ use vstd::prelude::*;
 
 mod addresses;
 mod asset_transport;
-#[cfg(all(test, not(verus_keep_ghost)))]
+#[cfg(any(test, verus_keep_ghost))]
 mod asset_transport_tests;
 pub(crate) mod base;
 mod batch;

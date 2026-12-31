@@ -1,3 +1,4 @@
+#![cfg(not(verus_keep_ghost))]
 //! Drive the pinned ureq body decoder and Release resumption without a socket.
 use super::{asset_transport::PreserveReset, release::Asset, transport::REPORT_RELEASE_REPO};
 use sha2::{Digest, Sha256};

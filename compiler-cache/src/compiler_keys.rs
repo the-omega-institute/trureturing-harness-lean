@@ -70,6 +70,20 @@ fn restore_target(wanted: bool, supporting: bool) -> bool {
     wanted || supporting
 }
 
+// Assigned Report lanes prepare Archive imports from this exact key graph.
+#[cfg_attr(verus_keep_ghost, verus_spec(fields => ensures
+    fields@[0] == ("modules", modules),
+    fields@[1] == ("targets", targets),
+    fields@[2] == ("external", external),
+))]
+fn checkout_fields<T>(modules: T, targets: T, external: T) -> [(&'static str, T); 3] {
+    [
+        ("modules", modules),
+        ("targets", targets),
+        ("external", external),
+    ]
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -629,8 +643,11 @@ pub mod runtime {
     pub fn run() -> ExitCode {
         match targets(&[]) {
             Ok(mut data) => {
-                let output =
-                    Value::from_iter(["modules", "targets"].map(|name| (name, data[name].take())));
+                let output = Value::from_iter(checkout_fields(
+                    data["modules"].take(),
+                    data["targets"].take(),
+                    data["external"].take(),
+                ));
                 println!("{output}");
                 ExitCode::SUCCESS
             }

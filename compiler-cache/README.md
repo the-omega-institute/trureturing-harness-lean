@@ -177,6 +177,11 @@ run the pinned verifier to check the product and its dependencies.
 Unknown imports and custom settings retain the complete fingerprint.
 The source profiles identify the tools and never enter the serialized key.
 
+`compiler-source-keys` returns the module inventory, keyed targets and
+`external` imports from the same graph. The import map has one sorted,
+deduplicated list per target, including empty lists. Report restoration
+uses it to prepare only Archive imports reachable from the assigned lane.
+
 The production Verus root checks the route, replay precedence and newline
 boundary. The installed publisher tests cover checkout identity, release
 reads, decoding, writes, rejection and recovery. Historical source actions

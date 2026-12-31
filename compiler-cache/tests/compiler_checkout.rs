@@ -112,8 +112,16 @@ fn key_output(out: &std::process::Output) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     let data: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(data.as_object().unwrap().len(), 2);
+    assert!(data["external"].is_object(), "missing external imports");
+    assert_eq!(data.as_object().unwrap().len(), 3);
     assert!(data["modules"].is_object() && data["targets"].is_object());
+    assert!(
+        data["external"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .eq(data["targets"].as_object().unwrap().keys())
+    );
     data
 }
 
@@ -397,6 +405,16 @@ fn native_source() {
 fn compiler_source_keys() {
     let d = fixture("compiler-keys");
     checkout::sources(&d);
+    let archive = d.file("archive-import", "");
+    let output = key_output(&command(&d, "compiler-source-keys").output().unwrap());
+    assert_eq!(
+        output["external"],
+        json!({
+            "D5.Other":["Init"], "D5.Root":["Init"], "Leaf":["Archive.A","Archive.Z","Mathlib.Data"]
+        })
+    );
+    assert_eq!(output["targets"]["D5.Root"]["deps"], json!(["Leaf"]));
+    fs::remove_file(archive).unwrap();
     let extra = command(&d, "compiler-source-keys")
         .arg("D5.Root")
         .output()
@@ -763,7 +781,9 @@ fn plan_report_checkout(program: &str, op: &str) {
         let (tag, rev, root) = plan_checkout_source(&d, pending);
         let command = |op: &str| publication_with(&d, op, "report", program);
         let keys = command("compiler-source-keys").output().unwrap();
-        let targets = key_output(&keys)["targets"].take();
+        let mut response = key_output(&keys);
+        assert_eq!(response["external"], json!({"Trureturing":[]}));
+        let targets = response["targets"].take();
         let index = json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source,"version":tag,"mathlib":rev,
             "targets":{"Trureturing":{"shard":"A","key":targets["Trureturing"]["key"]}},
             "shards":{"A":{"key":"k","members":["Trureturing"],"version":tag,
@@ -3658,6 +3678,9 @@ fn lean(args: &[&str]) {
                         && Path::new(restore::CATALOG).exists() =>
                 {
                     vec!["LeanInformationAuditInterface.Contract.Catalog"]
+                }
+                "src/Leaf.lean" if Path::new("archive-import").exists() => {
+                    vec!["Archive.Z", "Mathlib.Data", "Archive.A", "Archive.Z"]
                 }
                 "src/Leaf.lean" if Path::new("omega-import").exists() => vec!["OmegaMath"],
                 "src/Leaf.lean" if Path::new("cycle").exists() => vec!["D5.Root"],

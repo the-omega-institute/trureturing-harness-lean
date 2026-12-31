@@ -138,7 +138,7 @@ jobs:
           cmp "$report" "$RUNNER_TEMP/report-repeat.tar.gz"
           export REPORT_TEST_PAYLOAD="$RUNNER_TEMP/report"
           mkdir "$REPORT_TEST_PAYLOAD"
-          tar -xzf "$report" -C "$REPORT_TEST_PAYLOAD"
+          tar -xpzf "$report" -C "$REPORT_TEST_PAYLOAD"
           export REPORT_COMPANION="$REPORT_TEST_PAYLOAD/trureturing-compiler-publication"
           cmp "$worker" "$REPORT_TEST_PAYLOAD/trureturing-compiled-judge-runtime"
           cmp "$companion" "$REPORT_COMPANION"

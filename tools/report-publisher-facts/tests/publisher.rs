@@ -788,6 +788,14 @@ mod cases {
     }
 
     fn binding(source: &[u8], claim: Option<&str>) -> Vec<u8> {
+        let materials = ZipWriter::new(Cursor::new(Vec::new()))
+            .finish()
+            .unwrap()
+            .into_inner();
+        binding_with_materials(source, claim, materials)
+    }
+
+    fn binding_with_materials(source: &[u8], claim: Option<&str>, materials: Vec<u8>) -> Vec<u8> {
         let hash = format!("{:x}", Sha256::digest(source));
         let evidence = claim.map(|digest| format!(
             r#", "utility_refutation": {{"claim_gid": "c", "claim_source_path": "C.lean", "claim_source_sha256": "{digest}", "is_closed_negation": true, "result_gid": "r"}}"#
@@ -798,10 +806,6 @@ mod cases {
         let origin = json!({"module":"A","report_sha256":format!("{:x}",Sha256::digest(&raw)),
             "producer_sources_sha256":"a".repeat(64),"inspector_executable_sha256":"b".repeat(64),
             "input_projection":{"module":"A","schema":"stratalint-judge-input-projection-v1","inputs":[]}});
-        let materials = ZipWriter::new(Cursor::new(Vec::new()))
-            .finish()
-            .unwrap()
-            .into_inner();
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (suffix, bytes) in [
             ("", raw.into_bytes()),
@@ -885,12 +889,12 @@ mod cases {
         let source = b"theorem sample : True := True.intro\n";
         let zip = binding(source, None);
         let trace = json!({"depHash":hash,"outputs":format!("{hash}.zip")}).to_string();
-        let request = |a_trace: &[u8]| {
+        let make_request = |manifest: &str, a_trace: &[u8], a_zip: &[u8]| {
             let data = encode(
                 &fingerprint,
                 &[
                     ("shard-members.json", manifest.as_bytes()),
-                    (&a[0], &zip),
+                    (&a[0], a_zip),
                     (&a[1], hash.as_bytes()),
                     (&a[2], a_trace),
                     (&b[0], &zip),
@@ -905,6 +909,7 @@ mod cases {
                     "artifact_kind":"report","members":["A","B"],"fingerprint":fingerprint},
                 "modules":{"A":[key,"A.lean",null],"B":[key,"B.lean",null]}})
         };
+        let request = |trace: &[u8]| make_request(&manifest, trace, &zip);
         let run = |op: &str, stdin: &str, bad_lake: bool| {
             let mut child = Command::new(install.join(NAME))
                 .arg("report-restore-base")
@@ -935,6 +940,27 @@ mod cases {
         let live = dir.join(".lake/build");
         fs::write(dir.join("A.lean"), source).unwrap();
         fs::write(dir.join("B.lean"), source).unwrap();
+        // A bad source path takes precedence over a broken materials ZIP,
+        // but only once the member trace has passed.
+        let broken = binding_with_materials(source, None, b"truncated".to_vec());
+        let mut bad = make_request(&manifest, trace.as_bytes(), &broken);
+        bad["modules"].as_object_mut().unwrap().remove("B");
+        fs::remove_file(dir.join("A.lean")).unwrap();
+        symlink("B.lean", dir.join("A.lean")).unwrap();
+        rejected(call(&bad), "unsafe report source");
+        fs::remove_file(dir.join("A.lean")).unwrap();
+        fs::write(dir.join("A.lean"), source).unwrap();
+        let failure = call(&bad);
+        assert!(!failure.status.success() && failure.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&failure.stderr).contains("unsafe report source"));
+        assert!(!live.exists());
+        // Even malformed manifest rows are checked in wire order.
+        let malformed =
+            r#"{"B":{"report":true,"build":".","report_facts":false},"A":{"report":false}}"#;
+        rejected(
+            call(&make_request(malformed, trace.as_bytes(), &zip)),
+            "invalid report facts",
+        );
         // B comes first in the manifest. Its ZIP refers to A. The next
         // member's trace must not mask the first binding failure.
         let mut r = request(b"{}");

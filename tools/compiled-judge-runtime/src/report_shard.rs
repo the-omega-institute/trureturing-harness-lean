@@ -594,13 +594,14 @@ mod native {
         } else {
             (request, Names::new())
         };
-        let (members, proofs, _) = extract(request, candidates)?;
+        let (members, proofs, _) = extract(request, candidates, false)?;
         Ok(json!({"members":members,"proofs":proofs}))
     }
 
     pub(crate) fn extract(
         request: Value,
         candidates: Names,
+        wire_order: bool,
     ) -> Result<(Inventory, BTreeMap<String, Value>, Vec<String>)> {
         let (path, length, digest, key, indexed, wanted, stage): Request =
             serde_json::from_value(request)?;
@@ -617,9 +618,15 @@ mod native {
         let mut all = BTreeMap::new();
         let mut selected = BTreeMap::new();
         let mut proofs = BTreeMap::new();
-        for (name, row) in rows {
-            let keep = wanted.contains(&name);
-            let files = paths(&name, &row)?;
+        // Existing readers check rows in sorted order. The final worker
+        // must report the first malformed row in the original manifest.
+        if !wire_order {
+            order.sort_unstable();
+        }
+        for name in &order {
+            let row = &rows[name];
+            let keep = wanted.contains(name);
+            let files = paths(name, row)?;
             for file in &files {
                 if all.insert(file.clone(), keep).is_some() {
                     return Err("duplicate report file".into());
@@ -629,8 +636,8 @@ mod native {
                 if let Some(classification) = row.get("classification") {
                     proofs.insert(name.clone(), classification.clone());
                 }
-                if policy::exact_report(keep, candidates.contains(&name)) {
-                    selected.insert(name, files);
+                if policy::exact_report(keep, candidates.contains(name)) {
+                    selected.insert(name.clone(), files);
                 }
             }
         }

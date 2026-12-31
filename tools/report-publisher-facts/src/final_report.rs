@@ -192,7 +192,7 @@ mod native {
                 wanted,
                 stage
             ]);
-            let (mut groups, _, order) = report_shard::extract(request, Names::new())?;
+            let (mut groups, _, order) = report_shard::extract(request, Names::new(), true)?;
             let directory = stage.join("lean-inspector/modules");
             let inspect = |i: usize| -> Result<_> {
                 let name = &order[i];

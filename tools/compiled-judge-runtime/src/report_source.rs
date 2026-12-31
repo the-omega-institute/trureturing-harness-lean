@@ -154,17 +154,24 @@ mod native {
         Ok(row)
     }
 
-    fn matches_file(root: &Path, name: &str, expected: &str) -> Result<bool> {
+    fn checked_path(root: &Path, name: &str) -> io::Result<Option<PathBuf>> {
         let mut path = root.to_owned();
         for part in name.split('/') {
             if matches!(part, "" | "." | "..") {
-                return Ok(false);
+                return Ok(None);
             }
             path.push(part);
             if fs::symlink_metadata(&path)?.is_symlink() {
-                return Ok(false);
+                return Ok(None);
             }
         }
+        Ok(Some(path))
+    }
+
+    fn matches_file(root: &Path, name: &str, expected: &str) -> Result<bool> {
+        let Some(path) = checked_path(root, name)? else {
+            return Ok(false);
+        };
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -249,6 +256,11 @@ mod native {
         path: &str,
         utility: &Value,
     ) -> Result<()> {
+        // Match the final worker's error order. Check the source before
+        // opening the ZIP and check it again when reading its digest.
+        if !matches!(checked_path(root, path), Ok(Some(p)) if p.is_file()) {
+            return Err(format!("unsafe report source: {path}").into());
+        }
         let Documents { raw, origin, spool } = documents(archive)?;
         let (row, _) = crate::inspector_rows::validated_row(&raw)?;
         materials(&spool, &row)?;

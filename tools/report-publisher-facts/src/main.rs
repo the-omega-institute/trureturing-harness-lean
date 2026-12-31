@@ -14,8 +14,10 @@ mod catalog_rate;
 #[allow(dead_code)]
 #[path = "../../../compiler-cache/src/catalog_transport.rs"]
 mod catalog_transport;
+mod checkout;
 #[path = "../../compiled-judge-runtime/src/lake/guard.rs"]
 mod checkout_guard;
+mod checkout_request;
 mod child;
 #[path = "../../compiled-judge-runtime/src/child_group.rs"]
 mod child_group;
@@ -135,6 +137,7 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::inventory),
         ),
         (b"report-dispatch-batch", Entry::Run(handoff::run)),
+        (b"report-checkout", Entry::Run(checkout_request::run)),
         (b"report-owner-layout", Entry::Run(owner_layout::run)),
         (b"report-poll-workers", Entry::Run(poll::run)),
         (b"report-prepare-wave", Entry::Run(wave::run)),

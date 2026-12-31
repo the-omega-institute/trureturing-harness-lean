@@ -454,10 +454,45 @@ fn plan_consumed(current: u64, produced: u64, active: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
-    allowed <==> (schema && source && version && compiler && dag),
+    allowed <==> (schema@ == "lean-module-shards-v1".spec_bytes()
+        && source@ == expected@
+        && version@ == "lean-modules-".spec_bytes() + expected@
+        && kind@ == "compiler".spec_bytes()),
 ))]
-fn plan_bound(schema: bool, source: bool, version: bool, compiler: bool, dag: bool) -> bool {
-    schema && source && version && compiler && dag
+pub(crate) fn compiler_header(
+    expected: &[u8],
+    schema: &[u8],
+    source: &[u8],
+    version: &[u8],
+    kind: &[u8],
+) -> bool {
+    use crate::inspector_rows::equal_bytes;
+
+    let prefix = "lean-modules-".as_bytes();
+    if version.len() < prefix.len() {
+        return false;
+    }
+    let (tag, revision) = version.split_at(prefix.len());
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(version@ =~= tag@ + revision@);
+        if version@ == prefix@ + expected@ {
+            assert(tag@ =~= prefix@);
+            assert(revision@ =~= expected@);
+        }
+    }
+    equal_bytes(schema, "lean-module-shards-v1".as_bytes())
+        && equal_bytes(source, expected)
+        && equal_bytes(tag, prefix)
+        && equal_bytes(revision, expected)
+        && equal_bytes(kind, "compiler".as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures
+    allowed <==> (header && dag),
+))]
+fn plan_bound(header: bool, dag: bool) -> bool {
+    header && dag
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(same => ensures
@@ -1329,10 +1364,13 @@ mod native {
             bool,
         ) = serde_json::from_value(request)?;
         Ok(json!(super::plan_bound(
-            schema == "lean-module-shards-v1",
-            source == expected,
-            version == format!("lean-modules-{expected}"),
-            kind == "compiler",
+            super::compiler_header(
+                expected.as_bytes(),
+                schema.as_bytes(),
+                source.as_bytes(),
+                version.as_bytes(),
+                kind.as_bytes(),
+            ),
             dag,
         )))
     }

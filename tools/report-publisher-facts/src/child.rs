@@ -19,8 +19,11 @@ impl Drop for Managed {
 }
 
 impl Managed {
-    pub fn wait_for(mut self, seconds: u64) -> io::Result<Option<ExitStatus>> {
-        let deadline = Instant::now() + Duration::from_secs(seconds);
+    pub fn wait_for(self, seconds: u64) -> io::Result<Option<ExitStatus>> {
+        self.wait_until(Instant::now() + Duration::from_secs(seconds))
+    }
+
+    pub fn wait_until(mut self, deadline: Instant) -> io::Result<Option<ExitStatus>> {
         let mut interval = Duration::from_millis(1);
         loop {
             if let Some(status) = self.0.try_wait()? {

@@ -19,6 +19,7 @@ mod catalog_writer;
 pub(crate) use catalog_reader::run as catalogs;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use catalog_writer::run as publish;
+mod compiler_input;
 mod inventory;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use inventory::run as inventory;

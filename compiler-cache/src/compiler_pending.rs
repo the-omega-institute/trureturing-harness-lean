@@ -25,11 +25,32 @@ fn covered_dependency(fresh: bool, scheduled: bool, received: bool) -> bool {
     fresh && (scheduled || received)
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+#[cfg_attr(verus_keep_ghost, verus_spec(yes => ensures
+    yes == (resume && !coherent)
+))]
+fn historical_resume(resume: bool, coherent: bool) -> bool {
+    resume && !coherent
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(yes => ensures
     yes == (resume && !coherent && members > 0 && recovered == members)
 ))]
 fn omit_unit(resume: bool, coherent: bool, members: usize, recovered: usize) -> bool {
-    resume && !coherent && members > 0 && recovered == members
+    historical_resume(resume, coherent) && members > 0 && recovered == members
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(yes => ensures
+    yes == (resume && !coherent && has_seeds)
+))]
+fn update_seeds(resume: bool, coherent: bool, has_seeds: bool) -> bool {
+    historical_resume(resume, coherent) && has_seeds
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(yes => ensures
+    yes == (resume && coherent)
+))]
+fn retain_receipts(resume: bool, coherent: bool) -> bool {
+    resume && coherent
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
@@ -110,12 +131,18 @@ pub(crate) mod runtime {
         checked_compiler_plan, coherent_units, expand, load_splits, recover_rows, unit_entries,
         verify_checkout,
     };
+    use crate::module_publication::runtime::check_publisher;
     use crate::staged_compiler::runtime::matches_plan;
+    use serde::Serialize;
+    use serde_json::ser::{CompactFormatter, Formatter};
     use serde_json::{Map, Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        ffi::OsString,
-        io::Write,
+        env,
+        ffi::{OsStr, OsString},
+        fs,
+        io::{self, Write},
+        path::PathBuf,
         process::ExitCode,
     };
 
@@ -456,12 +483,12 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn execute(args: &[OsString]) -> Result<Value> {
-        let (path, resume) = match args {
-            [path] => (path, false),
-            [path, option] if option == "--resume" => (path, true),
-            _ => return Err("usage: compiler-pending-shards PLAN [--resume]".into()),
-        };
+    struct Selection {
+        pending: Value,
+        resume_plan: Value,
+    }
+
+    fn execute(path: &OsStr, resume: bool) -> Result<Selection> {
         let (source, mut original) = checked_compiler_plan(path)?;
         let mut plan = original.clone();
         let coherent = plan["compiler_dag"]["coherent"] == true;
@@ -470,7 +497,7 @@ pub(crate) mod runtime {
             let entries = unit_entries(&plan)?;
             let mut parts = Vec::new();
             let selected = coherent_units(&mut plan, &entries, &mut parts)?;
-            if resume {
+            if retain_receipts(resume, coherent) {
                 receipts = Some(complete_rows(&plan, &selected, &entries, &parts)?);
             }
             Some(selected)
@@ -490,7 +517,11 @@ pub(crate) mod runtime {
         if let Some(receipts) = receipts {
             pending["receipts"] = receipts;
         }
-        if resume && !coherent && original["compiler_dag"].get("seeds").is_some() {
+        if update_seeds(
+            resume,
+            coherent,
+            original["compiler_dag"].get("seeds").is_some(),
+        ) {
             let dag = &mut original["compiler_dag"];
             dag["units"] = Value::Object(remaining);
             for (field, entries) in [("rows", archives), ("owners", warm)] {
@@ -501,15 +532,126 @@ pub(crate) mod runtime {
             }
         }
         verify_checkout(&source)?;
+        Ok(Selection {
+            pending,
+            resume_plan: original,
+        })
+    }
+
+    fn query(args: &[OsString]) -> Result<Value> {
+        let (path, resume) = match args {
+            [path] => (path, false),
+            [path, option] if option == "--resume" => (path, true),
+            _ => return Err("usage: compiler-pending-shards PLAN [--resume]".into()),
+        };
+        let Selection {
+            pending,
+            resume_plan,
+        } = execute(path, resume)?;
         if resume {
-            Ok(json!({"pending":pending,"resume_plan":original}))
+            Ok(json!({"pending":pending,"resume_plan":resume_plan}))
         } else {
             Ok(pending)
         }
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
-        write_result(execute(args))
+        write_result(query(args))
+    }
+
+    // Match the coordinator's compact json.dumps output.
+    struct ResumeFormatter;
+
+    impl Formatter for ResumeFormatter {
+        fn write_string_fragment<W: ?Sized + Write>(
+            &mut self,
+            writer: &mut W,
+            fragment: &str,
+        ) -> io::Result<()> {
+            crate::observer_io::write_ascii(writer, fragment)
+        }
+
+        fn write_f64<W: ?Sized + Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
+            // Use the reader's shortest decimal digits and Python's notation rules.
+            let mut bytes = Vec::new();
+            CompactFormatter.write_f64(&mut bytes, value)?;
+            let number = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
+            let (mantissa, exponent) = match number.split_once('e') {
+                Some((mantissa, exponent)) => {
+                    (mantissa, exponent.parse::<i32>().map_err(io::Error::other)?)
+                }
+                None => (number, 0),
+            };
+            let (sign, mantissa) = mantissa
+                .strip_prefix('-')
+                .map_or(("", mantissa), |unsigned| ("-", unsigned));
+            let point = mantissa.find('.').unwrap_or(mantissa.len()) as i32 + exponent;
+            let digits = mantissa.replace('.', "");
+            let significant = digits.trim_start_matches('0');
+            let point = point - (digits.len() - significant.len()) as i32;
+            let digits = significant.trim_end_matches('0');
+            if digits.is_empty() {
+                return write!(writer, "{sign}0.0");
+            }
+            let exponent = point - 1;
+            if !(-4..16).contains(&exponent) {
+                let (first, fraction) = digits.split_at(1);
+                let dot = if fraction.is_empty() { "" } else { "." };
+                return write!(writer, "{sign}{first}{dot}{fraction}e{exponent:+03}");
+            }
+            if point <= 0 {
+                let zeros = (-point) as usize;
+                return write!(writer, "{sign}0.{:0>zeros$}{digits}", "");
+            }
+            let point = point as usize;
+            if point < digits.len() {
+                let (integer, fraction) = digits.split_at(point);
+                return write!(writer, "{sign}{integer}.{fraction}");
+            }
+            let zeros = point - digits.len();
+            write!(writer, "{sign}{digits}{:0>zeros$}.0", "")
+        }
+    }
+
+    fn resume_bytes(value: &Value) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        value.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut bytes,
+            ResumeFormatter,
+        ))?;
+        Ok(bytes)
+    }
+
+    fn prepare_resume() -> Result<()> {
+        check_publisher(false)?;
+        let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?);
+        if !temp.is_absolute() {
+            return Err("RUNNER_TEMP must be an absolute path".into());
+        }
+        let path = temp.join("module-plan.json");
+        let Selection {
+            pending,
+            resume_plan,
+        } = execute(path.as_os_str(), true)?;
+        let directory = temp.join("compiler-resume");
+        fs::create_dir_all(&directory)?;
+        fs::write(
+            directory.join("module-plan.json"),
+            resume_bytes(&resume_plan)?,
+        )?;
+        fs::write(directory.join("pending.json"), resume_bytes(&pending)?)?;
+        Ok(())
+    }
+
+    /// Prepare the compiler resume plan and pending lanes from the current source checkout.
+    pub fn prepare_command() -> ExitCode {
+        match prepare_resume() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     fn check_schedule(input: &Value) -> Result<()> {
@@ -637,7 +779,6 @@ pub(crate) mod runtime {
 
     fn batch(args: &[OsString]) -> Result<Value> {
         use crate::module_promotion::runtime::Scratch;
-        use std::fs;
         let [path, assignment, receipts, result] = args else {
             return Err("usage: run-compiler-shard-batch PLAN ASSIGNMENT RECEIPTS RESULT".into());
         };

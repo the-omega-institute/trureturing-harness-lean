@@ -11928,6 +11928,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/unit_install.rs"
         }
       ],
       "verification": {

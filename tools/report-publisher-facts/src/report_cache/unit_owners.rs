@@ -6,6 +6,14 @@ use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 type Names = BTreeSet<String>;
 
+/// Select a session directory using the installer's path and metadata checks.
+#[cfg_attr(verus_keep_ghost, verus_spec(use_parent => ensures
+    use_parent <==> (direct && named && private && linkable),
+))]
+pub(super) fn use_session(direct: bool, named: bool, private: bool, linkable: bool) -> bool {
+    direct && named && private && linkable
+}
+
 // A raw read has no fact filter. A fact read needs both keys, even when
 // the caller supplied an empty map.
 #[cfg_attr(verus_keep_ghost, verus_spec(hit =>

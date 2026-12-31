@@ -254,29 +254,42 @@ fn decoded(reply: Response<Body>) -> Result<Value> {
 pub(super) fn compiler_inventory(
     page: u64,
     remaining: impl Fn() -> Duration,
-    mut get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
-    mut wait: impl FnMut(Duration),
+    get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
+    wait: impl FnMut(Duration),
 ) -> Result<Vec<Value>> {
     let url = format!(
             "https://api.github.com/repos/the-omega-institute/trureturing/actions/caches?ref=refs%2Fheads%2Fdev&key=lean-compiler-unit-v1-&sort=created_at&direction=desc&per_page=100&page={page}"
         );
+    let label = format!("Compiler unit inventory page {page}");
+    let mut data = release_get(&label, &url, remaining, get, wait)?;
+    let Some(Value::Array(rows)) = data.get_mut("actions_caches") else {
+        return Err(Failure::invalid("invalid compiler inventory response"));
+    };
+    Ok(std::mem::take(rows))
+}
+
+// Compare and inventory share the Release client's quota and elapsed budget.
+// Neither uses the short Actions Cache timeout or follows a redirect.
+fn release_get(
+    label: &str,
+    url: &str,
+    remaining: impl Fn() -> Duration,
+    mut get: impl FnMut(&str, Duration) -> Result<Response<Body>>,
+    mut wait: impl FnMut(Duration),
+) -> Result<Value> {
     let budget = || Failure {
         inventory_wait: Some(Duration::MAX),
-        ..Failure::invalid("compiler inventory deadline exhausted")
+        ..Failure::invalid("Release read deadline exhausted")
     };
     for attempt in 0..8 {
         let timeout = remaining().min(Duration::from_secs(120));
         if timeout.is_zero() {
             return Err(budget());
         }
-        let reply = get(&url, timeout)?;
+        let reply = get(url, timeout)?;
         let code = reply.status().as_u16();
         if reply.status().is_success() {
-            let mut data = decoded(reply)?;
-            let Some(Value::Array(rows)) = data.get_mut("actions_caches") else {
-                return Err(Failure::invalid("invalid compiler inventory response"));
-            };
-            return Ok(std::mem::take(rows));
+            return decoded(reply);
         }
         let (parts, body) = reply.into_parts();
         let mut headers = std::collections::BTreeMap::new();
@@ -307,7 +320,7 @@ pub(super) fn compiler_inventory(
         let Some(seconds) = suggested else {
             return Err(Failure {
                 status: Some(code),
-                ..Failure::invalid("GitHub cache inventory unavailable")
+                ..Failure::invalid("GitHub Release read unavailable")
             });
         };
         let delay = Duration::from_secs(seconds);
@@ -315,12 +328,10 @@ pub(super) fn compiler_inventory(
             return Err(Failure {
                 status: Some(code),
                 inventory_wait: Some(delay),
-                ..Failure::invalid("compiler inventory retry budget exhausted")
+                ..Failure::invalid("Release retry budget exhausted")
             });
         }
-        eprintln!(
-            "Compiler unit inventory page {page} received HTTP {code}. Retrying in {seconds}s."
-        );
+        eprintln!("{label} received HTTP {code}. Retrying in {seconds}s.");
         wait(delay);
     }
     unreachable!("the eighth request cannot retry")
@@ -334,23 +345,41 @@ impl Http {
     // The compiler index comes from the Release reader. Its retry and timeout
     // policy differs from the Report action's own inventory.
     pub(super) fn compiler_page(&self, page: u64, deadline: Instant) -> Result<Vec<Value>> {
-        let auth = auth("GH_TOKEN")?;
         compiler_inventory(
             page,
             || deadline.saturating_duration_since(Instant::now()),
-            |url, timeout| {
-                self.agent
-                    .get(url)
-                    .config()
-                    .timeout_global(Some(timeout))
-                    .build()
-                    .header("Accept", "application/vnd.github+json")
-                    .header("Authorization", &auth)
-                    .call()
-                    .map_err(|_| Failure::interrupted())
-            },
+            self.release_reader()?,
             thread::sleep,
         )
+    }
+    pub(super) fn report_comparison(
+        &self,
+        latest: &str,
+        target: &str,
+        deadline: Instant,
+    ) -> Result<Value> {
+        let url = format!("https://api.github.com/repos/the-omega-institute/trureturing/compare/{latest}...{target}?per_page=1");
+        release_get(
+            "Report catalog ancestry",
+            &url,
+            || deadline.saturating_duration_since(Instant::now()),
+            self.release_reader()?,
+            thread::sleep,
+        )
+    }
+    fn release_reader(&self) -> Result<impl Fn(&str, Duration) -> Result<Response<Body>> + '_> {
+        let auth = auth("GH_TOKEN")?;
+        Ok(move |url: &str, timeout| {
+            self.agent
+                .get(url)
+                .config()
+                .timeout_global(Some(timeout))
+                .build()
+                .header("Accept", "application/vnd.github+json")
+                .header("Authorization", &auth)
+                .call()
+                .map_err(|_| Failure::interrupted())
+        })
     }
     pub(super) fn new() -> Self {
         let agent = Agent::config_builder()

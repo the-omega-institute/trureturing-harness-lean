@@ -165,6 +165,7 @@ mod cases {
             "report-publisher-bindings",
             "report-cache",
             "report-cache-batch",
+            "report-read-catalog",
             "report-compiler-inventory",
             "report-merge-catalog",
             "report-discover-units",
@@ -288,6 +289,26 @@ mod cases {
             .contains(r#"Report cache verified bytes {"family":"unit","blobs":0,"bytes":0}"#));
         assert_eq!(fs::read(output.join("hits.json")).unwrap(), b"{}");
         assert_eq!(fs::read(output.join("requested.json")).unwrap(), b"[]\n");
+        let catalog = |request: Value| {
+            invoke(
+                install,
+                "report-read-catalog",
+                request.to_string().as_bytes(),
+            )
+        };
+        let rev = "a".repeat(40);
+        let empty = catalog(json!({"mode":"history","mathlib":rev,"sources":[]}));
+        assert!(empty.status.success() && empty.stdout.is_empty());
+        for request in [
+            json!({"mode":"read","mathlib":rev,"for_publication":true}),
+            json!({"mode":"history","mathlib":rev,"sources":["broken"]}),
+            json!({"mode":"history","mathlib":rev,"sources":[],"endpoint":""}),
+            json!({"mode":"recovery","mathlib":rev,"source":rev,"remaining_ms":1000}),
+        ] {
+            let result = catalog(request);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+        }
         publisher_bindings(install, &words);
         observation_retry(install);
         let version = invoke(install, "--version", b"");

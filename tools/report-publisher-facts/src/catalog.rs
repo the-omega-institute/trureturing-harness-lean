@@ -1,5 +1,7 @@
 //! Select complete Report units for the current source and for inherited PR reads.
 use crate::inspector_rows::equal_bytes;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) const SCHEMA: &str = "lean-report-catalog-v1";
 use std::collections::BTreeSet;
 #[cfg(verus_keep_ghost)]
 use vstd::{laws_cmp::obeys_cmp, prelude::*};
@@ -156,7 +158,7 @@ mod runtime {
     impl Serialize for Catalog<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
             let mut map = serializer.serialize_map(None)?;
-            map.serialize_entry("schema", "lean-report-catalog-v1")?;
+            map.serialize_entry("schema", super::SCHEMA)?;
             map.serialize_entry("source", self.source)?;
             map.serialize_entry("mathlib", self.mathlib)?;
             map.serialize_entry("units", &self.units)?;

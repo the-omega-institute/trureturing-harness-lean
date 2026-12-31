@@ -20,15 +20,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Batch {
-    operation: String,
-    directory: PathBuf,
-    entries: Value,
-    source: Option<String>,
+pub(super) struct Batch {
+    pub(super) operation: String,
+    pub(super) directory: PathBuf,
+    pub(super) entries: Value,
+    pub(super) source: Option<String>,
 }
 
 #[derive(PartialEq, Debug, Clone, Copy)]
-enum Outcome {
+pub(super) enum Outcome {
     Complete,
     Interrupted,
     Timeout,
@@ -36,7 +36,7 @@ enum Outcome {
 
 // Each invocation owns its HTTP workers. Wait for them to exit, including after
 // a timeout, before reading the checkpoint or reusing the request directory.
-fn invoke(args: &[String], seconds: u64) -> Result<Outcome> {
+pub(super) fn invoke(args: &[String], seconds: u64) -> Result<Outcome> {
     let mut input = tempfile::tempfile()?;
     serde_json::to_writer(&mut input, args)?;
     input.rewind()?;
@@ -54,7 +54,7 @@ fn invoke(args: &[String], seconds: u64) -> Result<Outcome> {
     })
 }
 
-fn prepare(path: &Path, value: impl serde::Serialize, receipt: &Path) -> Result<()> {
+pub(super) fn prepare(path: &Path, value: impl serde::Serialize, receipt: &Path) -> Result<()> {
     // Preserve sorted compact JSON, ASCII escaping and the final newline.
     let json = serde_json::to_string(&value)?;
     let mut text = String::with_capacity(json.len() + 1);
@@ -90,10 +90,10 @@ fn verified_bytes(family: &str, hits: &serde_json::Map<String, Value>) {
     );
 }
 
-type Attempt<'a> = dyn FnMut(&[String], u64) -> Result<Outcome> + 'a;
+pub(super) type Attempt<'a> = dyn FnMut(&[String], u64) -> Result<Outcome> + 'a;
 
 impl Batch {
-    fn execute(
+    pub(super) fn execute(
         self,
         attempt: &mut Attempt<'_>,
         wait: impl FnMut(Duration),

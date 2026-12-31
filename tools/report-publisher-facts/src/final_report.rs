@@ -95,7 +95,7 @@ fn admitted(
         !allowed && expected == count ==>
             exists|i: usize| i < count && #[trigger] matches.ensures((i,), false),
 ))]
-fn agree(expected: usize, count: usize, matches: impl Fn(usize) -> bool) -> bool {
+pub(crate) fn agree(expected: usize, count: usize, matches: impl Fn(usize) -> bool) -> bool {
     expected == count && all_match(count, matches)
 }
 
@@ -1455,7 +1455,8 @@ mod native {
                         ]),
                         |dir, args| checkout_git(dir, args, &mask),
                     )?;
-                    Ok(())
+                    // Lake and Git may have waited after the staged-file checks.
+                    self.projection.recheck(root)
                 },
                 || mask.check(),
             );

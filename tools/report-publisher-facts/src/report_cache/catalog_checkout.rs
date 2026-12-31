@@ -1,6 +1,7 @@
 //! Read the pinned checkout for catalog siblings, one lane, or the full Report plan.
 #![cfg(not(verus_keep_ghost))]
 use super::{batch::canonical, catalog_policy::starts_object};
+use crate::interface_binding::runtime::{self as interface, Binding};
 use serde::{
     de::{DeserializeOwned, IgnoredAny},
     Deserialize, Serialize,
@@ -17,6 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Rows = BTreeMap<String, BTreeMap<String, Value>>;
 type Keys = BTreeMap<String, Option<String>>;
 
+const PROFILE: &str = ".config/mise/conf.d/reg-interface.toml";
 const HOST: &str = "TRURETURING_CACHE_RUNTIME_HOST";
 const FILES: &str = "TRURETURING_CACHE_RUNTIME_FILES";
 
@@ -80,7 +82,7 @@ impl Projection {
 }
 
 enum Scope<'a> {
-    Full,
+    Full(&'a str),
     Assigned(&'a [String]),
     Siblings(&'a [String]),
 }
@@ -166,13 +168,17 @@ pub(super) fn assigned(root: &Path, names: &[String]) -> Result<Assignment> {
 
 // Git excludes the hosted Inspector sources and package configuration.
 // Record both missing and present configuration before the planner reads it.
-fn bindings(root: &Path, manifest: &str) -> Result<BTreeMap<PathBuf, Option<[u8; 32]>>> {
+fn bindings(
+    root: &Path,
+    manifest: &str,
+    registered: Option<&Binding>,
+) -> Result<BTreeMap<PathBuf, Option<[u8; 32]>>> {
     let pin = Path::new("Meta/tools-release.json");
     let mut paths = BTreeSet::from([
         pin.to_owned(),
         PathBuf::from("lean-toolchain"),
         PathBuf::from("lake-manifest.json"),
-        PathBuf::from(".config/mise/conf.d/reg-interface.toml"),
+        PathBuf::from(PROFILE),
     ]);
     if root.join(pin).is_file() {
         let value: Value = serde_json::from_reader(fs::File::open(root.join(pin))?)?;
@@ -183,12 +189,17 @@ fn bindings(root: &Path, manifest: &str) -> Result<BTreeMap<PathBuf, Option<[u8;
         let path = PathBuf::from(format!("build/tools-releases/{sha}.tar.gz"));
         paths.insert(path);
     }
+    const CONFIG: [&str; 3] = ["lakefile.toml", "lakefile.lean", "lake-manifest.json"];
+    if let Some(binding) = registered {
+        paths.extend(binding.sources.iter().cloned());
+        paths.extend(CONFIG.map(|file| binding.config_dir.join(file)));
+    }
     for dir in [
         "tools/lean-inspector",
         "tools/lean-inspector-interface",
         "tools/lean-inspector-reg",
     ] {
-        for name in ["lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+        for name in CONFIG {
             paths.insert(Path::new(dir).join(name));
         }
         for name in manifest
@@ -205,15 +216,61 @@ fn bindings(root: &Path, manifest: &str) -> Result<BTreeMap<PathBuf, Option<[u8;
         .collect()
 }
 
+// Read the registration once per full checkout. Only the pinned planner
+// reads module keys. It returns all registered sources, including support
+// modules outside the dependency closure of the current lane.
+fn registered(root: &Path, reader: Option<&Path>) -> Result<Binding> {
+    if !reader.is_some_and(|path| path.is_absolute() && path.is_file()) {
+        return Err("missing pinned Report planner".into());
+    }
+    interface::compiler_inputs(root)?;
+    interface::workspace(root)?;
+    interface::interface_binding(root, |cmd| Ok(cmd.current_dir(root).output()?))?
+        .ok_or_else(|| "missing Reg interface registration".into())
+}
+
+fn check_registration(binding: &Binding, sources: &Sources) -> Result<()> {
+    let mut expected: Vec<_> = binding.sources.iter().map(PathBuf::as_path).collect();
+    expected.sort_unstable();
+    let mut actual = Vec::new();
+    for source in sources.values() {
+        let path = Path::new(&source.source);
+        let package = source.layout.get("package").and_then(Value::as_str);
+        if package == Some("leanInspectorInterface") || path.starts_with(&binding.source_dir) {
+            let build = source
+                .layout
+                .get("build")
+                .and_then(Value::as_str)
+                .map(Path::new);
+            if package != Some("leanInspectorInterface") || build != Some(binding.build.as_path()) {
+                return Err("wrong Reg interface package or build".into());
+            }
+            actual.push(path);
+        }
+    }
+    actual.sort_unstable();
+    if !crate::final_report::agree(expected.len(), actual.len(), |i| expected[i] == actual[i]) {
+        return Err("Reg interface sources differ from checkout".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
     let (reader, manifest) = installed()?;
     let listed = fs::read_to_string(&manifest)?;
-    let files = bindings(root, &listed)?;
+    let profile = digest(root, Path::new(PROFILE))?;
+    let registration = profile
+        .map(|_| registered(root, reader.as_deref()))
+        .transpose()?;
+    let files = bindings(root, &listed, registration.as_ref())?;
+    if files[Path::new(PROFILE)] != profile {
+        return Err("Reg interface selection changed during inventory".into());
+    }
     let (sources, mut projection, _) = query::<Sources, Projection, IgnoredAny>(
         reader.as_deref(),
         root,
         &manifest,
-        Scope::Full,
+        Scope::Full(&listed),
         Command::output,
     )?;
     let sources = sources.ok_or("missing checkout modules")?;
@@ -222,7 +279,11 @@ pub(crate) fn full(root: &Path) -> Result<(Sources, Projection)> {
     }
     projection.files = files;
     projection.recheck(root)?;
-    // Keep the planner's additional bound interface sources for every install.
+    if let Some(binding) = &registration {
+        check_registration(binding, &sources)?;
+    }
+    // Historical bundles may supply additional Inspector sources. The
+    // registered interface already has complete pre-query coverage.
     for source in sources.values() {
         let path = Path::new(&source.source);
         if path.starts_with("tools/lean-inspector")
@@ -272,9 +333,12 @@ fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
             .env(HOST, root.canonicalize()?)
             .env(
                 FILES,
-                fs::read_to_string(manifest)?
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n"),
+                match scope {
+                    Scope::Full(listed) => listed.to_owned(),
+                    _ => fs::read_to_string(manifest)?,
+                }
+                .replace("\r\n", "\n")
+                .replace('\r', "\n"),
             ),
     )?)?;
     let siblings = matches!(scope, Scope::Siblings(_));
@@ -282,7 +346,7 @@ fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
         return Err("missing checkout modules".into());
     }
     let requested = match scope {
-        Scope::Full => None,
+        Scope::Full(_) => None,
         Scope::Assigned(names) | Scope::Siblings(names) => {
             let mut ordered: Vec<_> = names.iter().map(String::as_str).collect();
             ordered.sort_unstable();
@@ -346,7 +410,7 @@ mod tests {
         fs::create_dir_all(source.parent().unwrap())?;
         fs::write(&source, "old")?;
         let mut projection: Projection = serde_json::from_str(REPORT)?;
-        projection.files = bindings(&root, name)?;
+        projection.files = bindings(&root, name, None)?;
         projection.recheck(&root)?;
         fs::write(&source, "new")?;
         assert!(projection.recheck(&root).is_err());
@@ -354,6 +418,52 @@ mod tests {
         projection.recheck(&root)?;
         fs::write(root.join("tools/lean-inspector/lakefile.lean"), "changed")?;
         assert!(projection.recheck(&root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn registration_binds_sources_and_package_files_before_keys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let src = "bound/src/Contract.lean";
+        let config = "bound/config/lakefile.lean";
+        let manifest = "bound/config/lake-manifest.json";
+        let fallback = "bound/config/lakefile.toml";
+        for path in [src, config] {
+            fs::create_dir_all(root.join(path).parent().unwrap())?;
+            fs::write(root.join(path), "first")?;
+        }
+        let binding: Binding = serde_json::from_value(serde_json::json!({
+            "revision": "a".repeat(40), "source_dir": "bound/src", "config_dir": "bound/config",
+            "build": "lean-inspector/reg-interface", "sources": [src]
+        }))?;
+        let mut projection: Projection = serde_json::from_str(REPORT)?;
+        projection.files = bindings(&root, "tools/lean-inspector/U.lean", Some(&binding))?;
+        for path in [src, config, manifest, fallback] {
+            let file = root.join(path);
+            let prior = fs::read(&file).ok();
+            fs::write(&file, "second")?;
+            assert!(projection.recheck(&root).is_err(), "{path}");
+            match prior {
+                Some(bytes) => fs::write(&file, bytes)?,
+                None => fs::remove_file(&file)?,
+            }
+            projection.recheck(&root)?;
+        }
+        let module = serde_json::json!({"source":src, "package":"leanInspectorInterface",
+            "build":"lean-inspector/reg-interface"});
+        let mut rows = serde_json::json!({"Contract":module, "D5.A":{"source":"D5/A.lean"}});
+        let check =
+            |rows: &Value| check_registration(&binding, &serde_json::from_value(rows.clone())?);
+        check(&rows)?;
+        for field in ["source", "package", "build"] {
+            rows["Contract"][field] = Value::String("other".into());
+            assert!(check(&rows).is_err(), "{field}");
+            rows["Contract"] = module.clone();
+        }
+        rows["Duplicate"] = module;
+        assert!(check(&rows).is_err());
+        assert!(check_registration(&binding, &Sources::new()).is_err());
         Ok(())
     }
 
@@ -372,7 +482,7 @@ mod tests {
                 Some(Path::new(READER)),
                 root,
                 &manifest,
-                Scope::Full,
+                Scope::Full("Inspector.lean\r\n"),
                 |cmd| {
                     calls += 1;
                     assert_eq!(cmd.get_program(), OsStr::new(READER));

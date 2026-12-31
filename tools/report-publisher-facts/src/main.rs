@@ -35,6 +35,8 @@ mod inspector_material;
 mod inspector_origin;
 #[path = "../../compiled-judge-runtime/src/inspector_rows.rs"]
 mod inspector_rows;
+#[path = "../../../compiler-cache/src/interface_binding.rs"]
+mod interface_binding;
 #[path = "../../compiled-judge-runtime/src/lane_distribution.rs"]
 mod lane_distribution;
 mod observation;

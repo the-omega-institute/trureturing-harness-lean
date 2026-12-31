@@ -205,7 +205,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     bind(
         "DISPATCH",
         r.coordinator,
-        &["report-dispatch", "report-workers"],
+        &[
+            "report-dispatch",
+            "report-workers",
+            "report-assignment-name",
+        ],
     );
     bind("PHASE", r.coordinator, &["report-phase"]);
     bind(
@@ -218,7 +222,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         r.coordinator,
         &["report-session", "report-writer", "report-plan-artifact"],
     );
-    bind("WORKER_OWNER", r.worker, &["report-worker-owner"]);
+    bind(
+        "WORKER_OWNER",
+        r.worker,
+        &["report-worker-owner", "report-verify-worker"],
+    );
     bind("WAVE", r.wave, &["report-wave"]);
     bind(
         "READY_WAVE",

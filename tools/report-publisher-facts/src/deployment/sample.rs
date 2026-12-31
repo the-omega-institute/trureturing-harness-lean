@@ -39,6 +39,7 @@ pub(super) use runtime::{modules, units};
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::super::{mark_updated, Api, Result};
+    use crate::assignment::sample_label as label;
     use crate::report_inventory::native::Domain;
     use serde_json::{json, Value};
     use std::{
@@ -48,28 +49,6 @@ mod runtime {
     };
 
     type Counters = [u64; 4];
-
-    fn label(name: &str) -> Option<(u64, &str, Counters)> {
-        let (batch, rest) = name.split_once("-source-")?;
-        if batch.starts_with('0') || !batch.bytes().all(|v| v.is_ascii_digit()) {
-            return None;
-        }
-        let (source, mut rest) = rest.split_at_checked(40)?;
-        let mut counts = [0; 4];
-        for (slot, part) in counts
-            .iter_mut()
-            .zip(["-ready-", "-cached-", "-modules-", "-shards-"])
-        {
-            rest = rest.strip_prefix(part)?;
-            let end = rest.bytes().take_while(u8::is_ascii_digit).count();
-            *slot = rest[..end].parse().ok()?;
-            rest = &rest[end..];
-        }
-        if !rest.is_empty() {
-            return None;
-        }
-        Some((batch.parse().ok()?, source, counts))
-    }
 
     pub(crate) fn units(
         api: &mut dyn Api,
@@ -83,7 +62,7 @@ mod runtime {
             None,
             false,
         )?;
-        let prefix = format!("report-work-{phase}-");
+        let prefix = crate::archives::report_phase_prefix(phase);
         let mut best = None;
         for artifact in listing["artifacts"]
             .as_array()

@@ -3,6 +3,7 @@
 // Build the publisher's handlers directly. No generic launcher or worker workspace.
 #[path = "../../compiled-judge-runtime/src/archives.rs"]
 mod archives;
+mod assignment;
 mod bindings;
 mod cache;
 mod catalog;
@@ -13,6 +14,8 @@ mod child;
 mod composition;
 mod deployment;
 mod discovery;
+mod dispatch;
+mod dispatch_read;
 mod final_report;
 #[path = "../../compiled-judge-runtime/src/frontier.rs"]
 mod frontier;
@@ -72,7 +75,7 @@ fn main() -> std::process::ExitCode {
         Cache,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 22] = [
+    let entries: [(&[u8], Entry); 24] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
@@ -94,6 +97,8 @@ fn main() -> std::process::ExitCode {
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
         (b"report-discover-units", Entry::Run(discovery::run)),
+        (b"report-assignment-name", Entry::Run(assignment::run)),
+        (b"report-verify-worker", Entry::Run(dispatch::run)),
         (b"report-deployment", Entry::Run(deployment::run)),
         (b"report-observation-retry", Entry::Run(observation::run)),
         (b"report-fact-inputs", Entry::Run(inputs::run)),

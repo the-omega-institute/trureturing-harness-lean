@@ -133,7 +133,7 @@ mod cases {
     }
 
     pub(super) fn invoke(install: &Path, name: &str, input: &[u8]) -> Output {
-        let mut child = Command::new(install.join(NAME))
+        let child = Command::new(install.join(NAME))
             .env_clear()
             .env("PATH", "")
             .arg(name)
@@ -142,8 +142,18 @@ mod cases {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        child.wait_with_output().unwrap()
+        finish(child, input)
+    }
+
+    fn finish(mut child: Child, input: &[u8]) -> Output {
+        let sent = child.stdin.take().unwrap().write_all(input);
+        let output = child.wait_with_output().unwrap();
+        // Rejection can close stdin before the parent writes the request.
+        if let Err(error) = sent {
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert!(output.status.code().is_some_and(|code| code != 0));
+        }
+        output
     }
 
     pub(super) fn lines(install: &Path, name: &str, input: &[u8]) -> Vec<Value> {
@@ -884,55 +894,129 @@ mod cases {
         })
     }
 
-    fn prepare_wave_regroups_published_reads(check: &impl Fn(&Value, Value)) {
+    const WAVE_MATHLIB: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn wave_fixture_digest(value: &str) -> String {
+        format!("{:x}", Sha256::digest(value.as_bytes()))
+    }
+
+    fn prepare_wave_units(
+        install: &Path,
+        receipts: &[(&str, Vec<String>)],
+        facts: &Value,
+    ) -> Value {
+        let rows: Vec<_> = receipts
+            .iter()
+            .map(|(key, members)| {
+                let plan: Vec<_> = members
+                    .iter()
+                    .map(|name| {
+                        json!([name, true, wave_fixture_digest(name), facts[name.as_str()]])
+                    })
+                    .collect();
+                json!([key, plan, {"sha256": wave_fixture_digest(key), "bytes": 87}])
+            })
+            .collect();
+        let request = json!([true, WAVE_MATHLIB, rows]);
+        let [units]: [Value; 1] = lines(
+            install,
+            "report-select-units",
+            request.to_string().as_bytes(),
+        )
+        .try_into()
+        .unwrap();
+        units
+    }
+
+    fn prepare_wave_shard(install: &Path, group: &str, names: &[String]) -> Value {
+        let members: Vec<_> = names
+            .iter()
+            .map(|name| (name, wave_fixture_digest(name)))
+            .collect();
+        let request = json!([
+            "report-row",
+            [WAVE_MATHLIB, format!("v4.31.0-{group}.tar.gz"), members]
+        ]);
+        let [row]: [Value; 1] = lines(
+            install,
+            "report-archive-checks",
+            request.to_string().as_bytes(),
+        )
+        .try_into()
+        .unwrap();
+        row
+    }
+
+    fn prepare_wave_published_reads(install: &Path, check: &impl Fn(&Value, Value)) {
         let mut request = prepare_wave_request();
-        let mut units = json!({});
-        for key in ["d", "b", "c", "a"] {
-            let members: Vec<_> = (0..32).map(|i| format!("{key}.M{i}")).collect();
-            for name in &members {
+        let keys = ["a", "b", "c", "d"].map(|key| key.repeat(64));
+        let [a, b, c, d] = keys.each_ref().map(String::as_str);
+        let receipts = [a, b, c, d].map(|key| {
+            let prefix = &key[..1];
+            (
+                key,
+                (0..32)
+                    .map(|i| format!("{prefix}.M{i:02}"))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let mut available = Vec::new();
+        for (_, members) in &receipts {
+            for name in members {
                 request["targets"][name.as_str()] = json!({"deps": [], "report_inputs": [name]});
                 request["modules"][name.as_str()] = json!([
                     format!("{}.lean", name.replace('.', "/")),
                     ".lake/build",
                     null
                 ]);
+                available.push(name.as_str());
             }
-            let row =
-                json!({"id": key.repeat(64), "members": members, "fingerprint": "f".repeat(64)});
-            request["units"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!([key, row]));
-            units[key] = row;
         }
-        // The initial lanes are [a, b] and [c, d]. Both pairings would make
-        // each initial lane read both archives, even with no usable compiler.
-        request["published"] = json!(["right", "left"]);
-        let members = |[a, b]: [&str; 2]| {
-            let mut names = units[a]["members"].as_array().unwrap().clone();
-            names.extend_from_slice(units[b]["members"].as_array().unwrap());
+        // The compiler receipts for all paired members have been confirmed.
+        request["available"] = json!(available);
+        request["published"] = json!(["left", "right"]);
+        request["units"] = prepare_wave_units(install, &receipts, &json!({}));
+        let units = Value::Object(
+            request["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pair| (pair[0].as_str().unwrap().to_owned(), pair[1].clone()))
+                .collect(),
+        );
+        let members = |[first, second]: [&str; 2]| {
+            let mut names: Vec<_> = [first, second]
+                .into_iter()
+                .flat_map(|key| units[key]["members"].as_array().unwrap())
+                .map(|name| name.as_str().unwrap().to_owned())
+                .collect();
+            names.sort_unstable();
             names
         };
         let lane = |keys: [&str; 2], shard: &str| {
-            let [a, b] = keys;
-            let mut names = members(keys);
-            names.sort_unstable_by(|left, right| left.as_str().cmp(&right.as_str()));
+            let [first, second] = keys;
             json!({
-                "modules": names, "owners": [], "units": keys,
-                "unit_ids": {(a): units[a]["id"], (b): units[b]["id"]},
+                "modules": members(keys), "owners": [], "units": keys,
+                "unit_ids": {(first): units[first]["id"], (second): units[second]["id"]},
                 "read_units": [], "addresses": {}, "source_shards": [shard],
                 "previous": [], "legacy": []
             })
         };
-        for (left, right) in [(["a", "c"], ["b", "d"]), (["b", "c"], ["a", "d"])] {
+        // The initial lanes are [a, b] and [c, d]. The crossing cases save
+        // two downloads. Swapping the last case's lanes would save none.
+        for (left, right, expected_lanes) in [
+            ([a, c], [b, d], [([a, c], "left"), ([b, d], "right")]),
+            ([b, c], [a, d], [([b, c], "left"), ([a, d], "right")]),
+            ([c, d], [a, b], [([a, b], "right"), ([c, d], "left")]),
+        ] {
             request["paired"] = json!({
-                "left": {"members": members(left), "asset": "left.tar.gz-report", "bytes": 101},
-                "right": {"members": members(right), "asset": "right.tar.gz-report", "bytes": 202}
+                "left": prepare_wave_shard(install, "left", &members(left)),
+                "right": prepare_wave_shard(install, "right", &members(right))
             });
             check(
                 &request,
                 json!({
-                    "lanes": [lane(left, "left"), lane(right, "right")],
+                    "lanes": expected_lanes.map(|(keys, shard)| lane(keys, shard)),
                     "reuse": {
                         "modules": request["modules"], "shards": request["paired"],
                         "cached": {}, "units": units
@@ -943,45 +1027,81 @@ mod cases {
         }
     }
 
-    fn prepare_wave_mixed_evidence(check: &impl Fn(&Value, Value), reject: &impl Fn(&str, &Value)) {
-        let hot_id = "a".repeat(64);
-        let archive_digest = "b".repeat(64);
-        let source = "c".repeat(40);
-        let address = format!("lean-report-unit-v1-{hot_id}-{archive_digest}-101-{source}");
-        let root_fact = "1".repeat(64);
-        let hot_fact = "2".repeat(64);
-        let fresh_fact = "3".repeat(64);
-        let blocked_fact = "4".repeat(64);
-        let hot = json!({
-            "id": hot_id, "members": ["D5.CachedSibling", "D5.Cached"],
-            "facts": {"D5.Cached": hot_fact}
-        });
-        let cold = json!({
-            "id": "d".repeat(64), "members": ["D5.Previous", "D5.Fresh", "D5.Legacy"],
-            "facts": {"D5.Fresh": fresh_fact}, "compiler_receipt": ["1".repeat(64), "2".repeat(64), 87]
-        });
-        let blocked = json!({
-            "id": "e".repeat(64), "members": ["D5.Blocked"], "facts": {"D5.Blocked": blocked_fact}
-        });
-        let physical = json!({
-            "members": ["D5.Physical", "D5.Cached"], "asset": "ready.tar.gz-report",
-            "bytes": 303, "artifact_kind": "report"
-        });
+    fn prepare_wave_mixed_evidence(
+        install: &Path,
+        check: &impl Fn(&Value, Value),
+        reject: &impl Fn(&str, &Value),
+    ) {
         let targets = json!({
-            "D5.Blocked": {"deps": ["D5.Bridge"], "report_inputs": ["D5.Blocked", "D5.Bridge"]},
+            "D5.Blocked": {"deps": ["D5.Bridge"], "report_inputs": ["D5.Blocked"]},
             "D5.Bridge": {"deps": ["D5.Root"]},
             "D5.Busy": {"deps": [], "report_inputs": ["D5.Busy"]},
             "D5.Cached": {"deps": [], "report_inputs": ["D5.Cached"]},
             "D5.CachedSibling": {"deps": [], "report_inputs": ["D5.CachedSibling"]},
-            "D5.Fresh": {"deps": [], "report_inputs": ["D5.Fresh"]},
-            "D5.Legacy": {"deps": [], "report_inputs": ["D5.Legacy"]},
+            "D5.Fresh": {"deps": [], "report_inputs": ["D5.Fresh", "Reg.Claim"]},
+            "D5.Legacy": {"deps": ["D5.Bridge"], "report_inputs": ["D5.Legacy"]},
             "D5.Physical": {"deps": [], "report_inputs": ["D5.Physical"]},
-            "D5.Previous": {"deps": [], "report_inputs": ["D5.Previous"]},
-            "D5.Root": {"deps": [], "report_inputs": ["D5.Root"]}
+            "D5.Previous": {"deps": ["D5.Bridge"], "report_inputs": ["D5.Previous"]},
+            "D5.Root": {"deps": [], "report_inputs": ["D5.Root"]},
+            "Reg.Claim": {"deps": []}
         });
-        let modules: serde_json::Map<_, _> = targets
-            .as_object()
-            .unwrap()
+        let target_rows = targets.as_object().unwrap();
+        let graph: serde_json::Map<_, _> = target_rows
+            .iter()
+            .map(|(name, row)| (name.clone(), row["deps"].clone()))
+            .collect();
+        let reports: serde_json::Map<_, _> = target_rows
+            .iter()
+            .filter_map(|(name, row)| Some((name.clone(), row.get("report_inputs")?.clone())))
+            .collect();
+        let report_keys: serde_json::Map<_, _> = reports
+            .keys()
+            .map(|name| (name.clone(), json!(wave_fixture_digest(name))))
+            .collect();
+        let fact_request = json!([null, graph, reports, report_keys]);
+        let [fact_reply]: [Value; 1] = lines(
+            install,
+            "report-fact-inputs",
+            fact_request.to_string().as_bytes(),
+        )
+        .try_into()
+        .unwrap();
+        let [facts, fact_parents] = fact_reply.as_array().unwrap().as_slice() else {
+            panic!("invalid fact graph reply: {fact_reply}");
+        };
+        let root_fact = &facts["D5.Root"];
+
+        let keys = ["e", "c", "d", "b"].map(|digit| digit.repeat(64));
+        let [hot_key, cold_key, busy_key, blocked_key] = keys.each_ref().map(String::as_str);
+        let receipts = [
+            (
+                hot_key,
+                ["D5.CachedSibling", "D5.Cached"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            (
+                cold_key,
+                ["D5.Previous", "D5.Fresh", "D5.Legacy"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            (busy_key, vec!["D5.Busy".to_owned()]),
+            (blocked_key, vec!["D5.Blocked".to_owned()]),
+        ];
+        let units = prepare_wave_units(install, &receipts, facts);
+        let (hot, cold, blocked) = (&units[0][1], &units[1][1], &units[3][1]);
+        let hot_id = hot["id"].as_str().unwrap();
+        let archive_digest = "b".repeat(64);
+        let source = "c".repeat(40);
+        let address = format!("lean-report-unit-v1-{hot_id}-{archive_digest}-101-{source}");
+        let physical = prepare_wave_shard(
+            install,
+            "ready",
+            &["D5.Physical".to_owned(), "D5.Cached".to_owned()],
+        );
+        let busy_shard = prepare_wave_shard(install, "busy", &["D5.Busy".to_owned()]);
+        let modules: serde_json::Map<_, _> = target_rows
             .keys()
             .map(|name| {
                 let path = format!("{}.lean", name.replace('.', "/"));
@@ -989,32 +1109,30 @@ mod cases {
                 (name.clone(), json!([path, ".lake/build", utility]))
             })
             .collect();
+        // All selected compiler unit members have receipts. The inherited root
+        // is still unavailable, so Legacy and Previous need their exact Report reads.
         let request = json!({
             "workers": 2, "shards_per_batch": 4, "targets": targets, "modules": modules,
             "available": [
-                "D5.Physical", "D5.Fresh", "D5.Cached", "D5.CachedSibling",
-                "D5.Busy", "D5.Bridge", "D5.Blocked"
+                "D5.Blocked", "D5.Bridge", "D5.Busy", "D5.Cached", "D5.CachedSibling",
+                "D5.Fresh", "D5.Legacy", "D5.Physical", "D5.Previous", "Reg.Claim"
             ],
             "exclude": ["D5.Busy"],
-            "units": [
-                ["hot", hot], ["cold", cold],
-                ["busy", {"id": "f".repeat(64), "members": ["D5.Busy"]}], ["blocked", blocked]
-            ],
-            "cached": {"hot": address},
-            "paired": {"ready": physical, "busy": {"members": ["D5.Busy"], "asset": "busy.tar.gz-report"}},
-            "published": [], "previous": ["D5.Previous", "D5.Physical", "D5.Busy"],
-            "legacy": ["D5.Legacy", "D5.Busy"],
-            "facts": {"D5.Root": root_fact, "D5.Cached": hot_fact, "D5.Fresh": fresh_fact, "D5.Blocked": blocked_fact},
-            "fact_parents": {"D5.Root": [], "D5.Cached": [], "D5.Fresh": [], "D5.Blocked": ["D5.Root"]}
+            "units": units,
+            "cached": {(hot_key): address},
+            "paired": {"ready": physical, "busy": busy_shard},
+            "published": [], "previous": ["D5.Busy", "D5.Physical", "D5.Previous"],
+            "legacy": ["D5.Busy", "D5.Legacy"],
+            "facts": facts, "fact_parents": fact_parents
         });
         let expected = json!({
             "lanes": [{
                 "modules": ["D5.Cached", "D5.Physical"], "owners": ["ready"],
-                "unit_ids": {}, "read_units": ["hot"], "addresses": {(hot_id): address},
+                "unit_ids": {}, "read_units": [hot_key], "addresses": {(hot_id): address},
                 "source_shards": [], "previous": ["D5.Physical"], "legacy": []
             }, {
-                "modules": ["D5.Fresh", "D5.Legacy", "D5.Previous"], "owners": [], "units": ["cold"],
-                "unit_ids": {"cold": cold["id"]}, "read_units": [], "addresses": {},
+                "modules": ["D5.Fresh", "D5.Legacy", "D5.Previous"], "owners": [], "units": [cold_key],
+                "unit_ids": {(cold_key): cold["id"]}, "read_units": [], "addresses": {},
                 "source_shards": [], "previous": ["D5.Previous"], "legacy": ["D5.Legacy"]
             }],
             "reuse": {
@@ -1025,8 +1143,11 @@ mod cases {
                     "D5.Physical": ["D5/Physical.lean", ".lake/build", null],
                     "D5.Previous": ["D5/Previous.lean", ".lake/build", null]
                 },
-                "shards": {"ready": physical}, "cached": {}, "units": {"cold": cold, "hot": hot},
-                "fact_parents": {"D5.Fresh": {}}
+                "shards": {"ready": physical}, "cached": {}, "units": {(cold_key): cold, (hot_key): hot},
+                "fact_parents": {
+                    "D5.Fresh": {}, "D5.Legacy": {"D5.Root": root_fact},
+                    "D5.Previous": {"D5.Root": root_fact}
+                }
             },
             "observation": [4, 1, 2, 0]
         });
@@ -1049,7 +1170,7 @@ mod cases {
                 "cached address with a different unit ID",
                 "cached",
                 json!({
-                    "hot": format!("lean-report-unit-v1-{}-{archive_digest}-101-{source}", "0".repeat(64))
+                    (hot_key): format!("lean-report-unit-v1-{}-{archive_digest}-101-{source}", "0".repeat(64))
                 }),
             ),
         ] {
@@ -1058,7 +1179,7 @@ mod cases {
             reject(case, &invalid);
         }
         let mut invalid = request.clone();
-        invalid["units"][2][0] = json!("cold");
+        invalid["units"][2][0] = json!(cold_key);
         reject("duplicate receipt key", &invalid);
         let mut invalid = request.clone();
         invalid["units"][2][1]["members"] = json!(["D5.Fresh"]);
@@ -1091,11 +1212,11 @@ mod cases {
         let mut expected = expected;
         expected["lanes"][1]["modules"] =
             json!(["D5.Blocked", "D5.Fresh", "D5.Legacy", "D5.Previous"]);
-        expected["lanes"][1]["units"] = json!(["blocked", "cold"]);
-        expected["lanes"][1]["unit_ids"]["blocked"] = blocked["id"].clone();
+        expected["lanes"][1]["units"] = json!([blocked_key, cold_key]);
+        expected["lanes"][1]["unit_ids"][blocked_key] = blocked["id"].clone();
         expected["reuse"]["modules"]["D5.Blocked"] =
             json!(["D5/Blocked.lean", ".lake/build", null]);
-        expected["reuse"]["units"]["blocked"] = blocked;
+        expected["reuse"]["units"][blocked_key] = blocked.clone();
         expected["reuse"]["fact_parents"]["D5.Blocked"] = json!({"D5.Root": root_fact});
         let mut invalid = recovered.clone();
         invalid["facts"].as_object_mut().unwrap().remove("D5.Root");
@@ -1106,7 +1227,7 @@ mod cases {
     fn prepare_wave(install: &Path) {
         let dir = tempfile::tempdir_in(install.parent().unwrap()).unwrap();
         let run = |extra: &[&str], input: &[u8]| {
-            let mut child = Command::new(install.join(NAME))
+            let child = Command::new(install.join(NAME))
                 .arg("report-prepare-wave")
                 .args(extra)
                 .current_dir(dir.path())
@@ -1118,10 +1239,7 @@ mod cases {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            if let Err(error) = child.stdin.take().unwrap().write_all(input) {
-                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-            }
-            child.wait_with_output().unwrap()
+            finish(child, input)
         };
         let check = |request: &Value, expected: Value| {
             let out = run(&[], &serde_json::to_vec(request).unwrap());
@@ -1140,16 +1258,18 @@ mod cases {
             );
             assert!(out.stdout.is_empty(), "{case}: {out:?}");
         };
-        prepare_wave_regroups_published_reads(&check);
-        prepare_wave_mixed_evidence(&check, &|case, request| {
+        prepare_wave_published_reads(install, &check);
+        prepare_wave_mixed_evidence(install, &check, &|case, request| {
             reject(case, run(&[], &serde_json::to_vec(request).unwrap()));
         });
-        let mut empty = prepare_wave_request();
+        let mut pending = prepare_wave_request();
+        pending["targets"]["D5.Pending"] = json!({"deps": [], "report_inputs": ["D5.Pending"]});
+        pending["modules"]["D5.Pending"] = json!(["D5/Pending.lean", ".lake/build", null]);
         for bound in [1, 64] {
-            empty["workers"] = json!(bound);
-            empty["shards_per_batch"] = json!(bound);
+            pending["workers"] = json!(bound);
+            pending["shards_per_batch"] = json!(bound);
             check(
-                &empty,
+                &pending,
                 json!({
                     "lanes": [], "reuse": {"modules": {}, "shards": {}, "cached": {}, "units": {}},
                     "observation": [0, 0, 0, 0]
@@ -1157,11 +1277,11 @@ mod cases {
             );
         }
         reject("array request", run(&[], b"[]\n"));
-        let doubled = format!("{empty}\n{empty}\n");
+        let doubled = format!("{pending}\n{pending}\n");
         reject("two request objects", run(&[], doubled.as_bytes()));
         reject(
             "extra command argument",
-            run(&["extra"], &serde_json::to_vec(&empty).unwrap()),
+            run(&["extra"], &serde_json::to_vec(&pending).unwrap()),
         );
     }
 

@@ -112,7 +112,7 @@ mod native {
     use std::{
         collections::{BTreeMap, BTreeSet},
         error::Error,
-        io,
+        io::{self, BufWriter, Read, Write},
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -279,11 +279,15 @@ mod native {
     }
 
     pub(crate) fn run() -> Result<()> {
-        let input: Value = serde_json::from_reader(io::stdin().lock())?;
+        let mut bytes = Vec::new();
+        io::stdin().lock().read_to_end(&mut bytes)?;
+        let input: Value = serde_json::from_slice(&bytes)?;
+        drop(bytes);
         let output = project(&input)?;
-        let mut out = io::stdout().lock();
+        let mut out = BufWriter::new(io::stdout().lock());
         serde_json::to_writer(&mut out, &output)?;
-        std::io::Write::write_all(&mut out, b"\n")?;
+        out.write_all(b"\n")?;
+        out.flush()?;
         Ok(())
     }
 }

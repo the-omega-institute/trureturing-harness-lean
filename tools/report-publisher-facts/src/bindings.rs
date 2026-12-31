@@ -106,20 +106,43 @@ fn first_missing(required: &[&[u8]], words: &[&[u8]]) -> Option<usize> {
     None
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> op == Operation::Publish || op == Operation::Reuse || op == Operation::Backfill,
+))]
+fn writes_units(op: Operation) -> bool {
+    matches!(
+        op,
+        Operation::Publish | Operation::Reuse | Operation::Backfill
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
-    use serde_json::{json, Value};
-    use std::io;
-    let (name, commands, published): (String, Vec<String>, bool) =
-        serde_json::from_reader(io::stdin().lock())?;
-    let op = match name.as_str() {
+fn operation(name: &str) -> Result<Operation, Box<dyn std::error::Error>> {
+    Ok(match name {
         "coordinate" => Operation::Coordinate,
         "publish" => Operation::Publish,
         "reuse" => Operation::Reuse,
         "backfill" => Operation::Backfill,
         "finalize-lane" => Operation::Finalize,
         _ => return Err("unknown Report publisher operation".into()),
-    };
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn require_unit_writer(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if !writes_units(operation(name)?) {
+        return Err("This Report operation cannot publish units".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{json, Value};
+    use std::io;
+    let (name, commands, published): (String, Vec<String>, bool) =
+        serde_json::from_reader(io::stdin().lock())?;
+    let op = operation(&name)?;
     let words: Vec<_> = commands.iter().map(String::as_bytes).collect();
     let has = |name: &str| first_missing(&[name.as_bytes()], &words).is_none();
     let r = readers(

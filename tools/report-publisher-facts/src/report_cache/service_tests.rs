@@ -14,7 +14,7 @@ use std::{
     sync::Mutex,
 };
 
-const SOURCE: &str = "ad653c9183be609d7bd58c80280216b288550a80";
+pub(super) const SOURCE: &str = "ad653c9183be609d7bd58c80280216b288550a80";
 fn digest(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }

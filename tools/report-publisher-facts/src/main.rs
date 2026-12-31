@@ -71,7 +71,7 @@ fn main() -> std::process::ExitCode {
         Cache,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 20] = [
+    let entries: [(&[u8], Entry); 21] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
@@ -83,6 +83,7 @@ fn main() -> std::process::ExitCode {
             b"report-restore-units",
             Entry::Run(report_cache::restore_units),
         ),
+        (b"report-save-units", Entry::Run(report_cache::save_units)),
         (b"report-publish-catalog", Entry::Run(report_cache::publish)),
         (
             b"report-compiler-inventory",

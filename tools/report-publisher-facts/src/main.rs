@@ -62,6 +62,8 @@ mod report_trace;
 mod scoped_install;
 mod selection;
 mod units;
+mod wave;
+mod wave_inputs;
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
@@ -75,7 +77,7 @@ fn main() -> std::process::ExitCode {
         Cache,
         Run(fn() -> Result<(), Box<dyn std::error::Error>>),
     }
-    let entries: [(&[u8], Entry); 24] = [
+    let entries: [(&[u8], Entry); 25] = [
         (b"--help", Entry::Help),
         (b"--version", Entry::Version),
         (b"report-publisher-bindings", Entry::Run(bindings::run)),
@@ -94,6 +96,7 @@ fn main() -> std::process::ExitCode {
             b"report-compiler-inventory",
             Entry::Run(report_cache::inventory),
         ),
+        (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
         (b"report-discover-units", Entry::Run(discovery::run)),

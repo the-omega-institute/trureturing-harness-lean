@@ -34,6 +34,10 @@ lean-build-cache = { git = "https://github.com/the-omega-institute/lean-build-ca
 unicode-general-category = "1.1.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2", "bzip2", "lzma", "zstd"] }
 
+# Use the accelerated SHA-256 backend for Inspector material on ARM64.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
 

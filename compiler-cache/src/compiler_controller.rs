@@ -2,6 +2,13 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(matrix => ensures
+    matrix == (requested && source@ != single_only@)
+))]
+fn use_matrix(requested: bool, source: &[u8], single_only: &[u8]) -> bool {
+    requested && !crate::publication_policy::equal_bytes(source, single_only)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(work => ensures
     work == (waiting > 0 || lanes > 0 || active > 0)
 ))]
@@ -68,7 +75,7 @@ pub(crate) mod runtime {
         compiler_pending::runtime as pending,
         compiler_status::runtime::{Progress, Snapshot},
         module_publication::runtime::check_publisher,
-        observer_io::Scratch,
+        observer_io::{Scratch, digest},
     };
     use serde_json::{Map, Value, json};
     use std::{
@@ -83,6 +90,19 @@ pub(crate) mod runtime {
     type Keys = BTreeSet<String>;
     type Lanes = BTreeSet<usize>;
     type Failure = (u64, usize, String, Value, String);
+
+    // This source action accepts units and shards, but cannot unpack a matrix.
+    const SINGLE_ONLY: &[u8] = b"c96c126ecf466a54874d29dbf6026e23136960e339cb198ff6aa273dbe999637";
+
+    fn source_matrix(requested: bool) -> Result<bool> {
+        if !requested {
+            return Ok(false);
+        }
+        let file = fs::File::open(".github/actions/lean-cache-shards/run.mjs")
+            .map_err(|e| format!("cannot read compiler source action: {e}"))?;
+        let hash = digest(file)?;
+        Ok(use_matrix(requested, hash.as_bytes(), SINGLE_ONLY))
+    }
 
     fn positive(name: &str) -> Result<Option<usize>> {
         let Some(raw) = env::var_os(name).filter(|v| !v.is_empty()) else {
@@ -553,7 +573,7 @@ pub(crate) mod runtime {
 
     fn coordinate() -> Result<()> {
         check_publisher(false)?;
-        let limits = Limits {
+        let mut limits = Limits {
             maximum: positive("COMPILER_MAX_ACTIVE")?,
             units: positive("COMPILER_UNITS_PER_BATCH")?.unwrap_or(3),
             shards: positive("COMPILER_SHARDS_PER_BATCH")?.unwrap_or(1),
@@ -583,6 +603,7 @@ pub(crate) mod runtime {
                 let attempt = positive("GITHUB_RUN_ATTEMPT")?
                     .ok_or("missing parent attempt")?
                     .try_into()?;
+                limits.matrix = source_matrix(limits.matrix)?;
                 let api = Children::new(&env::var("GITHUB_REPOSITORY")?, parent, attempt)?;
                 Publisher {
                     api,
@@ -610,6 +631,16 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn source_protocol_limits_but_never_enables_matrix_dispatch() {
+            let mut other = SINGLE_ONLY.to_vec();
+            *other.last_mut().unwrap() = b'8';
+            assert!(!use_matrix(true, SINGLE_ONLY, SINGLE_ONLY));
+            assert!(!use_matrix(false, SINGLE_ONLY, SINGLE_ONLY));
+            assert!(!use_matrix(false, &other, SINGLE_ONLY));
+            assert!(use_matrix(true, &other, SINGLE_ONLY));
+        }
 
         #[test]
         fn a_failed_matrix_refresh_preserves_siblings_and_limits_retries() {

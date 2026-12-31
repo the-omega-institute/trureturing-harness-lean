@@ -4036,6 +4036,10 @@ mod compiler_loop {
             ("matrix", ""),
             ("idle", ""),
             ("unprotected", "protected dev"),
+            (
+                "missing-source-action",
+                "cannot read compiler source action",
+            ),
             ("reject", "HTTP 422"),
             ("rerun", "untrusted compiler workflow run"),
             ("duplicate", "ambiguous or untrusted job"),
@@ -4053,6 +4057,16 @@ mod compiler_loop {
             if case == "single" {
                 fs::create_dir(d.0.join("controller")).unwrap();
                 symlink("controller", d.0.join("release-workflow")).unwrap();
+            }
+            if !matches!(
+                case,
+                "single" | "idle" | "unprotected" | "missing-source-action"
+            ) {
+                fs::create_dir_all(d.0.join(".github/actions/lean-cache-shards")).unwrap();
+                d.file(
+                    ".github/actions/lean-cache-shards/run.mjs",
+                    "// Matrix-capable source action fixture.\n",
+                );
             }
             fs::create_dir_all(d.0.join("release-workflow/Meta/publisher-dispatch")).unwrap();
             d.file("release-workflow/Meta/publisher-dispatch/mise.toml", "");
@@ -4096,8 +4110,8 @@ mod compiler_loop {
                 pending["units"] = json!([key]);
                 pending["lane_units"]["0"] = json!([key]);
             }
-            d.file("compiler-resume/module-plan.json", plan.to_string());
-            d.file("compiler-resume/pending.json", pending.to_string());
+            let plan_path = d.file("compiler-resume/module-plan.json", plan.to_string());
+            let pending_path = d.file("compiler-resume/pending.json", pending.to_string());
             let mut cmd = publication_with(&d, "coordinate-compiler", "compiler", program);
             cmd.env("TRACE_COMPILER_LOOP", case)
                 .env("GITHUB_RUN_ID", "900")
@@ -4134,6 +4148,25 @@ mod compiler_loop {
                 summary.contains(&format!("Compiler scheduling {state} ")),
                 "{case}: {summary}"
             );
+            if case == "missing-source-action" {
+                assert_eq!(result.status.code(), Some(1));
+                assert!(trace.is_empty(), "{case}: {trace}");
+                for file in [
+                    "loop-calls",
+                    "dispatch.json",
+                    "retry.json",
+                    "uploaded",
+                    "outputs",
+                ] {
+                    assert!(!d.0.join(file).exists(), "{case}: unexpected {file}");
+                }
+                assert_eq!(fs::read_to_string(plan_path).unwrap(), plan.to_string());
+                assert_eq!(
+                    fs::read_to_string(pending_path).unwrap(),
+                    pending.to_string()
+                );
+                continue;
+            }
             if case == "idle" {
                 assert!(trace.is_empty());
                 continue;

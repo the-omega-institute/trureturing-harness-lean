@@ -17,7 +17,7 @@ path = "src/package.rs"
 
 [dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process", "try_close"] }
+rustix = { version = "1", features = ["fs", "process", "time", "try_close"] }
 tempfile = "3"
 serde_json = { version = "1", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }

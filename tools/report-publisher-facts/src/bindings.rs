@@ -210,6 +210,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             "report-workers",
             "report-assignment-name",
             "report-dispatch-batch",
+            "report-poll-workers",
         ],
     );
     bind("PHASE", r.coordinator, &["report-phase"]);

@@ -931,7 +931,7 @@ mod cases {
                 "modules":{"A":[key,"A.lean",null],"B":[key,"B.lean",null]}})
         };
         let request = |trace: &[u8]| make_request(&manifest, trace, &zip);
-        let run = |op: &str, stdin: &str, bad_lake: bool| {
+        let start = |op: &str, stdin: &str, mode: &str| {
             let mut child = Command::new(install.join(NAME))
                 .arg("report-restore-base")
                 .current_dir(&dir)
@@ -939,7 +939,7 @@ mod cases {
                 .env("PATH", root)
                 .env("INPUT_OPERATION", op)
                 .env("READER", install.join(READER))
-                .env("BAD_LAKE", if bad_lake { "1" } else { "0" })
+                .env("BAD_LAKE", mode)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -951,7 +951,12 @@ mod cases {
                 .unwrap()
                 .write_all(stdin.as_bytes())
                 .unwrap();
-            child.wait_with_output().unwrap()
+            child
+        };
+        let run = |op: &str, stdin: &str, bad_lake: bool| {
+            start(op, stdin, if bad_lake { "1" } else { "0" })
+                .wait_with_output()
+                .unwrap()
         };
         let call = |r: &Value| run("finalize-lane", &r.to_string(), false);
         let rejected = |o: Output, reason: &str| {
@@ -997,6 +1002,33 @@ mod cases {
         rejected(call(&r), "invalid Lake report trace");
         let mut r = request(trace.as_bytes());
         r["modules"].as_object_mut().unwrap().remove("B");
+        // Stop the publisher after extraction, with its Lake reader
+        // still waiting. No acknowledgement or staging tree may survive.
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            use std::{os::unix::process::ExitStatusExt, time::Duration};
+            let ready = dir.join("reader-ready");
+            let mut child = start("finalize-lane", &r.to_string(), "wait");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut sent = false;
+            while child.try_wait().unwrap().is_none() {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("publisher did not stop during Lake verification");
+                }
+                if !sent && ready.exists() {
+                    // SAFETY: our child is still unreaped and owns this PID.
+                    assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+                    sent = true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let o = child.wait_with_output().unwrap();
+            assert!(sent && o.stdout.is_empty(), "{o:?}");
+            assert_eq!(o.status.signal(), Some(signal));
+            fs::remove_file(ready).unwrap();
+            assert_eq!(fs::read_dir(dir.join(".lake")).unwrap().count(), 0);
+        }
         for change in 0..4 {
             let mut altered = r.clone();
             match change {
@@ -1062,6 +1094,10 @@ mod cases {
             }
             if let Ok(bad) = env::var("BAD_LAKE") {
                 assert_eq!(request["localTraces"], json!([]));
+                if bad == "wait" {
+                    fs::write("reader-ready", []).unwrap();
+                    continue;
+                }
                 if bad == "1" {
                     println!("[]");
                     continue;

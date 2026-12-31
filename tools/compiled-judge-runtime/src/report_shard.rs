@@ -450,10 +450,10 @@ mod native {
 
     // Both archive readers are single-threaded. Defer delivery on this thread
     // through mkdir/link, journal updates and any rollback. Never consume a signal.
-    struct InstallMask(libc::sigset_t);
+    pub(crate) struct InstallMask(libc::sigset_t);
 
     impl InstallMask {
-        fn block() -> io::Result<Self> {
+        pub(crate) fn block() -> io::Result<Self> {
             // SAFETY: initialized sets, valid POSIX signals, separate old mask.
             unsafe {
                 let mut set = std::mem::zeroed();
@@ -472,7 +472,22 @@ mod native {
             }
         }
 
-        fn check(&self) -> io::Result<()> {
+        pub(crate) fn restore_in_child(&self, command: &mut std::process::Command) {
+            use std::os::unix::process::CommandExt;
+            let previous = self.0;
+            // SAFETY: the child restores its inherited signal mask with
+            // an async-signal-safe call, without touching the parent.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        pub(crate) fn check(&self) -> io::Result<()> {
             // SAFETY: query only. A blocked, ignored signal may still be pending.
             let allowed = unsafe {
                 let mut pending = std::mem::zeroed();
@@ -525,10 +540,10 @@ mod native {
         install_groups(&root, &stage, groups, &invalid, mode)
     }
 
-    pub(crate) enum Install {
+    pub(crate) enum Install<'a> {
         Inspect,
         Apply,
-        Final,
+        Final(&'a InstallMask),
     }
 
     pub(crate) fn install_groups(
@@ -536,7 +551,7 @@ mod native {
         stage: &Path,
         groups: impl IntoIterator<Item = (String, Names)>,
         invalid: &Names,
-        mode: Install,
+        mode: Install<'_>,
     ) -> Result<Value> {
         let apply = !matches!(mode, Install::Inspect);
         let groups = groups.into_iter();
@@ -558,7 +573,7 @@ mod native {
                     return Err("invalid report path".into());
                 }
                 let unsafe_path = |reason: &'static str| -> Box<dyn Error> {
-                    if matches!(mode, Install::Final) {
+                    if matches!(mode, Install::Final(_)) {
                         format!("unsafe local compiler artifact: {file}").into()
                     } else {
                         reason.into()
@@ -591,7 +606,16 @@ mod native {
             return Ok(json!([plan.restored, plan.install]));
         }
         let restored = plan.commit(|install| {
-            let mask = InstallMask::block()?;
+            // The final lane already owns a mask covering extraction and
+            // Lake verification. Nesting here would hide a pending signal.
+            let owned;
+            let mask = if let Install::Final(mask) = mode {
+                mask
+            } else {
+                owned = InstallMask::block()?;
+                &owned
+            };
+            mask.check()?;
             crate::scoped_install::install(root, stage, &install, || {
                 #[cfg(test)]
                 if let Some(inject) = AFTER_LINK.get() {

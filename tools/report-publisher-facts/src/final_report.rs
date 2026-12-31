@@ -250,6 +250,9 @@ mod native {
                 return Err("unsafe restore destination".into());
             }
             fs::create_dir_all(&lake)?;
+            // Declare the mask first so every exit removes the staging
+            // directory before restoring the caller's signal disposition.
+            let mask = report_shard::InstallMask::block()?;
             let temp = tempfile::Builder::new()
                 .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in(&lake)?;
@@ -264,6 +267,7 @@ mod native {
             )?;
             let directory = stage.join("lean-inspector/modules");
             let inspect = |i: usize| -> Result<_> {
+                mask.check()?;
                 let name = &order[i];
                 let (_, source, utility) = &modules[name];
                 let bytes = fs::read(directory.join(format!("{name}.zip.trace")))?;
@@ -310,6 +314,7 @@ mod native {
                     &hashes,
                     local,
                     invalid,
+                    Some(&mask),
                 )
             };
             let install = |bad: Names| {
@@ -323,7 +328,7 @@ mod native {
                     &stage,
                     selected,
                     &bad,
-                    report_shard::Install::Final,
+                    report_shard::Install::Final(&mask),
                 )
             };
             let installed = restore(order.len(), inspect, check, install).map_err(|e| match e {

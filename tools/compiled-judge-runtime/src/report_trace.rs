@@ -76,13 +76,13 @@ pub(crate) use native::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::inputs;
+    use crate::{inputs, report_shard::InstallMask};
     use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
     use serde_json::{json, Value};
     use std::collections::{BTreeMap, BTreeSet};
     use std::error::Error;
     use std::fs;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{self, BufRead, BufReader, Write};
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdout, Command, Stdio};
 
@@ -103,7 +103,7 @@ mod native {
     }
 
     impl Reader {
-        fn start(root: PathBuf) -> Result<Self> {
+        fn start(root: PathBuf, mask: Option<&InstallMask>) -> Result<Self> {
             let package = std::env::current_exe()?.canonicalize()?;
             let script = package
                 .parent()
@@ -112,7 +112,11 @@ mod native {
             if !script.is_file() {
                 return Err("missing packaged Lake hash reader".into());
             }
-            let mut child = Command::new("lean")
+            let mut command = Command::new("lean");
+            if let Some(mask) = mask {
+                mask.restore_in_child(&mut command);
+            }
+            let mut child = command
                 .current_dir(&root)
                 .arg("--run")
                 .arg(script)
@@ -128,13 +132,65 @@ mod native {
             })
         }
 
-        fn readings(&mut self, request: Value) -> Result<Vec<String>> {
+        fn readings(&mut self, request: Value, mask: Option<&InstallMask>) -> Result<Vec<String>> {
             let input = self.child.stdin.as_mut().unwrap();
-            writeln!(input, "{request}")?;
-            input.flush()?;
-            let mut line = String::new();
-            self.output.read_line(&mut line)?;
-            Ok(serde_json::from_str(&line)?)
+            let mut line = Vec::new();
+            if let Some(mask) = mask {
+                // Only our ends of the two private pipes are nonblocking.
+                // Preserve partial writes and partial lines across polls.
+                use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+                use std::os::fd::{AsFd, AsRawFd};
+                let output = self.output.get_ref();
+                for pipe in [input.as_fd(), output.as_fd()] {
+                    fcntl_setfl(pipe, fcntl_getfl(pipe)? | OFlags::NONBLOCK)?;
+                }
+                let mut data = serde_json::to_vec(&request)?;
+                data.push(b'\n');
+                let mut rest = data.as_slice();
+                while !rest.is_empty() {
+                    let n = exchange(mask, input.as_raw_fd(), libc::POLLOUT, || input.write(rest))?;
+                    if n == 0 {
+                        return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                    }
+                    rest = &rest[n..];
+                }
+                exchange(mask, output.as_raw_fd(), libc::POLLIN, || {
+                    self.output.read_until(b'\n', &mut line)
+                })?;
+            } else {
+                writeln!(input, "{request}")?;
+                input.flush()?;
+                self.output.read_until(b'\n', &mut line)?;
+            }
+            Ok(serde_json::from_slice(&line)?)
+        }
+    }
+
+    fn exchange(
+        mask: &InstallMask,
+        fd: std::os::fd::RawFd,
+        events: libc::c_short,
+        mut operation: impl FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let mut pipe = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        loop {
+            mask.check()?;
+            match operation() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+            // SAFETY: one initialized pollfd for the owned reader pipe.
+            if unsafe { libc::poll(&mut pipe, 1, 25) } < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -149,7 +205,7 @@ mod native {
         ) = serde_json::from_value(request)?;
         let hashes: Vec<_> = expected.into_iter().collect();
         Ok(json!(read_ordered(
-            reader, root, &stage, &live, &hashes, local, invalid
+            reader, root, &stage, &live, &hashes, local, invalid, None
         )?))
     }
 
@@ -161,6 +217,7 @@ mod native {
         expected: &[(String, String)],
         local: Vec<String>,
         mut invalid: Names,
+        mask: Option<&InstallMask>,
     ) -> Result<Names> {
         if !root.is_absolute()
             || !stage.is_absolute()
@@ -188,9 +245,12 @@ mod native {
         // A failed exchange discards the stream. The next archive starts fresh.
         let mut stream = match reader.take() {
             Some(stream) if stream.root == root => stream,
-            _ => Reader::start(root)?,
+            _ => Reader::start(root, mask)?,
         };
-        let values = stream.readings(request)?;
+        let values = stream.readings(request, mask).inspect_err(|_| {
+            // Drop waits for this child. Do not leave it blocked on a pipe.
+            let _ = stream.child.kill();
+        })?;
         *reader = Some(stream);
         let hashes: Vec<_> = expected.iter().map(|(_, h)| h.as_bytes()).collect();
         let readings: Vec<_> = values.iter().map(String::as_bytes).collect();

@@ -545,6 +545,9 @@ fn main() -> ExitCode {
             args[0] == "check-compiler-batch",
         );
     }
+    if matches!(args.as_slice(), [cmd] if cmd == "prepare-compiler-resume") {
+        return compiler_pending::runtime::prepare_command();
+    }
     if matches!(args.first(),Some(cmd) if cmd=="compiler-pending-shards") {
         return compiler_pending::runtime::run(&args[1..]);
     }

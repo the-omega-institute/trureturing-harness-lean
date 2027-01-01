@@ -1,5 +1,6 @@
 //! The entire two-file read runs with one checkout and installation lease.
 mod graph;
+pub(crate) mod inventory;
 mod layout;
 mod measurement;
 mod prepare;
@@ -8,7 +9,12 @@ mod stage;
 mod tests;
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (program@ == "lake".spec_bytes())))]
+fn lake_reader(program: &[u8]) -> bool {
+    crate::byte_match::same_bytes(program, "lake".as_bytes())
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (valid_names && unique && !occupied)
@@ -55,6 +61,7 @@ mod native {
 
     // The process boundary is shared by discovery, staged compiler queries and audit.
     pub(super) trait Execute {
+        fn search_path(&self) -> Result<std::ffi::OsString>;
         fn invoke(&self, cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>>;
     }
 
@@ -64,6 +71,10 @@ mod native {
     }
 
     impl Execute for Guards {
+        fn search_path(&self) -> Result<std::ffi::OsString> {
+            env::var_os("PATH").ok_or_else(|| "missing interface inventory PATH".into())
+        }
+
         fn invoke(&self, cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
             let mut stdin = tempfile::tempfile()?;
             stdin.write_all(input)?;
@@ -170,6 +181,16 @@ mod native {
 
     impl Reader<'_> {
         pub fn call(&self, cmd: &mut Command) -> Result<Vec<u8>> {
+            // Lake checks every package with git diff, even for env and --no-build.
+            // Only the interface inventory needs the script-only Lake adapter.
+            if lake_reader(cmd.get_program().as_encoded_bytes()) {
+                inventory::configure_git(
+                    cmd,
+                    self.root,
+                    &self.work.join("reader-bin"),
+                    &self.run.search_path()?,
+                )?;
+            }
             self.run.invoke(cmd, &[])
         }
         pub fn text(&self, cmd: &mut Command) -> Result<String> {
@@ -223,6 +244,7 @@ mod native {
         let stage = tempfile::Builder::new()
             .prefix(".frozen-measure-")
             .tempdir_in(parent)?;
+        inventory::git_bin(&stage.path().join("reader-bin"))?;
         let reader = Reader {
             root,
             work: stage.path(),

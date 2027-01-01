@@ -352,6 +352,12 @@ mod controls {
             );
         }
         fs::create_dir_all(r.join(".config/mise/conf.d")).unwrap();
+        for name in ["git", "lake"] {
+            use std::os::unix::fs::PermissionsExt;
+            let path = r.join("bin").join(name);
+            write(&path, "mock");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for file in [
             ".lake/packages/mathlib/.git",
             ".lake/build/lean-inspector/producer/bin/reportInspector",
@@ -522,6 +528,10 @@ mod controls {
     }
 
     impl Execute for Mock<'_> {
+        fn search_path(&self) -> Result<std::ffi::OsString> {
+            Ok(self.root.join("bin").into_os_string())
+        }
+
         fn invoke(&self, cmd: &mut Command, stdin: &[u8]) -> Result<Vec<u8>> {
             let cwd = cmd.get_current_dir().unwrap();
             let program = Path::new(cmd.get_program())
@@ -544,6 +554,21 @@ mod controls {
             let r = self.root;
             let pkg = r.join(PKG);
             let fault = self.fault;
+            if program == "lake" {
+                let bin =
+                    env("TRURETURING_FROZEN_GIT_BIN").expect("private Git for all Lake reads");
+                assert_eq!(
+                    std::env::split_paths(&env("PATH").unwrap()).next(),
+                    Some(bin.clone())
+                );
+                assert_eq!(
+                    fs::read_link(bin.join("git"))?,
+                    std::env::current_exe()?.canonicalize()?
+                );
+                assert!(!bin.join("lake").try_exists()?);
+                assert_eq!(env("STRATALINT_LEAN_READER_GIT"), Some(r.join("bin/git")));
+                assert!(env("GIT_INDEX_FILE").is_none());
+            }
             if let Some(i) = args.iter().position(|s| *s == "--frozen-dependencies-v1") {
                 let input = Path::new(args[i + 1]);
                 let requested: Vec<String> = serde_json::from_slice(&fs::read(input)?)?;
@@ -612,7 +637,63 @@ mod controls {
                     format!("{}\0", list.join("\0")).into_bytes()
                 }
                 "mise" => line(&r.join(args[3])),
-                "trureturing-reg-workspace" => json_bytes(json!({"omegamath":"a".repeat(40)})),
+                "trureturing-reg-manifest" => {
+                    let doc = json(stdin)?;
+                    assert_eq!(
+                        doc["reg_manifest"],
+                        fs::read_to_string(r.join("Reg/lake-manifest.json"))?
+                    );
+                    vec![]
+                }
+                "trureturing-reg-workspace" => {
+                    assert_eq!(args, ["check", r.to_str().unwrap()]);
+                    if fault == "rejected overrides" {
+                        return Err("unexpected workspace overrides".into());
+                    }
+                    let mut selected = json!({"omegamath":"a".repeat(40)});
+                    if r.join(".config/mise/conf.d/reg-interface.toml").is_file()
+                        && fault != "omitted interface"
+                    {
+                        selected["leanInspectorInterface"] = json!("c".repeat(40));
+                    }
+                    json_bytes(selected)
+                }
+                "trureturing-interface-inventory" => {
+                    assert_eq!(args, [r.to_str().unwrap()]);
+                    let view = env("TRURETURING_FROZEN_REG_VIEW").unwrap();
+                    assert_eq!(view.parent(), Some(r));
+                    assert_ne!(view, r.join("Reg"));
+                    assert_eq!(
+                        env("TRURETURING_FROZEN_REG_LAKE").unwrap(),
+                        r.join("bin/lake")
+                    );
+                    let bin = view.join(".lake/bin");
+                    assert_eq!(
+                        std::env::split_paths(&env("PATH").unwrap()).next(),
+                        Some(bin.clone())
+                    );
+                    for name in ["git", "lake"] {
+                        assert_eq!(
+                            fs::read_link(bin.join(name))?,
+                            std::env::current_exe()?.canonicalize()?
+                        );
+                    }
+                    assert_eq!(
+                        load(&view.join("lake-manifest.json"))?["packagesDir"],
+                        ".lake/packages"
+                    );
+                    assert_eq!(view.join(PKG).canonicalize()?, pkg);
+                    assert!(!view.join(".lake/config/installed").exists());
+                    write(&view.join(".lake/config/installed"), "private");
+                    write(
+                        &view.join(".lake/package-overrides.json"),
+                        "private override",
+                    );
+                    self.observe("interface");
+                    json_bytes(
+                        json!({"revision":if fault=="crossed interface" {"d"} else {"c"}.repeat(40)}),
+                    )
+                }
                 "lean" if args[0] == "--deps-json" => {
                     assert_eq!(args, ["--deps-json", "--stdin"]);
                     let rows = std::str::from_utf8(stdin)?
@@ -1018,6 +1099,104 @@ mod controls {
         drop(view);
         assert_eq!(fs::read_dir(&cache)?.count(), 2);
         assert_eq!(fs::read(cache.join("installed.olean.trace"))?, b"old trace");
+        Ok(())
+    }
+
+    #[test]
+    fn interface_inventory_only_accepts_the_path_query() {
+        use crate::frozen::inventory::interface_script;
+        let query: &[&[u8]] = &[
+            b"script",
+            b"run",
+            b"leanInspectorInterface/interfacePaths",
+            b"Example",
+        ];
+        assert!(interface_script(query));
+        assert!(interface_script(&query[..3]));
+        assert!(!interface_script(&query[..2]));
+        assert!(!interface_script(&[b"build", b"run", query[2]]));
+        assert!(!interface_script(&[b"script", b"run", b"other"]));
+    }
+
+    #[test]
+    fn frozen_read_accepts_the_workspace_owners_git_interface() -> Result<()> {
+        let fixture = fixture();
+        let root = fixture.path().canonicalize()?;
+        let request = root.join("request");
+        let output = root.join("response");
+        write(&request, br#"["D5.N"]"#);
+        write(
+            &root.join(".config/mise/conf.d/reg-interface.toml"),
+            "registered",
+        );
+        write(&root.join("trureturing-reg-manifest"), "prepared");
+        write(&root.join("Reg/.lake/config/installed"), "canonical");
+        write(&root.join("Reg/.lake/package-overrides.json"), "{}");
+        let lock = root.join("Reg/lake-manifest.json");
+        let mut reg = load(&lock)?;
+        let interface = reg["packages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["name"] == "leanInspectorInterface")
+            .unwrap();
+        *interface = json!({"name":"leanInspectorInterface","type":"git",
+            "url":"https://example.invalid/interface","subDir":"reg-interface",
+            "rev":"c".repeat(40),"inputRev":"c".repeat(40),"manifestFile":"lake-manifest.json",
+            "configFile":"lakefile.lean","scope":"","inherited":false});
+        let mut inherited = interface.clone();
+        inherited["inherited"] = json!(true);
+        write(&lock, reg.to_string());
+        for workspace in ["lean-inspector", "lean-inspector-reg"] {
+            let path = root
+                .join("tools")
+                .join(workspace)
+                .join(".lake/package-overrides.json");
+            let mut data = load(&path)?;
+            data["packages"]
+                .as_array_mut()
+                .unwrap()
+                .push(inherited.clone());
+            write(&path, data.to_string());
+        }
+        let run = |fault: &str| {
+            let mock = Mock {
+                root: &root,
+                fault,
+                events: Default::default(),
+            };
+            let result = transaction(&root, &request, &output, &mock);
+            (result, mock.events.into_inner())
+        };
+        let (result, events) = run("");
+        result?;
+        assert_eq!(events, ["interface", "canonical"]);
+        assert_eq!(
+            fs::read(root.join("Reg/.lake/config/installed"))?,
+            b"canonical"
+        );
+        assert_eq!(
+            fs::read(root.join("Reg/.lake/package-overrides.json"))?,
+            b"{}"
+        );
+        assert!(!fs::read_dir(&root)?.any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".frozen-interface-")));
+        fs::remove_file(&output)?;
+        for fault in [
+            "rejected overrides",
+            "crossed interface",
+            "omitted interface",
+        ] {
+            let (result, events) = run(fault);
+            assert!(result.is_err(), "{fault}");
+            assert!(
+                !events.contains(&"canonical".to_owned()) && !output.exists(),
+                "{fault}"
+            );
+        }
         Ok(())
     }
 

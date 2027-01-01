@@ -352,6 +352,12 @@ mod controls {
             );
         }
         fs::create_dir_all(r.join(".config/mise/conf.d")).unwrap();
+        for name in ["git", "lake"] {
+            use std::os::unix::fs::PermissionsExt;
+            let path = r.join("bin").join(name);
+            write(&path, "mock");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for file in [
             ".lake/packages/mathlib/.git",
             ".lake/build/lean-inspector/producer/bin/reportInspector",
@@ -548,6 +554,21 @@ mod controls {
             let r = self.root;
             let pkg = r.join(PKG);
             let fault = self.fault;
+            if program == "lake" {
+                let bin =
+                    env("TRURETURING_FROZEN_GIT_BIN").expect("private Git for all Lake reads");
+                assert_eq!(
+                    std::env::split_paths(&env("PATH").unwrap()).next(),
+                    Some(bin.clone())
+                );
+                assert_eq!(
+                    fs::read_link(bin.join("git"))?,
+                    std::env::current_exe()?.canonicalize()?
+                );
+                assert!(!bin.join("lake").try_exists()?);
+                assert_eq!(env("STRATALINT_LEAN_READER_GIT"), Some(r.join("bin/git")));
+                assert!(env("GIT_INDEX_FILE").is_none());
+            }
             if let Some(i) = args.iter().position(|s| *s == "--frozen-dependencies-v1") {
                 let input = Path::new(args[i + 1]);
                 let requested: Vec<String> = serde_json::from_slice(&fs::read(input)?)?;
@@ -1109,12 +1130,6 @@ mod controls {
             "registered",
         );
         write(&root.join("trureturing-reg-manifest"), "prepared");
-        for name in ["git", "lake"] {
-            use std::os::unix::fs::PermissionsExt;
-            let path = root.join("bin").join(name);
-            write(&path, "mock");
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-        }
         write(&root.join("Reg/.lake/config/installed"), "canonical");
         write(&root.join("Reg/.lake/package-overrides.json"), "{}");
         let lock = root.join("Reg/lake-manifest.json");

@@ -1,4 +1,4 @@
-//! Keep the pinned interface inventory's nested Lake script off the installed Reg cache.
+//! Isolate Git refreshes throughout frozen reads and the nested Reg script's Lake cache.
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
@@ -16,7 +16,7 @@ pub(super) fn interface_script(args: &[&[u8]]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{child, View};
+pub(crate) use native::{child, configure_git, git_bin, View};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -37,6 +37,24 @@ mod native {
 
     const VIEW: &str = "TRURETURING_FROZEN_REG_VIEW";
     const LAKE: &str = "TRURETURING_FROZEN_REG_LAKE";
+    const GIT_BIN: &str = "TRURETURING_FROZEN_GIT_BIN";
+
+    pub(crate) fn git_bin(dir: &Path) -> Result<()> {
+        fs::create_dir(dir)?;
+        symlink(env::current_exe()?.canonicalize()?, dir.join("git"))?;
+        Ok(())
+    }
+
+    pub(crate) fn configure_git(
+        cmd: &mut Command,
+        root: &Path,
+        bin: &Path,
+        path: &OsStr,
+    ) -> Result<()> {
+        crate::reader_git::configure(cmd, root, bin, path)?;
+        cmd.env(GIT_BIN, bin);
+        Ok(())
+    }
 
     // The parent owns the view until the inventory's entire process group exits.
     // Reg's relative path dependencies must still resolve against this checkout.
@@ -72,11 +90,8 @@ mod native {
             manifest["packagesDir"] = ".lake/packages".into();
             fs::write(view.join(lock), serde_json::to_vec(&manifest)?)?;
             let bin = view.join(".lake/bin");
-            fs::create_dir(&bin)?;
-            let exe = env::current_exe()?.canonicalize()?;
-            for program in ["git", "lake"] {
-                symlink(&exe, bin.join(program))?;
-            }
+            git_bin(&bin)?;
+            symlink(env::current_exe()?.canonicalize()?, bin.join("lake"))?;
             Ok(Self(temp))
         }
 
@@ -90,34 +105,37 @@ mod native {
                         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
                 })
                 .ok_or("missing Lake for interface inventory")?;
-            crate::reader_git::configure(cmd, root, &view.join(".lake/bin"), path)?;
+            configure_git(cmd, root, &view.join(".lake/bin"), path)?;
             cmd.env(VIEW, view).env(LAKE, lake);
             Ok(())
         }
     }
 
     pub(crate) fn child() -> Option<Result<u8>> {
-        let view = PathBuf::from(env::var_os(VIEW)?);
         let invocation = env::args_os().next()?;
         let name = Path::new(&invocation).file_name()?;
         match name.as_bytes() {
-            b"lake" | b"git" => Some(run(&view, name)),
+            b"lake" => Some(lake(Path::new(&env::var_os(VIEW)?))),
+            b"git" => Some(git(Path::new(&env::var_os(GIT_BIN)?))),
             _ => None,
         }
     }
 
-    fn run(view: &Path, name: &OsStr) -> Result<u8> {
+    fn git(bin: &Path) -> Result<u8> {
+        let git = env::var_os("STRATALINT_LEAN_READER_GIT").ok_or("missing reader Git")?;
+        let access = crate::reader_git::Access {
+            inventory_only: true,
+            require_private_index: true,
+        };
+        let exe = env::current_exe()?.canonicalize()?;
+        let args: Vec<_> = env::args_os().skip(1).collect();
+        crate::reader_git::invoke(bin, &exe, &args, git.into(), access)
+    }
+
+    fn lake(view: &Path) -> Result<u8> {
         let exe = env::current_exe()?.canonicalize()?;
         let bin = view.join(".lake/bin");
         let args: Vec<_> = env::args_os().skip(1).collect();
-        if name == "git" {
-            let git = env::var_os("STRATALINT_LEAN_READER_GIT").ok_or("missing inventory Git")?;
-            let access = crate::reader_git::Access {
-                inventory_only: true,
-                require_private_index: true,
-            };
-            return crate::reader_git::invoke(&bin, &exe, &args, git.into(), access);
-        }
         let lake = PathBuf::from(env::var_os(LAKE).ok_or("missing inventory Lake")?);
         if !lake.is_absolute()
             || lake.canonicalize()? == exe

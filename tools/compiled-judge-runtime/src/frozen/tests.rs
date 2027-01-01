@@ -649,8 +649,16 @@ mod controls {
                 "lake" if args.contains(&"--no-build") => {
                     assert!(args.contains(&"--no-cache"));
                     if args.contains(&"build") {
-                        assert!(args.contains(&"@leanInspector/reportInspector"));
-                        assert!(args.iter().any(|v| v.ends_with(":exportInfo")));
+                        // Lean 4.35 rejects exportInfo as an internal build target.
+                        let build = args.iter().position(|v| *v == "build").unwrap();
+                        assert_eq!(args[build + 1], "@leanInspector/reportInspector");
+                        let request: Vec<String> =
+                            serde_json::from_slice(&fs::read(r.join("request"))?)?;
+                        let expected = request
+                            .iter()
+                            .map(|n| format!("+{n}:importArts"))
+                            .collect::<Vec<_>>();
+                        assert_eq!(&args[build + 2..], expected);
                         if fault == "unprepared" {
                             return Err("missing Inspector".into());
                         }

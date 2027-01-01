@@ -286,10 +286,12 @@ mod native {
                 .args(["--log-level=error", "--no-cache", "--no-build"]);
             cmd
         };
+        // Lean 4.35 exposes exportInfo through importArts. The CLI rejects
+        // exportInfo itself as non-buildable, even in no-build mode.
         r.call(
             lake()
                 .args(["build", "@leanInspector/reportInspector"])
-                .args(names.iter().map(|n| format!("+{n}:exportInfo"))),
+                .args(names.iter().map(|n| format!("+{n}:importArts"))),
         )?;
         let input = r.work.join("canonical-request.json");
         let output = r.work.join("canonical.json");

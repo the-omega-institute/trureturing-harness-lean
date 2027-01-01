@@ -177,21 +177,6 @@ mod native {
             let paths = env::split_paths(&search)
                 .map(|v| r.root.join(v))
                 .collect::<Vec<_>>();
-            let mut cmd = layout.lake(r);
-            cmd.arg("query");
-            for (name, _) in sources {
-                cmd.arg(format!("+{name}:lean"))
-                    .arg(format!("+{name}:olean"));
-            }
-            let response = if sources.is_empty() {
-                String::new()
-            } else {
-                r.text(&mut cmd)?
-            };
-            let resolved = response
-                .lines()
-                .map(|line| r.root.join(line).canonicalize())
-                .collect::<std::io::Result<Vec<_>>>()?;
             let normalize = |path: &Path| -> Result<PathBuf> {
                 if let Ok(actual) = path.canonicalize() {
                     return Ok(actual);
@@ -219,6 +204,23 @@ mod native {
             {
                 return Err(format!("unexpected Lake search path for {label}").into());
             }
+            // Lake queries can compile targets. Reject an unexpected search path
+            // before the first source or object facet has any side effects.
+            let mut cmd = layout.lake(r);
+            cmd.arg("query");
+            for (name, _) in sources {
+                cmd.arg(format!("+{name}:lean"))
+                    .arg(format!("+{name}:olean"));
+            }
+            let response = if sources.is_empty() {
+                String::new()
+            } else {
+                r.text(&mut cmd)?
+            };
+            let resolved = response
+                .lines()
+                .map(|line| r.root.join(line).canonicalize())
+                .collect::<std::io::Result<Vec<_>>>()?;
             if resolved.len() != sources.len() * 2 {
                 return Err("unexpected Lake query count".into());
             }

@@ -113,8 +113,54 @@ mod native {
         Ok(())
     }
 
-    // Reg's relative dependencies must see the same parent. Keep configuration
-    // writes private and refuse missing or stale config locks before elaboration.
+    // Lake keys its configuration by the package index and the basename
+    // after path resolution. Cover both the declared and physical names.
+    fn config_names(source: &Path) -> Result<(usize, Names)> {
+        let manifest = load(&source.join("lake-manifest.json"))?;
+        let overrides = load(&source.join(".lake/package-overrides.json"))?;
+        let packages = source.join(
+            manifest["packagesDir"]
+                .as_str()
+                .ok_or("missing package root")?,
+        );
+        let mut files = Names::from(["lakefile.olean".into()]);
+        let mut count = 0;
+        for document in [&manifest, &overrides] {
+            let rows = document["packages"]
+                .as_array()
+                .ok_or("missing package list")?;
+            count += rows.len();
+            for row in rows {
+                let dir = if row["type"] == "path" && row["copy"] != true {
+                    source.join(row["dir"].as_str().ok_or("missing package directory")?)
+                } else {
+                    packages
+                        .join(row["name"].as_str().ok_or("missing package name")?)
+                        .join(row["subDir"].as_str().unwrap_or(""))
+                };
+                let mut file = dir.join(row["configFile"].as_str().unwrap_or("lakefile"));
+                if file.extension().is_none() {
+                    file.set_extension("lean");
+                }
+                if file.extension().is_some_and(|ext| ext == "lean") {
+                    for path in [file.clone(), file.canonicalize().unwrap_or(file)] {
+                        let object = path.with_extension("olean");
+                        files.insert(
+                            object
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .ok_or("invalid config file")?
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok((count, files))
+    }
+
+    // Reg's relative dependencies must see the same parent. Lake opens a lock
+    // for stale traces or creates a new trace before writing a configuration.
     pub(in crate::frozen) fn view(root: &Path) -> Result<tempfile::TempDir> {
         let source = root.join(REG);
         let temp = tempfile::Builder::new()
@@ -134,27 +180,7 @@ mod native {
                 symlink(item.path(), cache.join(item.file_name()))?;
             }
         }
-        let mut files = Names::from(["lakefile.olean".into()]);
-        let mut count = 0;
-        for file in ["lake-manifest.json", ".lake/package-overrides.json"] {
-            let manifest = load(&source.join(file))?;
-            let packages = manifest["packages"]
-                .as_array()
-                .ok_or("missing package list")?;
-            count += packages.len();
-            for pkg in packages {
-                let name = Path::new(pkg["configFile"].as_str().unwrap_or("lakefile.lean"));
-                if name.extension().is_none_or(|ext| ext == "lean") {
-                    files.insert(
-                        name.with_extension("olean")
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .ok_or("invalid config file")?
-                            .into(),
-                    );
-                }
-            }
-        }
+        let (count, files) = config_names(&source)?;
         for i in 0..=count {
             let relative = Path::new("config").join(i.to_string());
             let dir = cache.join(&relative);

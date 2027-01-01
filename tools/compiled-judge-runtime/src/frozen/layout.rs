@@ -276,8 +276,8 @@ mod native {
                 r.root.to_owned()
             };
             if !official {
-                let mut manifest = load(&workspace.join("lake-manifest.json"))?;
-                let mut entries = Vec::new();
+                let manifest = load(&workspace.join("lake-manifest.json"))?;
+                let mut paths = BTreeMap::new();
                 for (name, cfg) in configs {
                     let text = toml::to_string(&cfg)?;
                     if toml::from_str::<Value>(&text)? != cfg {
@@ -290,14 +290,21 @@ mod native {
                         args.extend(["-f".into(), file.into_os_string(), "--no-cache".into()]);
                         continue;
                     }
-                    let row = manifest["packages"]
-                        .as_array_mut()
-                        .ok_or("missing packages")?
-                        .iter_mut()
-                        .find(|v| v["name"] == name)
-                        .ok_or_else(|| format!("missing {name} package"))?;
-                    row["configFile"] = json!(file);
-                    entries.push(row.clone());
+                    paths.insert(name, file);
+                }
+                // Keep Lake's package order and pin fields. Only the descriptor
+                // changes, even when Reg owns the workspace.
+                let mut entries = Vec::new();
+                for package in manifest["packages"].as_array().ok_or("missing packages")? {
+                    let name = package["name"].as_str().ok_or("missing package name")?;
+                    if let Some(path) = paths.remove(name) {
+                        let mut row = package.clone();
+                        row["configFile"] = json!(path);
+                        entries.push(row);
+                    }
+                }
+                if let Some(name) = paths.keys().next() {
+                    return Err(format!("missing {name} package").into());
                 }
                 let overrides = r.work.join(format!("{label}-packages.json"));
                 fs::write(

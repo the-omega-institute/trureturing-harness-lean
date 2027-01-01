@@ -28,7 +28,7 @@ fn certificate_entry(remaining: usize, module_matches: bool, declaration_matches
     (outcome == Some(true)) <==> (selected && covered && !skipped),
     (outcome == Some(false)) <==> (!covered && (selected == skipped))
 ))]
-fn eligible(selected: bool, skipped: bool, covered: bool) -> Option<bool> {
+pub(super) fn eligible(selected: bool, skipped: bool, covered: bool) -> Option<bool> {
     if selected != (skipped || covered) || (skipped && covered) {
         None
     } else {

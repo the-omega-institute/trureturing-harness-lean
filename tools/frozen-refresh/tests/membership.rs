@@ -23,7 +23,7 @@ fn ledger(args: &[String]) {
     fs::File::create_new("called").unwrap();
     match env::var("MODE").unwrap().as_str() {
         "present" | "via link" => (),
-        "absent" => process::exit(1),
+        "absent" | "redirected reader" | "redirected libexec" => process::exit(1),
         "noisy present" => print!("progress"),
         "noisy absent" => {
             eprint!("invalid state");
@@ -52,9 +52,10 @@ fn main() {
     let root = temp.path().canonicalize().unwrap();
     let install = root.join("install");
     let bin = root.join("bin");
-    fs::create_dir_all(install.join("libexec")).unwrap();
+    let libexec = install.join("libexec");
+    fs::create_dir_all(&libexec).unwrap();
     fs::create_dir(&bin).unwrap();
-    let reader = install.join("libexec").join(LEDGER);
+    let reader = libexec.join(LEDGER);
     let driver = install.join("trureturing-frozen-refresh");
     let binary = env::var_os("FROZEN_REFRESH_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-frozen-refresh").into());
@@ -93,7 +94,7 @@ fn main() {
             fs::remove_file(marker).unwrap();
         }
     };
-    symlink(env::current_exe().unwrap(), &reader).unwrap();
+    fs::copy(env::current_exe().unwrap(), &reader).unwrap();
     let start = Instant::now();
     check("present", 0, b"", true);
     check("absent", 1, b"", true);
@@ -113,7 +114,17 @@ fn main() {
     fs::set_permissions(&reader, fs::Permissions::from_mode(0o644)).unwrap();
     check("not executable", 2, b"", false);
     fs::remove_file(&reader).unwrap();
+    // A silent 1 from another installation would allow edits to a frozen module.
     symlink(env::current_exe().unwrap(), &reader).unwrap();
+    check("redirected reader", 2, b"", false);
+    fs::remove_file(&reader).unwrap();
+    fs::copy(env::current_exe().unwrap(), &reader).unwrap();
+    let other = root.join("other libexec");
+    fs::rename(&libexec, &other).unwrap();
+    symlink(&other, &libexec).unwrap();
+    check("redirected libexec", 2, b"", false);
+    fs::remove_file(&libexec).unwrap();
+    fs::rename(&other, &libexec).unwrap();
     check("present", 0, b"", true);
     check("absent", 1, b"", true);
     println!("membership command cases passed");

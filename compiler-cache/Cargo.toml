@@ -25,6 +25,10 @@ toml = "0.8"
 unicode-general-category = "1"
 libc = "0.2"
 
+# Inspector batches hash the full producer executable before extraction.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [[test]]
 name = "package_commands"
 path = "tests/fixtures/package_commands.rs"

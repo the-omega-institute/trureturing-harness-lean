@@ -631,12 +631,7 @@ fn inherited_shard_checks_the_last_chunk_before_committing_its_final_bytes() {
 fn trailer_limits_match_for_tls_and_normal_eof() {
     for body in [1, 8191] {
         for line in [65535, 65536, 65537, 131072] {
-            let endings: &[&str] = if body == 8191 {
-                &["", "\n", "\r\n"]
-            } else {
-                &["", "\n"]
-            };
-            for suffix in endings {
+            for suffix in ["", "\n", "\r\n"] {
                 for end in [Ending::Eof, Ending::Disconnect(ErrorKind::UnexpectedEof)] {
                     let mut reply = response("404 Not Found", "", end);
                     reply.buffers = LazyBuffers::new(256 * 1024, 4096);
@@ -656,6 +651,46 @@ fn trailer_limits_match_for_tls_and_normal_eof() {
                     let case = format!("{body}/{line}/{suffix:?}/{end:?}: {error:?}");
                     assert_eq!(error.catalog_framing, line > 65536, "{case}");
                     assert_eq!(error.status == Some(404), line <= 65536, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn worker_catalog_limits_each_trailer_line_separately() {
+    for code in [200, 404] {
+        for end in [Ending::Eof, Ending::Disconnect(ErrorKind::UnexpectedEof)] {
+            for (trailer, valid) in [
+                ("x".repeat(65537), false),
+                (format!("{}\r\n\r\n", "x".repeat(65535)), false),
+                (format!("{}\r\n\r\n", "x".repeat(65534)), true),
+                (
+                    format!("{}\n{}\n\r\n", "x".repeat(40000), "y".repeat(40000)),
+                    true,
+                ),
+                (
+                    format!("{}\n{}\n", "x".repeat(40000), "y".repeat(40000)),
+                    true,
+                ),
+            ] {
+                let mut reply = response("200 OK", "", end);
+                reply.buffers = LazyBuffers::new(256 * 1024, 4096);
+                reply.reply = Some(format!(
+                    "HTTP/1.1 {code} Reply\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n123\r\n0\r\n{trailer}"
+                ));
+                let http = Http::test_reader(response_agent([reply]));
+                let result = http.catalog(
+                    &format!("http://127.0.0.1/{RELEASE}"),
+                    "Bearer offline-fixture",
+                    Endpoint::WorkerCatalog,
+                );
+                if !valid {
+                    assert!(result.unwrap_err().catalog_framing);
+                } else if code == 200 {
+                    assert_eq!(result.unwrap(), 123);
+                } else {
+                    assert_eq!(result.unwrap_err().status, Some(404));
                 }
             }
         }

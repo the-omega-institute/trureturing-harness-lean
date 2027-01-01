@@ -392,23 +392,31 @@ pub(super) fn catalog_error(error: ureq::Error) -> Failure {
     }
 }
 
-fn decode_with(reply: Response<Body>, error: impl FnOnce(io::Error) -> Failure) -> Result<Value> {
+fn decode_with(
+    reply: Response<Body>,
+    worker: bool,
+    error: impl FnOnce(io::Error) -> Failure,
+) -> Result<Value> {
     let mut bytes = Vec::new();
-    checked(reply)?
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(error)?;
+    let framed = worker && chunked(reply.headers());
+    let mut reader = checked(reply)?.into_reader();
+    if framed {
+        super::asset_transport::read_chunked(reader, &mut bytes, None)
+    } else {
+        reader.read_to_end(&mut bytes).map(|_| ())
+    }
+    .map_err(error)?;
     serde_json::from_slice(&bytes).map_err(|_| Failure::invalid("invalid cache response"))
 }
 
 fn decoded(reply: Response<Body>) -> Result<Value> {
-    decode_with(reply, Failure::from)
+    decode_with(reply, false, Failure::from)
 }
 
 // A partial catalog body after a successful response is distinct from
 // a stale connection before the server sent any response headers.
 pub(super) fn inherited_catalog(reply: Response<Body>) -> Result<Value> {
-    decode_with(reply, |err| match ureq::Error::from(err) {
+    decode_with(reply, true, |err| match ureq::Error::from(err) {
         ureq::Error::Protocol(_) | ureq::Error::BodyStalled => {
             Failure::framing("invalid Release catalog framing")
         }
@@ -542,7 +550,7 @@ fn release_response(
             // chunk cannot be treated as a missing or retryable publication.
             let chunks = chunked(&parts.headers);
             let outcome = if framed && chunks {
-                super::asset_transport::diagnostic(body.into_reader(), &mut message)
+                super::asset_transport::read_chunked(body.into_reader(), &mut message, Some(8192))
             } else {
                 body.into_reader()
                     .take(8192)

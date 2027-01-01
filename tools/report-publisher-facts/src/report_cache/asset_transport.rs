@@ -48,30 +48,32 @@ pub(super) struct Stream(Box<dyn Transport>, Option<LazyBuffers>);
 const LINE_LIMIT: usize = 65_536;
 
 thread_local! {
-    static LAST_BYTE: Cell<bool> = const { Cell::new(false) };
+    static CHUNK_WINDOW: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-// ureq can validate a buffered chunk delimiter before returning the last
-// byte. The worker only reads 8192 diagnostic bytes, so the delimiter
-// beyond that boundary must not change a 404 or a quota decision.
-pub(super) fn diagnostic(mut reader: impl Read, dest: &mut Vec<u8>) -> io::Result<()> {
-    if reader.by_ref().take(8191).read_to_end(dest)? == 8191 {
-        struct Boundary;
-        impl Drop for Boundary {
-            fn drop(&mut self) {
-                LAST_BYTE.set(false);
-            }
+// ureq may consume a complete trailer before requesting more input.
+// Bound the raw window from the start of each chunked worker response.
+// Diagnostics stop without checking framing beyond the final payload byte.
+pub(super) fn read_chunked(
+    reader: impl Read,
+    dest: &mut Vec<u8>,
+    limit: Option<u64>,
+) -> io::Result<()> {
+    struct Boundary(Option<usize>);
+    impl Drop for Boundary {
+        fn drop(&mut self) {
+            CHUNK_WINDOW.set(self.0);
         }
-        let _guard = Boundary;
-        LAST_BYTE.set(true);
-        reader.take(1).read_to_end(dest)?;
     }
+    let step = if limit.is_some() { 1 } else { LINE_LIMIT };
+    let _guard = Boundary(CHUNK_WINDOW.replace(Some(step)));
+    reader.take(limit.unwrap_or(u64::MAX)).read_to_end(dest)?;
     Ok(())
 }
 
 impl Transport for Stream {
     fn buffers(&mut self) -> &mut dyn Buffers {
-        if LAST_BYTE.get() {
+        if CHUNK_WINDOW.get().is_some() {
             return self
                 .1
                 .get_or_insert_with(|| LazyBuffers::new(LINE_LIMIT, 1));
@@ -86,12 +88,13 @@ impl Transport for Stream {
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         // A read with no space cannot distinguish a full buffer from EOF.
         let buffer = self.buffers();
-        if (!LAST_BYTE.get() && buffer.input_append_buf().is_empty())
-            || (buffer.input().len() > LINE_LIMIT
-                && buffer
-                    .input()
-                    .split_inclusive(|byte| *byte == b'\n')
-                    .any(|line| line.len() > LINE_LIMIT))
+        if CHUNK_WINDOW.get().is_none()
+            && (buffer.input_append_buf().is_empty()
+                || (buffer.input().len() > LINE_LIMIT
+                    && buffer
+                        .input()
+                        .split_inclusive(|byte| *byte == b'\n')
+                        .any(|line| line.len() > LINE_LIMIT)))
         {
             return Err(Error::BodyStalled);
         }
@@ -116,7 +119,7 @@ impl Transport for Stream {
 
 impl Stream {
     fn fill(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
-        if LAST_BYTE.get() {
+        if let Some(step) = CHUNK_WINDOW.get() {
             if self.0.buffers().input().is_empty() {
                 self.receive(timeout)?;
             }
@@ -129,11 +132,23 @@ impl Stream {
                 .get_or_insert_with(|| LazyBuffers::new(LINE_LIMIT, 1));
             // ureq limits chunk size lines to 20 bytes. If the decoder
             // still needs a longer line it is processing a trailer.
-            let step = if window.input().len() > 24 { 4096 } else { 1 };
+            let step = if window.input().len() > 24 {
+                LINE_LIMIT
+            } else {
+                step
+            };
+            // A full window still waiting for CRLF can contain multiple
+            // complete LF-only trailer lines. The original reader discards
+            // those independently. Retain the incomplete suffix.
+            if window.input().len() == LINE_LIMIT {
+                if let Some(lf) = window.input().iter().rposition(|b| *b == b'\n') {
+                    window.input_consume(lf + 1);
+                }
+            }
             let slot = window.input_append_buf();
             let n = input.input().len().min(step).min(slot.len());
             if n == 0 {
-                // The inner buffer has another byte, so this is an overrun, not EOF.
+                // The inner buffer has another byte beyond the line limit.
                 return Err(Error::BodyStalled);
             }
             slot[..n].copy_from_slice(&input.input()[..n]);

@@ -23,6 +23,9 @@ pub(super) const REPORT_RELEASE_REPO: &str = "the-omega-institute/trureturing";
 pub(super) struct Failure {
     pub status: Option<u16>,
     pub(super) interrupted: bool,
+    // An error opening a catalog and a reset while decoding its response
+    // can have the same OS error but different caller retry contracts.
+    pub(super) before_headers: bool,
     // A failed staging operation or exhausted read budget is a miss only
     // for a consumer that can build the same shard from current inputs.
     pub(super) transfer_unavailable: bool,
@@ -70,6 +73,7 @@ impl Failure {
         Self {
             status: None,
             interrupted: false,
+            before_headers: false,
             transfer_unavailable: false,
             corrupt: false,
             catalog_framing: false,
@@ -916,7 +920,10 @@ impl Http {
                     .header("Accept", "application/vnd.github+json")
                     .header("Authorization", credential)
                     .call()
-                    .map_err(catalog_error)
+                    .map_err(|error| Failure {
+                        before_headers: true,
+                        ..catalog_error(error)
+                    })
             },
             thread::sleep,
         )?;

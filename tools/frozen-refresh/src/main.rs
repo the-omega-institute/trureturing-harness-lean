@@ -89,6 +89,8 @@ mod refresh {
     const READER: &str = "trureturing-compiled-judge-runtime";
     const PREPARE: &str = "trureturing-report-prepare";
     const REPORT: &str = "trureturing-lean-report";
+    const SLOT: &str = "trureturing-lean-slot";
+    const SLOT_PROFILE: &str = "Meta/lean-report-slot";
 
     fn executable(path: &Path) -> bool {
         use rustix::fs::{access, Access};
@@ -186,6 +188,17 @@ mod refresh {
         Ok(path)
     }
 
+    // Older checkouts delegate admission to the supervisor. A configured
+    // holder must come from the same pinned installation for every batch.
+    fn slot_installation(root: &Path) -> io::Result<Option<(String, PathBuf)>> {
+        let profile = root.join(SLOT_PROFILE);
+        match profile.join("mise.toml").symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+            Ok(_) => installation(&profile, SLOT).map(Some),
+        }
+    }
+
     struct FrozenPrepare {
         profile: PathBuf,
         spec: String,
@@ -265,26 +278,28 @@ mod refresh {
             supervisor: &Path,
             targets: &str,
             batch: &Path,
+            slot: Option<&(String, PathBuf)>,
         ) -> io::Result<()> {
             let mut command = Self::activate(
                 root,
                 &root.join("Meta/frozen-membership"),
                 &self.inspector_spec,
             );
-            if root.join("Meta/lean-report-slot/mise.toml").is_file() {
+            if let Some((spec, directory)) = slot {
                 command
                     .args([
                         "mise",
                         "-C",
-                        "Meta/lean-report-slot",
+                        SLOT_PROFILE,
                         "exec",
-                        "http:trureturing-lean-slot",
+                        spec,
                         "--",
                         "/usr/bin/env",
                         "-C",
                     ])
                     .arg(root)
-                    .args(["trureturing-lean-slot", "run"]);
+                    .arg(installed(directory, SLOT)?)
+                    .arg("run");
             }
             command.arg(supervisor);
             execute(
@@ -442,6 +457,7 @@ mod refresh {
             let writer = pin(&profile, LEDGER, "missing frozen annotation writer version")?;
             let preparation = FrozenPrepare::resolve(&root)?;
             let writer_dir = installation_root(&profile, LEDGER, &writer)?;
+            let slot = slot_installation(&root)?;
             let driver = env::current_exe()?.canonicalize()?;
             let temporary = tempfile::Builder::new()
                 .prefix("frozen-refresh-")
@@ -452,6 +468,9 @@ mod refresh {
             while start < end {
                 // Refuse an incomplete install before doing any work for this batch.
                 installed(&writer_dir, LEDGER)?;
+                if let Some((_, directory)) = &slot {
+                    installed(directory, SLOT)?;
+                }
                 let batch = &paths[start..end];
                 let targets = batch
                     .iter()
@@ -468,7 +487,9 @@ mod refresh {
                     paths.len()
                 );
                 preparation.run(&root, &targets)?;
-                if let Err(error) = preparation.produce(&root, &driver, &targets, &directory) {
+                if let Err(error) =
+                    preparation.produce(&root, &driver, &targets, &directory, slot.as_ref())
+                {
                     if recovery_needed(&directory).unwrap_or(true) {
                         let _ = temporary.keep();
                         return Err(io::Error::other(format!(

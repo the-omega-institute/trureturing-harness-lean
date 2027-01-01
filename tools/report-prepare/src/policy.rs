@@ -95,6 +95,21 @@ pub fn route(selected: bool, runtime_ok: bool, selector_ok: bool) -> Route {
     }
 }
 
+/// A selected private view keeps the host-relative package depth and must be
+/// a physical directory. The caller retains ownership of its lifetime.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (absolute && named && located && private && directories && physical)))]
+pub fn private_report_workspace(
+    absolute: bool,
+    named: bool,
+    located: bool,
+    private: bool,
+    directories: bool,
+    physical: bool,
+) -> bool {
+    absolute && named && located && private && directories && physical
+}
+
 /// POSIX wait observations supplied by the process runner are either an exit
 /// code or a terminating signal, just as in Python's subprocess.returncode.
 #[cfg_attr(verus_keep_ghost, verus_spec(code => requires

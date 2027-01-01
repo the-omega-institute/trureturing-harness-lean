@@ -1,5 +1,6 @@
 //! The entire two-file read runs with one checkout and installation lease.
 mod graph;
+pub(crate) mod inventory;
 mod layout;
 mod measurement;
 mod prepare;
@@ -55,6 +56,7 @@ mod native {
 
     // The process boundary is shared by discovery, staged compiler queries and audit.
     pub(super) trait Execute {
+        fn search_path(&self) -> Result<std::ffi::OsString>;
         fn invoke(&self, cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>>;
     }
 
@@ -64,6 +66,10 @@ mod native {
     }
 
     impl Execute for Guards {
+        fn search_path(&self) -> Result<std::ffi::OsString> {
+            env::var_os("PATH").ok_or_else(|| "missing interface inventory PATH".into())
+        }
+
         fn invoke(&self, cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>> {
             let mut stdin = tempfile::tempfile()?;
             stdin.write_all(input)?;

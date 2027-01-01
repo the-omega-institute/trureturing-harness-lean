@@ -9,6 +9,14 @@ fn prepared(matching_revision: bool, clean: bool, unique: bool) -> bool {
     matching_revision && clean && unique
 }
 
+// A workspace check can omit the interface only for the bundled path.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (omega_matches && (git == selected) && (!git || same_revision))
+))]
+fn workspace_matches(omega_matches: bool, git: bool, selected: bool, same_revision: bool) -> bool {
+    omega_matches && git == selected && (!git || same_revision)
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (known && !shadow && !repeated)
 ))]
@@ -22,7 +30,7 @@ pub(super) use native::*;
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::*;
-    use crate::frozen::{graph::*, native::*};
+    use crate::frozen::{graph::*, inventory::View, native::*};
     use crate::workspace::native::*;
     use serde::Deserialize;
     use serde_json::Value;
@@ -249,7 +257,6 @@ mod native {
             r.run.invoke(&mut clean(r.root, verifier), &bytes)?;
             Ok(())
         })?;
-        pins.check_overrides(r.root)?;
         check_packages(r)?;
         let checker = tool(
             r,
@@ -259,24 +266,53 @@ mod native {
             "http:trureturing-reg-workspace",
         )?;
         let selected = json(&r.call(clean(r.root, checker).arg("check").arg(r.root))?)?;
+        // The pinned workspace owner checks the complete override sets. Both
+        // Inspectors inherit the Git interface, the bundled verifier does not.
+        let reg = load(&r.root.join("Reg/lake-manifest.json"))?;
+        let mut interfaces = reg["packages"]
+            .as_array()
+            .ok_or("missing Reg packages")?
+            .iter()
+            .filter(|p| p["name"] == "leanInspectorInterface");
+        let interface = interfaces.next().ok_or("missing Reg interface")?;
+        if interfaces.next().is_some()
+            || !matches!(interface["type"].as_str(), Some("git" | "path"))
+        {
+            return Err("invalid Reg interface".into());
+        }
+        let revision = selected["leanInspectorInterface"].as_str();
         if selected.as_object().is_none_or(|obj| {
             obj.iter().any(|(k, v)| {
                 !matches!(k.as_str(), "omegamath" | "leanInspectorInterface")
                     || !v.as_str().is_some_and(crate::pins::revision)
             })
-        }) || selected["omegamath"].as_str() != pins.omega_revision()
-        {
+        }) || !workspace_matches(
+            selected["omegamath"].as_str() == pins.omega_revision(),
+            interface["type"] == "git",
+            revision.is_some(),
+            revision == interface["rev"].as_str(),
+        ) {
             return Err("Reg workspace revision mismatch".into());
         }
         let inventory = interface_tool(
             "TRURETURING_INTERFACE_INVENTORY",
             "trureturing-interface-inventory",
         )?;
-        if let Some(rev) = selected["leanInspectorInterface"].as_str() {
-            let actual = json(&r.call(clean(r.root, &inventory).arg(r.root))?)?;
+        let private = revision.map(|_| View::new(r.root)).transpose()?;
+        let inspect = || -> Result<std::process::Command> {
+            let mut cmd = clean(r.root, &inventory);
+            if let Some(view) = &private {
+                view.configure(&mut cmd, &r.run.search_path()?)?;
+            }
+            Ok(cmd)
+        };
+        if let Some(rev) = revision {
+            let actual = json(&r.call(inspect()?.arg(r.root))?)?;
             if actual["revision"] != rev {
                 return Err("interface revision mismatch".into());
             }
+        } else {
+            pins.check_overrides(r.root)?;
         }
         let view = view(r.root)?;
         let lake = || {
@@ -311,7 +347,7 @@ mod native {
             return Err("invalid prepared Lean path".into());
         }
         let interface = if names.iter().any(|n| root(n) == "Reg") {
-            let bytes = r.call(clean(r.root, inventory).arg("--omega-layout").arg(r.root))?;
+            let bytes = r.call(inspect()?.arg("--omega-layout").arg(r.root))?;
             let layout: Interface = serde_json::from_value(json(&bytes)?)?;
             for path in &layout.configuration_inputs {
                 inputs.track(&r.root.join(path))?;

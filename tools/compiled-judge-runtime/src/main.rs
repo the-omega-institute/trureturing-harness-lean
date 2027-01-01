@@ -29,12 +29,14 @@ mod prebuilt;
 #[cfg(verus_keep_ghost)]
 mod profile_package;
 mod public_build;
+mod reader_git;
 mod report_inventory;
 mod report_ready;
 mod report_shard;
 mod report_source;
 mod report_trace;
 mod runtime;
+use runtime::byte_match;
 #[path = "../../shared/scoped_install.rs"]
 mod scoped_install;
 #[path = "../../shared/unique_json.rs"]
@@ -56,5 +58,13 @@ mod activation;
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
+    if let Some(result) = frozen::inventory::child() {
+        return result
+            .unwrap_or_else(|error| {
+                eprintln!("frozen interface inventory: {error}");
+                1
+            })
+            .into();
+    }
     runtime::main().into()
 }

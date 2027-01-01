@@ -3,12 +3,12 @@
 
 use crate::policy::{after, Phase};
 use crate::receipt::{self, Result, Snapshot};
-use crate::{inventory, lake, prepare, scope};
+use crate::{discovery, inventory, prepare, scope};
 use rustix::fs::{open, Mode, OFlags};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -101,22 +101,6 @@ pub(super) fn validate_utilities(utilities: &Value, inputs: &Value) -> Result<()
     Ok(())
 }
 
-fn utility_input(file: &File, saved: &Path) -> Result<(Value, Value)> {
-    let mut reader = BufReader::new(file);
-    let mut first = Vec::new();
-    let mut second = Vec::new();
-    reader.read_until(b'\n', &mut first)?;
-    reader.read_until(b'\n', &mut second)?;
-    if !first.ends_with(b"\n") || second.is_empty() || !reader.fill_buf()?.is_empty() {
-        return Err("expected exactly two utility documents".into());
-    }
-    let utilities = lake::parse(&first)?;
-    let inputs = lake::parse(&second)?;
-    validate_utilities(&utilities, &inputs)?;
-    File::create_new(saved)?.write_all(&first)?;
-    Ok((utilities, inputs))
-}
-
 pub(super) fn read_scope(path: &Path) -> Result<File> {
     let file = File::from(open(
         path,
@@ -166,24 +150,17 @@ pub(crate) fn run(request: &OsStr) -> Result<i32> {
             Phase::Utility => {
                 let mut stream = tempfile::tempfile()?;
                 let code = capture(
-                    publication.args([
-                        "lean-utility-input",
-                        "--with-scope",
-                        "--targets",
-                        &roots.join(" "),
-                    ]),
+                    discovery::workspace_query(&mut publication, &roots),
                     &mut stream,
                 )?;
                 if code == 0 {
-                    let (utilities, utility_inputs) = utility_input(&stream, &utility)?;
+                    let mut data = Vec::new();
+                    stream.read_to_end(&mut data)?;
+                    let request =
+                        discovery::request(&data, &roots, inventory.modules.keys().collect())?;
+                    discovery::save(&utility, &request["utilities"])?;
                     snapshot.track(&utility)?;
-                    let modules: Vec<_> = inventory.modules.keys().collect();
-                    serde_json::to_writer(
-                        File::create_new(&manifest)?,
-                        &json!({
-                            "roots":roots, "modules":modules, "utilities":utilities, "utility_inputs":utility_inputs
-                        }),
-                    )?;
+                    discovery::save(&manifest, &request)?;
                 }
                 code
             }

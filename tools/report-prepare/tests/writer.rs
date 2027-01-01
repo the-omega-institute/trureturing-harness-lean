@@ -27,12 +27,7 @@ const GIT: [(&str, &str); 5] = [
     ("GIT_CONFIG_VALUE_1", "false"),
 ];
 const STAGES: [&str; 4] = ["utility", "discovery", "selector", "build"];
-const UTILITY_ARGS: [&str; 4] = [
-    "lean-utility-input",
-    "--with-scope",
-    "--targets",
-    "D5.A D5.C",
-];
+const UTILITY_ARGS: [&str; 3] = ["report-utility-workspace", "--targets", "D5.A D5.C"];
 const UTILITY: &str = concat!(
     r#"[{"claimGid": "D5/B.x", "claimModule": "D5.B", "claimSelector": "x", "#,
     r#""claimSourcePath": "D5/B.lean", "claimSourceSha256": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "#,
@@ -111,7 +106,7 @@ fn shim(case: &str) {
     let args: Vec<_> = env::args().collect();
     let (exe, args) = args.split_first().unwrap();
     let (stage, tool) = match args[0].as_str() {
-        "lean-utility-input" => ("utility", TOOLS[0]),
+        "report-utility-workspace" => ("utility", TOOLS[0]),
         "-d" if args[2] == "script" => ("discovery", TOOLS[1]),
         "--preparation-targets" => ("selector", TOOLS[2]),
         "-d" => ("build", TOOLS[1]),
@@ -220,21 +215,37 @@ fn shim(case: &str) {
         _ => (),
     }
     match stage {
-        "utility" => match case {
-            "bad utilities" => print!("{{\n{INPUTS}"),
-            "bad inputs" => println!("{UTILITY}{{"),
-            "missing line" => print!("{UTILITY}"),
-            "extra line" => println!("{UTILITY}{INPUTS}[]"),
-            "duplicate" => print!(
-                "{}{}",
-                UTILITY.replace("claimGid", "claimGid\":\"old\", \"claimGid"),
-                INPUTS
-            ),
-            "invalid module" => print!("{}{}", UTILITY, INPUTS.replace("D5.B", "D5..B")),
-            "bad fields" => print!("[{{}}]\n{INPUTS}"),
-            "unordered inputs" => print!("{UTILITY}{}", INPUTS.replace("D5.A\"", "D5.Z\"")),
-            _ => print!("{UTILITY}{INPUTS}"),
-        },
+        "utility" => {
+            let rows: Value = serde_json::from_str(UTILITY).unwrap();
+            let mut data = json!({
+                "modules":["D5.A","D5.B","D5.C","D5.D"],
+                "utilities":{"D5/A.lean":rows[0]},
+                "scope_inputs":{"D5/A.lean":["D5.A","D5.B"]}
+            });
+            match case {
+                "bad utilities" => data["utilities"] = json!([]),
+                "bad inputs" => data["scope_inputs"] = json!([]),
+                "missing member" => data["modules"] = json!(["D5.A", "D5.B"]),
+                "unordered modules" => data["modules"] = json!(["D5.C", "D5.A"]),
+                "repeated module" => data["modules"] = json!(["D5.A", "D5.A", "D5.C"]),
+                "wrong path" => data["utilities"]["D5/A.lean"]["modulePath"] = json!("D5/B.lean"),
+                "extra field" => data["unexpected"] = json!(true),
+                "invalid module" => data["scope_inputs"]["D5/A.lean"] = json!(["D5..B"]),
+                "bad fields" => data["utilities"]["D5/A.lean"] = json!({"modulePath":"D5/A.lean"}),
+                "unordered inputs" => data["scope_inputs"]["D5/A.lean"] = json!(["D5.B", "D5.A"]),
+                _ => (),
+            }
+            match case {
+                "duplicate" => println!(
+                    "{}",
+                    data.to_string()
+                        .replace("claimGid", "claimGid\":\"old\",\"claimGid")
+                ),
+                "extra line" => println!("{data}\n[]"),
+                "two arrays" => print!("{UTILITY}{INPUTS}"),
+                _ => println!("{data}"),
+            }
+        }
         "discovery" if case == "scope symlink" => {
             fs::write(dir.join("outside"), scope(case)).unwrap();
             symlink(dir.join("outside"), &args[6]).unwrap();
@@ -390,7 +401,12 @@ fn main() {
             "bad inputs",
             "duplicate",
             "invalid module",
-            "missing line",
+            "missing member",
+            "unordered modules",
+            "repeated module",
+            "wrong path",
+            "extra field",
+            "two arrays",
             "extra line",
             "bad fields",
             "unordered inputs",

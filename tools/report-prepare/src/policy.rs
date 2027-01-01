@@ -110,6 +110,29 @@ pub fn private_report_workspace(
     absolute && named && located && private && directories && physical
 }
 
+/// Both Lake requests require a strictly ordered workspace and a successful
+/// lookup for every independently supplied root.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (ordered && present.len() > 0 &&
+        forall|j: int| 0 <= j < present.len() ==> #[trigger] present@[j])))]
+pub fn workspace_covers_roots(ordered: bool, present: &[bool]) -> bool {
+    if !ordered || present.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= present.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] present@[j],
+        decreases present.len() - i))]
+    while i < present.len() {
+        if !present[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// POSIX wait observations supplied by the process runner are either an exit
 /// code or a terminating signal, just as in Python's subprocess.returncode.
 #[cfg_attr(verus_keep_ghost, verus_spec(code => requires

@@ -789,7 +789,7 @@ fn selected() -> String {
 
 fn inputs() {
     let read = |key: &str| fs::read_to_string(env::var_os(key).unwrap()).unwrap();
-    assert_eq!(read(UTILITY), "[ ]\n");
+    assert_eq!(read(UTILITY), "[]\n");
     assert_eq!(read(SCOPE), selected());
     assert_eq!(env::var("FULL_BUILD").unwrap(), "0");
     let paths = [SCOPE, UTILITY]
@@ -827,7 +827,10 @@ fn build_tool() {
     }
     assert!(env::var_os(SCOPE).is_none() && env::var_os(UTILITY).is_none());
     match args[0].as_str() {
-        "lean-utility-input" => print!("[ ]\n[]\n"),
+        "report-utility-workspace" => {
+            assert_eq!(args, ["report-utility-workspace", "--targets", "A"]);
+            println!(r#"{{"modules":["A"],"utilities":{{}},"scope_inputs":{{}}}}"#);
+        }
         "-d" => fs::write(&args[6], selected()).unwrap(),
         "--preparation-targets" => println!(r#"["+A"]"#),
         _ => panic!("unexpected writer invocation {args:?}"),

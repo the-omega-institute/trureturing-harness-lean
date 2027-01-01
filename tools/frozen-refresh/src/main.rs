@@ -363,11 +363,11 @@ mod refresh {
 
     pub fn membership(module: &std::ffi::OsStr) -> io::Result<std::process::ExitCode> {
         use std::io::Write;
-        // On macOS current_exe may name the link used to launch the driver.
-        let reader = env::current_exe()?
+        // Resolve a launcher link, then require the physical reader in that package.
+        let libexec = env::current_exe()?
             .canonicalize()?
-            .with_file_name("libexec")
-            .join(LEDGER);
+            .with_file_name("libexec");
+        let reader = installed(&libexec, LEDGER)?;
         let output = Command::new(reader)
             .arg("membership")
             .arg(module)

@@ -214,9 +214,15 @@ mod native {
         ) {
             return Err("invalid module request or occupied frozen destination".into());
         }
+        // macOS can supply /var for a temporary directory under /private/var.
+        // Resolve the parent once, before creating any products checked by copy.
+        let parent = dest
+            .parent()
+            .ok_or("missing output directory")?
+            .canonicalize()?;
         let stage = tempfile::Builder::new()
             .prefix(".frozen-measure-")
-            .tempdir_in(dest.parent().ok_or("missing output directory")?)?;
+            .tempdir_in(parent)?;
         let reader = Reader {
             root,
             work: stage.path(),

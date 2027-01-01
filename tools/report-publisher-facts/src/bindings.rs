@@ -192,6 +192,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             "report-owner-layout",
             "report-checkout",
             "report-compiler-availability",
+            "report-inherited-compilers",
         ],
     );
     bind(

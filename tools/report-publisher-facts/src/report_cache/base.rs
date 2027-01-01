@@ -293,6 +293,12 @@ mod native {
         Ok(source)
     }
 
+    fn historical_catalog(source: &str, tag: &str) -> bool {
+        version_source(tag, false, true).is_ok_and(|owner| {
+            super::super::warm_session::historical(source.as_bytes(), owner.as_bytes())
+        })
+    }
+
     pub(crate) type Catalog = Rc<HashMap<String, Value>>;
 
     pub(crate) trait Checkpoints {
@@ -912,13 +918,37 @@ mod native {
             Ok(reader)
         }
 
+        pub(crate) fn for_catalogs<'a>(
+            slot: &'a mut Option<Self>,
+            deadline: Instant,
+            source: &str,
+        ) -> Result<&'a mut Self> {
+            let reader = Self::resume(slot, deadline, false)?;
+            reader.http.preserve_resets();
+            // The coordinator can replace its plan after an upload to the current
+            // generation. Refresh only this source and its overflow parts.
+            let retain = |tag: &str| historical_catalog(source, tag);
+            reader.catalogs.retain(|tag, _| retain(tag));
+            reader.release_ids.retain(|tag, _| retain(tag));
+            reader.absent.retain(|tag| retain(tag));
+            Ok(reader)
+        }
+
         pub(crate) fn for_wave(slot: &mut Option<Self>, deadline: Instant) -> Result<&mut Self> {
+            Self::resume(slot, deadline, true)
+        }
+
+        fn resume(
+            slot: &mut Option<Self>,
+            deadline: Instant,
+            probe_codec: bool,
+        ) -> Result<&mut Self> {
             if let Some(reader) = slot {
                 reader.deadline = deadline;
                 reader.http = Http::bounded(deadline);
                 return Ok(reader);
             }
-            let reader = Self::connect(deadline, true)?;
+            let reader = Self::connect(deadline, probe_codec)?;
             reader.require_owner_repository()?;
             Ok(slot.insert(reader))
         }
@@ -1204,6 +1234,19 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn new_compiler_attempt_refreshes_the_current_tag_and_its_parts_only() {
+            let current = "a".repeat(40);
+            let previous = "b".repeat(40);
+            for suffix in ["", "-part-2", "-part-183"] {
+                let tag = format!("lean-modules-{current}{suffix}");
+                assert!(!historical_catalog(&current, &tag));
+                assert!(!historical_catalog("", &tag));
+                assert!(historical_catalog(&previous, &tag));
+            }
+            assert!(!historical_catalog(&previous, "invalid"));
+        }
+
         #[test]
         fn a_truncated_catalog_cannot_be_replaced_by_a_later_success() {
             use std::io::{self, ErrorKind};

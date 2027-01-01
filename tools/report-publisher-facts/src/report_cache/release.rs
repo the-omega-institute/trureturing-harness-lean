@@ -84,9 +84,15 @@ const REPO: &str = "the-omega-institute/trureturing";
 #[cfg(not(verus_keep_ghost))]
 const DEADLINE: &str = "Release operation deadline exhausted";
 
+// Only the compiler coordinator retains signed locations across observations.
+// Each asset still has to satisfy the current catalog's range and digest checks.
+#[cfg(not(verus_keep_ghost))]
+pub(super) type Redirects = std::sync::Mutex<std::collections::HashMap<u64, String>>;
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) struct Asset<'a> {
     pub repo: &'a str,
+    pub(super) redirects: Option<&'a Redirects>,
     pub id: u64,
     pub version: &'a str,
     pub name: &'a str,
@@ -153,6 +159,26 @@ impl<F: FnMut() -> Result<Option<Vec<u8>>>> Read for Ranges<F> {
 
 #[cfg(not(verus_keep_ghost))]
 impl Asset<'_> {
+    fn with_redirect<T>(&self, read: impl FnOnce(&mut Option<String>) -> Result<T>) -> Result<T> {
+        self.validate()?;
+        let Some(redirects) = self.redirects else {
+            return read(&mut None);
+        };
+        // The four concurrent manifest readers must never hold the lock over I/O.
+        let table = || {
+            redirects
+                .lock()
+                .map_err(|_| Failure::invalid("compiler redirect cache unavailable"))
+        };
+        let mut signed = table()?.remove(&self.id);
+        let result = read(&mut signed);
+        // An interrupted download can resume at this location on the next poll.
+        if let Some(url) = signed {
+            table()?.insert(self.id, url);
+        }
+        result
+    }
+
     pub(super) fn transfer(
         &self,
         dest: &File,
@@ -160,9 +186,10 @@ impl Asset<'_> {
         send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
         wait: impl FnMut(Duration),
     ) -> Result<()> {
-        self.validate()?;
-        write_verified(dest, |file| {
-            self.download(file, Part::Whole, deadline, send, wait, &mut None)
+        self.with_redirect(|signed| {
+            write_verified(dest, |file| {
+                self.download(file, Part::Whole, deadline, send, wait, signed)
+            })
         })
     }
 
@@ -191,36 +218,36 @@ impl Asset<'_> {
         mut send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
         mut wait: impl FnMut(Duration),
     ) -> Result<serde_json::Value> {
-        self.validate()?;
-        let mut start = 0;
-        let mut width = 32 * 1024;
-        let mut signed = None;
-        let mut input = Ranges {
-            next: || {
-                let Some(end) = range_end(start, width, self.size) else {
-                    return Ok(None);
-                };
-                let mut bytes = Vec::with_capacity((end - start) as usize);
-                self.download(
-                    &mut bytes,
-                    Part::CompilerRange { start, end },
-                    deadline,
-                    &mut send,
-                    &mut wait,
-                    &mut signed,
-                )?;
-                start = end;
-                width = (width * 2).min(1024 * 1024);
-                Ok(Some(bytes))
-            },
-            pending: std::io::Cursor::default(),
-            failure: None,
-        };
-        let decoded = crate::compiler_receipts::runtime::origin(&mut input);
-        if let Some(error) = input.failure {
-            return Err(error);
-        }
-        decoded.map_err(|_| Failure::corrupt("invalid physical compiler member manifest"))
+        self.with_redirect(|signed| {
+            let mut start = 0;
+            let mut width = 32 * 1024;
+            let mut input = Ranges {
+                next: || {
+                    let Some(end) = range_end(start, width, self.size) else {
+                        return Ok(None);
+                    };
+                    let mut bytes = Vec::with_capacity((end - start) as usize);
+                    self.download(
+                        &mut bytes,
+                        Part::CompilerRange { start, end },
+                        deadline,
+                        &mut send,
+                        &mut wait,
+                        signed,
+                    )?;
+                    start = end;
+                    width = (width * 2).min(1024 * 1024);
+                    Ok(Some(bytes))
+                },
+                pending: std::io::Cursor::default(),
+                failure: None,
+            };
+            let decoded = crate::compiler_receipts::runtime::origin(&mut input);
+            if let Some(error) = input.failure {
+                return Err(error);
+            }
+            decoded.map_err(|_| Failure::corrupt("invalid physical compiler member manifest"))
+        })
     }
 
     // The source-only compiler reader uses the public endpoint for both
@@ -231,19 +258,20 @@ impl Asset<'_> {
         send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
         wait: impl FnMut(Duration),
     ) -> Result<[u8; 75]> {
-        self.validate()?;
-        let end = limit(self.size, true)
-            .ok_or_else(|| Failure::invalid("invalid Release asset length"))?;
-        let mut bytes = [0; 75];
-        self.download(
-            &mut bytes.as_mut_slice(),
-            Part::CompilerRange { start: 0, end },
-            deadline,
-            send,
-            wait,
-            &mut None,
-        )?;
-        Ok(bytes)
+        self.with_redirect(|signed| {
+            let end = limit(self.size, true)
+                .ok_or_else(|| Failure::invalid("invalid Release asset length"))?;
+            let mut bytes = [0; 75];
+            self.download(
+                &mut bytes.as_mut_slice(),
+                Part::CompilerRange { start: 0, end },
+                deadline,
+                send,
+                wait,
+                signed,
+            )?;
+            Ok(bytes)
+        })
     }
 
     fn validate(&self) -> Result<()> {
@@ -360,7 +388,13 @@ impl Asset<'_> {
                         refresh = format!("?retry={:032x}", fastrand::u128(..));
                     }
                     Action::Retry => break Failure::http(status),
-                    Action::Reject => return Err(Failure::http(status)),
+                    Action::Reject => {
+                        // A second denial ends this read and evicts the renewed URL.
+                        if cdn && matches!(route(status, false, true, false), Action::Refresh) {
+                            *signed = None;
+                        }
+                        return Err(Failure::http(status));
+                    }
                 }
             };
             let seconds = retry_seconds(attempt);
@@ -515,6 +549,7 @@ mod tests {
     fn asset(sha: &str) -> Asset<'_> {
         Asset {
             repo: REPO,
+            redirects: None,
             id: 123,
             version: "lean-modules-older-report",
             name: "old.tar.gz-report",
@@ -528,6 +563,135 @@ mod tests {
             .status(code)
             .body(Body::builder().data(data))
             .unwrap()
+    }
+
+    #[test]
+    fn split_reads_reuse_signed_urls_by_asset_id_and_refresh_only_once() {
+        let redirects = Redirects::default();
+        let digest = format!("{:x}", Sha256::digest(b"123456"));
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let first = "https://release-assets.githubusercontent.com/first";
+        let next = "https://release-assets.githubusercontent.com/fresh";
+        let other = "https://release-assets.githubusercontent.com/other";
+        let mut requests = Vec::new();
+        let mut read = |id, expected: &[(&str, u16, &str)]| {
+            let mut script = expected.iter();
+            let current = Asset {
+                redirects: Some(&redirects),
+                id,
+                name: "split-a.json",
+                ..asset(&digest)
+            };
+            let dest = tempfile::tempfile().unwrap();
+            let outcome = current.transfer(
+                &dest,
+                deadline,
+                |req| {
+                    let &(endpoint, code, location) = script.next().expect("unexpected GET");
+                    assert!(!req.api);
+                    assert!(req.range.is_none());
+                    match endpoint {
+                        "public" | "refresh" => {
+                            assert!(req.url.starts_with("https://github.com/"));
+                            assert_eq!(req.refresh, endpoint == "refresh");
+                        }
+                        signed => {
+                            assert_eq!(req.url, signed);
+                            assert!(!req.refresh);
+                        }
+                    }
+                    requests.push((id, code));
+                    if code == 302 {
+                        Ok(Response::builder()
+                            .status(code)
+                            .header("location", location)
+                            .body(Body::builder().data(""))
+                            .unwrap())
+                    } else {
+                        Ok(bytes(code, "123456"))
+                    }
+                },
+                |_| panic!("unexpected retry"),
+            );
+            assert!(script.next().is_none());
+            outcome
+        };
+        read(10, &[("public", 302, first), (first, 200, "")]).unwrap();
+        read(11, &[("public", 302, other), (other, 200, "")]).unwrap();
+        read(10, &[(first, 200, "")]).unwrap();
+        read(
+            10,
+            &[(first, 618, ""), ("refresh", 302, next), (next, 200, "")],
+        )
+        .unwrap();
+        assert_eq!(
+            read(
+                10,
+                &[(next, 403, ""), ("refresh", 302, first), (first, 404, "")]
+            )
+            .unwrap_err()
+            .status,
+            Some(404)
+        );
+        read(10, &[("public", 302, next), (next, 200, "")]).unwrap();
+        read(11, &[(other, 200, "")]).unwrap();
+        assert_eq!(requests.len(), 14);
+    }
+
+    #[test]
+    fn compiler_ranges_keep_the_signed_location_after_transient_asset_failure() {
+        let redirects = Redirects::default();
+        let sha = "f".repeat(64);
+        let cdn = "https://release-assets.githubusercontent.com/compiler";
+        let deadline = Instant::now() + Duration::from_secs(300);
+        for manifest in [true, false] {
+            let current = Asset {
+                id: if manifest { 1 } else { 2 },
+                redirects: Some(&redirects),
+                name: if manifest {
+                    "compiler-shard-test.tar.gz"
+                } else {
+                    "legacy.tar.gz"
+                },
+                size: 128,
+                ..asset(&sha)
+            };
+            let mut calls = 0;
+            let mut delays = Vec::new();
+            for poll in 0..2 {
+                let send = |req: Request<'_>| {
+                    calls += 1;
+                    assert!(!req.api);
+                    assert_eq!(
+                        req.range.as_deref(),
+                        Some(if manifest {
+                            "bytes=0-127"
+                        } else {
+                            "bytes=0-74"
+                        })
+                    );
+                    if calls == 1 {
+                        assert!(req.url.starts_with("https://github.com/"));
+                        return Ok(Response::builder()
+                            .status(302)
+                            .header("location", cdn)
+                            .body(Body::builder().data(""))
+                            .unwrap());
+                    }
+                    assert_eq!(req.url, cdn);
+                    Err(Failure::http(if poll == 0 { 503 } else { 408 }))
+                };
+                let wait = |delay: Duration| delays.push(delay.as_secs());
+                let failure = if manifest {
+                    current.origin(deadline, send, wait).unwrap_err()
+                } else {
+                    current.compiler_header(deadline, send, wait).unwrap_err()
+                };
+                assert_eq!(failure.status, Some(if poll == 0 { 503 } else { 408 }));
+            }
+            assert_eq!(calls, 7);
+            assert_eq!(delays, [1, 2, 4, 8]);
+        }
     }
 
     #[test]

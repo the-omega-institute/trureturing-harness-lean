@@ -12751,6 +12751,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache/physical.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/transport.rs"
         }
       ],
       "verification": {
@@ -14068,10 +14072,6 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/report_cache/physical.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache.rs"
         },
         {
@@ -14456,6 +14456,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache/asset_transport.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/release.rs"
         }
       ],
       "verification": {
@@ -15710,10 +15714,6 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/report_cache/physical.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/archives.rs"
         },
         {
@@ -15803,14 +15803,6 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/report_submit.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/compiled-judge-runtime/src/policy.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:tools/compiled-judge-runtime/src/archives.rs"
         }
       ],
@@ -15864,10 +15856,6 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/observation.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache.rs"
         },
         {
@@ -15877,6 +15865,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_submit.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/unique_json.rs"
         }
       ],
       "verification": {
@@ -15978,10 +15970,6 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/report_cache/physical.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/coordinator_inputs.rs"
         },
         {
@@ -16016,10 +16004,6 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/main.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/report-publisher-facts/src/report_cache/physical.rs"
         },
         {
           "kind": "runtime-input",
@@ -16076,6 +16060,14 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache/catalog_writer.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/coordinator.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/supervisor.rs"
         }
       ],
       "verification": {

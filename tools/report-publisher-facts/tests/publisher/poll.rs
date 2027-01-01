@@ -13,6 +13,7 @@ use std::{
 
 pub(super) const MOCK: &str = "REPORT_POLL_TEST_FIXTURE";
 const BLOCK_STEP: &str = "REPORT_POLL_TEST_BLOCK_STEP";
+const STOP_POLLER: &str = "REPORT_POLL_TEST_STOP_POLLER";
 const REPO: &str = "the-omega-institute/trureturing";
 const WORKFLOW: &str = "report-release-publish.yml";
 const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -42,6 +43,16 @@ pub(super) fn mock(tool: &str, args: &[String]) {
     };
     if env::var(BLOCK_STEP).is_ok_and(|step| step.parse::<usize>() == Ok(index)) {
         assert_eq!(&call, expected);
+        if env::var_os(STOP_POLLER).is_some() {
+            // The poller owns this compiler request in a separate process group.
+            // Stop it before announcing readiness for coordinator cancellation.
+            use rustix::process::{getppid, kill_process, test_kill_process_group, Signal};
+            assert_eq!(tool, "compiler-publication");
+            let poller = getppid().expect("missing poller");
+            assert!(poller.as_raw_nonzero().get() > 1);
+            test_kill_process_group(poller).expect("poller must lead its own group");
+            kill_process(poller, Signal::STOP).unwrap();
+        }
         super::session::block_request(&dir);
     }
     io::stdout().write_all(stdout.as_bytes()).unwrap();
@@ -252,13 +263,13 @@ pub(super) fn check(root: &Path, install: &Path) {
         .map(|state| listing(&format!("status={state}"), json!([{"workflow_runs":[]}])))
         .collect();
     steps.push(compiler(json!(true)));
-    for index in [0, 4] {
+    for (index, overrides) in [(0, &[][..]), (4, &[][..]), (4, &[(STOP_POLLER, "1")][..])] {
         let finished = exercise_command(
             &bin,
             install,
             "report-coordinate",
             "",
-            &[],
+            overrides,
             &steps,
             Some(index),
         );

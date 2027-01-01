@@ -63,11 +63,14 @@ mod service_tests;
 mod transport;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn compiler_error(error: &(dyn std::error::Error + 'static)) -> (bool, String) {
+    // A body error can resume inside the asset reader. Only opening failures
+    // and HTTP statuses can authorize another discovery after that loop ends.
     if let Some(failure) = error.downcast_ref::<transport::Failure>() {
-        (true, failure.observation_error())
-    } else {
-        (false, error.to_string())
+        if failure.before_headers || failure.status.is_some() {
+            return (true, failure.observation_error());
+        }
     }
+    (false, error.to_string())
 }
 mod unit_install;
 mod unit_owners;

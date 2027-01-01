@@ -27,14 +27,33 @@ fn plan(root: &RawValue, source: &RawValue, header: &RawValue) -> Result<()> {
     }
     let row: Header = serde_json::from_str(header.get()).map_err(|_| PLAN)?;
     let root: String = serde_json::from_str(root.get()).map_err(|_| PLAN)?;
-    verify(&root, &expected, row)
+    verify(&root, &expected, row, archives::publication)
 }
 
 pub(crate) fn verify_plan(root: &str, source: &str, plan: &Value) -> Result<()> {
-    verify(root, source, Header::deserialize(plan).map_err(|_| PLAN)?)
+    verify_plan_with(root, source, plan, archives::publication)
 }
 
-fn verify(root: &str, expected: &str, row: Header) -> Result<()> {
+pub(crate) fn verify_plan_with(
+    root: &str,
+    source: &str,
+    plan: &Value,
+    publication: impl FnOnce(Value) -> Result<Value>,
+) -> Result<()> {
+    verify(
+        root,
+        source,
+        Header::deserialize(plan).map_err(|_| PLAN)?,
+        publication,
+    )
+}
+
+fn verify(
+    root: &str,
+    expected: &str,
+    row: Header,
+    publication: impl FnOnce(Value) -> Result<Value>,
+) -> Result<()> {
     // Release plans can predate compiler DAGs. The artifact reader checks the DAG separately.
     if !archives::compiler_header(
         expected.as_bytes(),
@@ -45,7 +64,7 @@ fn verify(root: &str, expected: &str, row: Header) -> Result<()> {
     ) {
         return Err(PLAN.into());
     }
-    archives::publication(json!([
+    publication(json!([
         root,
         expected,
         row.mathlib,

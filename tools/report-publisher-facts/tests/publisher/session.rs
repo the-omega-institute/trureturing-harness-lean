@@ -18,6 +18,7 @@ use std::{
 };
 
 pub(super) const MOCK: &str = "REPORT_SESSION_TEST_FIXTURE";
+const BLOCK_RECHECK: &str = "REPORT_SESSION_TEST_BLOCK_RECHECK";
 const RATE_LIMIT: &str = "REPORT_SESSION_TEST_RATE_LIMIT";
 const BLOCK_QUOTA: &str = "REPORT_SESSION_TEST_BLOCK_QUOTA";
 const BLOCK_FOLLOW: &str = "REPORT_SESSION_TEST_BLOCK_FOLLOW";
@@ -89,6 +90,17 @@ pub(super) fn mock(tool: &str, args: &[String]) {
     } else {
         writeln!(calls, "{operation}").unwrap();
     }
+    if tool == "git"
+        && env::var(BLOCK_RECHECK).as_ref() == Ok(operation)
+        && fs::read_to_string(dir.join("calls"))
+            .unwrap()
+            .lines()
+            .filter(|line| *line == operation)
+            .count()
+            == 2
+    {
+        block_request(&dir);
+    }
     let checkout = dir.join("checkout");
     let reply = match (tool, operation.as_str()) {
         ("compiler-publication", "follow-compiler-plan") => {
@@ -107,6 +119,17 @@ pub(super) fn mock(tool: &str, args: &[String]) {
                 block_request(Path::new(&probe));
             }
             fs::read_to_string(dir.join("reply")).unwrap()
+        }
+        ("gh", "api") if env::var_os(BLOCK_RECHECK).is_some() => {
+            assert!(args
+                .last()
+                .unwrap()
+                .contains("report-release-publish.yml/runs?"));
+            r#"[{"workflow_runs":[]}]"#.into()
+        }
+        ("compiler-publication", "compiler-published") => {
+            assert_eq!(args, ["compiler-published", SOURCE]);
+            "false".into()
         }
         ("gh", "api") => {
             assert_eq!(args, ["api", "rate_limit", "--jq", ".resources.core"]);
@@ -266,11 +289,17 @@ pub(super) fn cancel_request(child: Child, dir: &Path, signal: Signal) -> Output
 }
 
 pub(super) fn cancel_with_status(
-    mut child: Child,
+    child: Child,
     dir: &Path,
     signal: Signal,
     exit: Option<i32>,
 ) -> Output {
+    let output = interrupt(child, dir, signal, exit);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    output
+}
+
+fn interrupt(mut child: Child, dir: &Path, signal: Signal, exit: Option<i32>) -> Output {
     let ready = dir.join("pid");
     {
         let guard = ReapPublisher(&mut child);
@@ -300,9 +329,7 @@ pub(super) fn cancel_with_status(
         assert_eq!(test_kill_process(request), Err(Errno::SRCH));
     }
     fs::remove_file(ready).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.stdout.is_empty(), "{output:?}");
-    output
+    child.wait_with_output().unwrap()
 }
 
 fn stopped_helper(probe: &Path) {
@@ -782,4 +809,34 @@ pub(super) fn installed(install: &Path) {
         fs::read(dir.join("request")).unwrap(),
     );
     assert_eq!(fs::read(&staged).unwrap(), expected.as_bytes());
+
+    // The initial checkout belongs to the compiler session. The coordinator
+    // repeats it for every wave and must also reap a blocked Git process.
+    for (blocked, suffix, signal, code) in [
+        ("rev-parse", "rev-parse\n", Signal::INT, None),
+        ("status", "rev-parse\nstatus\n", Signal::TERM, Some(143)),
+    ] {
+        prepare(&accepted);
+        fs::write(&staged, b"old plan\n").unwrap();
+        let child = command_for("report-coordinate")
+            .env("GITHUB_RUN_ID", "123")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GH_TOKEN", "fixture-token")
+            .env("INPUT_OPERATION", "coordinate")
+            .env("LEAN_REPORT_WORKERS", "1_0")
+            .env(BLOCK_RECHECK, blocked)
+            .spawn()
+            .unwrap();
+        let result = interrupt(child, &dir, signal, code);
+        assert_eq!(
+            result.stdout,
+            format!("Following compiler 72/2 at {SOURCE}.\n").as_bytes()
+        );
+        let trace = fs::read_to_string(&calls).unwrap();
+        assert!(
+            trace.ends_with(&format!("compiler-published\n{FULL}{suffix}")),
+            "{trace}"
+        );
+        assert_eq!(fs::read(&staged).unwrap(), expected.as_bytes());
+    }
 }

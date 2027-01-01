@@ -1,61 +1,285 @@
 //! Keep one protected publisher's worker reservations across compiler observations.
+use std::collections::BTreeMap;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+type Assignment = (Vec<String>, String);
+type Active = Vec<(u64, Assignment)>;
+type Pending = Vec<(String, Assignment)>;
+
+struct Reservations {
+    published: bool,
+    active: Active,
+    pending: Pending,
+    cooldown: BTreeMap<String, u64>,
+}
+
+struct Pool {
+    maximum: usize,
+    batch: u64,
+    held: Reservations,
+}
+
 enum Turn {
     Wait,
-    Discover,
+    Discover(usize, Vec<String>),
     Handoff,
 }
 
-// A published compiler closes admission. Only confirmed runs delay handoff.
-#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
-    action.is_some() <==> (0 < maximum <= 64 && active + pending <= maximum
-        && (previous ==> published) && (done <==> published && active == 0)
-        && free == (if published { 0int } else { maximum - active - pending })),
-    action.is_some() ==> ((action.unwrap() is Handoff) <==> published && active == 0),
-    action.is_some() ==> ((action.unwrap() is Discover) <==> !published && active + pending < maximum),
-    action.is_some() ==> ((action.unwrap() is Wait) <==> !done && free == 0),
+enum Dispatch {
+    Idle,
+    Submit(u64, Vec<u64>),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl Reservations {
+        spec fn count(self) -> nat {
+            self.active@.len() + self.pending@.len()
+        }
+    }
+
+    spec fn fresh_run(old: Active, rows: Active, i: int) -> bool {
+        rows@[i].0 > 0
+        && (forall|j: int| 0 <= j < old.len() ==> (#[trigger] old@[j]).0 != rows@[i].0)
+        && (forall|j: int| 0 <= j < i ==> (#[trigger] rows@[j]).0 != rows@[i].0)
+    }
+
+    spec fn fresh_title(old: Pending, rows: Pending, i: int) -> bool {
+        rows@[i].0@.len() > 0
+        && (forall|j: int| 0 <= j < old.len() ==> (#[trigger] old@[j]).0@ != rows@[i].0@)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> forall|i: int| 0 <= i < rows.len() ==> #[trigger] fresh_run(*held, *rows, i),
 ))]
-fn schedule(
-    maximum: usize,
-    previous: bool,
-    published: bool,
-    active: usize,
-    pending: usize,
-    free: usize,
-    done: bool,
-) -> Option<Turn> {
-    if !crate::archives::dispatch_capacity(maximum, active)
-        || pending > maximum - active
-        || (previous && !published)
-        || done != (published && active == 0)
-        || free
-            != if published {
-                0
-            } else {
-                maximum - active - pending
+fn fresh_runs(held: &Active, rows: &Active) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] fresh_run(*held, *rows, k),
+        decreases rows.len() - i,
+    ))]
+    while i < rows.len() {
+        let id = rows[i].0;
+        if id == 0 {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!fresh_run(*held, *rows, i as int)); }
+            return false;
+        }
+        let mut j = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant j <= held.len(), i < rows.len(), id == rows@[i as int].0,
+                forall|k: int| 0 <= k < j ==> (#[trigger] held@[k]).0 != id,
+            decreases held.len() - j,
+        ))]
+        while j < held.len() {
+            if held[j].0 == id {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(!fresh_run(*held, *rows, i as int)); }
+                return false;
             }
-    {
+            j += 1;
+        }
+        j = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant j <= i, i < rows.len(), id == rows@[i as int].0,
+                forall|k: int| 0 <= k < j ==> (#[trigger] rows@[k]).0 != id,
+            decreases i - j,
+        ))]
+        while j < i {
+            if rows[j].0 == id {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(!fresh_run(*held, *rows, i as int)); }
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+// A receipt has one entry per title in its JSON map. None may overwrite a
+// previous reservation, even if the compiler plan changed in the meantime.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> forall|i: int| 0 <= i < rows.len() ==> #[trigger] fresh_title(*held, *rows, i),
+))]
+fn fresh_titles(held: &Pending, rows: &Pending) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] fresh_title(*held, *rows, k),
+        decreases rows.len() - i,
+    ))]
+    while i < rows.len() {
+        let name = &rows[i].0;
+        if name.as_str().is_empty() {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!fresh_title(*held, *rows, i as int)); }
+            return false;
+        }
+        let mut j = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant j <= held.len(), i < rows.len(), *name == rows@[i as int].0,
+                forall|k: int| 0 <= k < j ==> (#[trigger] held@[k]).0@ != name@,
+            decreases held.len() - j,
+        ))]
+        while j < held.len() {
+            if held[j].0 == *name {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(!fresh_title(*held, *rows, i as int)); }
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(pool => ensures
+        pool.is_some() <==> 1 <= maximum <= 64,
+        pool matches Some(p) ==> p.maximum == maximum && p.batch == 0 &&
+            !p.held.published && p.held.count() == 0 && p.held.cooldown@.is_empty(),
+    ))]
+fn start(maximum: usize) -> Option<Pool> {
+    if !crate::archives::dispatch_capacity(maximum, 0) {
         return None;
     }
-    Some(if done {
-        Turn::Handoff
-    } else if free == 0 {
-        Turn::Wait
-    } else {
-        Turn::Discover
+    Some(Pool {
+        maximum,
+        batch: 0,
+        held: Reservations {
+            published: false,
+            active: Vec::new(),
+            pending: Vec::new(),
+            cooldown: BTreeMap::new(),
+        },
     })
 }
 
-// A retried artifact upload can consume more than one immutable batch name.
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok <==> (next > batch && 0 < lanes <= 64 && started + reserved == lanes),
-))]
-fn accounted(batch: u64, next: u64, lanes: usize, started: usize, reserved: usize) -> bool {
-    next > batch
-        && crate::archives::dispatch_capacity(lanes, started)
-        && reserved == lanes - started
+impl Pool {
+    // A published compiler closes admission. Only confirmed runs delay handoff.
+    #[cfg_attr(verus_keep_ghost, verus_spec(turn => ensures
+        turn.is_some() <==> (0 < old(self).maximum <= 64 && held.count() <= old(self).maximum
+            && (old(self).held.published ==> held.published)
+            && (done <==> held.published && held.active.len() == 0)
+            && free == (if held.published { 0int } else { old(self).maximum - held.count() })),
+        self.maximum == old(self).maximum, self.batch == old(self).batch,
+        self.held == if turn.is_some() { held } else { old(self).held },
+        turn.is_some() ==> ((turn.unwrap() is Handoff) <==> held.published && held.active.len() == 0),
+        turn.is_some() ==> ((turn.unwrap() is Discover) <==> !held.published && held.count() < self.maximum),
+        turn.is_some() ==> ((turn.unwrap() is Wait) <==> !done && free == 0),
+        turn matches Some(Turn::Discover(n, names)) ==> n == free && names == occupied,
+    ))]
+    fn observe(
+        &mut self,
+        held: Reservations,
+        free: usize,
+        done: bool,
+        occupied: Vec<String>,
+    ) -> Option<Turn> {
+        let active = held.active.len();
+        let pending = held.pending.len();
+        if !crate::archives::dispatch_capacity(self.maximum, active)
+            || pending > self.maximum - active
+            || (self.held.published && !held.published)
+            || done != (held.published && active == 0)
+            || free
+                != if held.published {
+                    0
+                } else {
+                    self.maximum - active - pending
+                }
+        {
+            return None;
+        }
+        self.held = held;
+        Some(if done {
+            Turn::Handoff
+        } else if free == 0 {
+            Turn::Wait
+        } else {
+            Turn::Discover(free, occupied)
+        })
+    }
+
+    // Bind dispatch to this poll's capacity, immutable batch and active run order.
+    #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+        action.is_some() <==> (!self.held.published && self.maximum <= 64
+            && 0 < free && lanes <= free && free + self.held.count() == self.maximum),
+        action.is_some() ==> ((action.unwrap() is Idle) <==> lanes == 0),
+        action matches Some(Dispatch::Submit(batch, ids)) ==> batch == self.batch && lanes > 0
+            && ids.len() == self.held.active.len()
+            && forall|i: int| 0 <= i < ids.len() ==> #[trigger] ids@[i] == self.held.active@[i].0,
+    ))]
+    fn dispatch(&self, free: usize, lanes: usize) -> Option<Dispatch> {
+        if self.held.published
+            || !crate::archives::dispatch_capacity(self.maximum, free)
+            || !crate::archives::dispatch_capacity(free, lanes)
+            || self.held.active.len() > self.maximum - free
+            || self.held.pending.len() != self.maximum - free - self.held.active.len()
+        {
+            return None;
+        }
+        if lanes == 0 {
+            return Some(Dispatch::Idle);
+        }
+        let mut ids = Vec::with_capacity(self.held.active.len());
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i <= self.held.active.len(), i == ids.len(),
+                forall|j: int| 0 <= j < i ==> #[trigger] ids@[j] == self.held.active@[j].0,
+            decreases self.held.active.len() - i,
+        ))]
+        while i < self.held.active.len() {
+            ids.push(self.held.active[i].0);
+            i += 1;
+        }
+        Some(Dispatch::Submit(self.batch, ids))
+    }
+
+    // A retried artifact upload can consume more than one immutable batch name.
+    #[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
+        accepted <==> (!old(self).held.published && next > old(self).batch
+            && 0 < lanes && old(self).held.count() + lanes <= old(self).maximum <= 64
+            && started.len() + reserved.len() == lanes
+            && (forall|i: int| 0 <= i < started.len() ==> #[trigger] fresh_run(old(self).held.active, started, i))
+            && (forall|i: int| 0 <= i < reserved.len() ==> #[trigger] fresh_title(old(self).held.pending, reserved, i))),
+        !accepted ==> *self == *old(self),
+        accepted ==> self.batch == next && self.maximum == old(self).maximum
+            && !self.held.published && self.held.cooldown == old(self).held.cooldown
+            && self.held.active@ == old(self).held.active@ + started@
+            && self.held.pending@ == old(self).held.pending@ + reserved@
+            && self.held.count() == old(self).held.count() + lanes
+            && self.held.count() <= self.maximum,
+    ))]
+    fn record(
+        &mut self,
+        lanes: usize,
+        next: u64,
+        mut started: Active,
+        mut reserved: Pending,
+    ) -> bool {
+        if self.held.published
+            || next <= self.batch
+            || !crate::archives::dispatch_capacity(self.maximum, lanes)
+            || !crate::archives::dispatch_capacity(lanes, started.len())
+            || reserved.len() != lanes - started.len()
+            || self.held.active.len() > self.maximum - lanes
+            || self.held.pending.len() > self.maximum - lanes - self.held.active.len()
+            || !fresh_runs(&self.held.active, &started)
+            || !fresh_titles(&self.held.pending, &reserved)
+        {
+            return false;
+        }
+        self.batch = next;
+        self.held.active.append(&mut started);
+        self.held.pending.append(&mut reserved);
+        true
+    }
 }
 
 // A quota reset advances only the quota delay. Read interruptions have a
@@ -90,8 +314,8 @@ pub(crate) use native::{supervise, Operations, Retryable};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use super::{accounted, advance, schedule, Turn};
-    use crate::{archives::dispatch_capacity, observation::response, report_submit::signed};
+    use super::{advance, Active, Assignment, Dispatch, Pool, Reservations, Turn};
+    use crate::{observation::response, report_submit::signed};
     use serde::Deserialize;
     use serde_json::{json, Value};
     use std::{
@@ -105,8 +329,6 @@ mod native {
     const BAD_POLL: &str = "invalid report worker observations from report-poll-workers";
     const BAD_BATCH: &str = "invalid report-dispatch-batch response";
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    type Assignment = (Vec<String>, String);
-    type Active = Vec<(u64, Assignment)>;
     type Pending = BTreeMap<String, Assignment>;
 
     pub(crate) trait Operations {
@@ -218,13 +440,12 @@ mod native {
 
     fn refill(
         operations: &mut impl Operations,
-        maximum: usize,
-        state: &mut Observation,
-        batch: u64,
+        pool: &mut Pool,
+        free: usize,
+        occupied: &[String],
         log: &mut impl Write,
-    ) -> Result<u64> {
-        let occupied: Vec<_> = std::mem::take(&mut state.occupied).into_iter().collect();
-        let execution = discover(operations, state.free, &occupied, log)?;
+    ) -> Result<()> {
+        let execution = discover(operations, free, occupied, log)?;
         let lanes = if execution.is_null() {
             0
         } else {
@@ -233,19 +454,19 @@ mod native {
                 .ok_or("invalid Report lanes")?
                 .len()
         };
-        if lanes == 0 {
+        let action = pool
+            .dispatch(free, lanes)
+            .ok_or("Report batch exceeds available worker slots")?;
+        let Dispatch::Submit(batch, ids) = action else {
             writeln!(
                 log,
-                "No additional report batch is ready. Active workers {}/{maximum}.",
-                state.active.len()
+                "No additional report batch is ready. Active workers {}/{}.",
+                pool.held.active.len(),
+                pool.maximum
             )?;
-            return Ok(batch);
-        }
-        if !dispatch_capacity(state.free, lanes) {
-            return Err("Report batch exceeds available worker slots".into());
-        }
-        let mut ids: Vec<_> = state.active.iter().map(|(id, _)| *id).collect();
-        let mut request = json!({"free":state.free,"occupied":occupied,"batch":batch,"active":ids});
+            return Ok(());
+        };
+        let mut request = json!({"free":free,"occupied":occupied,"batch":batch,"active":ids});
         request["execution"] = execution;
         // The dispatch owner alone reconciles ambiguous submissions. Never
         // replay a write after a transport error or a malformed receipt.
@@ -254,28 +475,15 @@ mod native {
             return Err(BAD_BATCH.into());
         }
         let started: Batch = serde_json::from_value(receipt).map_err(|_| BAD_BATCH)?;
-        if !accounted(
-            batch,
-            started.batch,
+        if !pool.record(
             lanes,
-            started.active.len(),
-            started.pending.len(),
+            started.batch,
+            started.active,
+            started.pending.into_iter().collect(),
         ) {
             return Err(BAD_BATCH.into());
         }
-        for (id, _) in &started.active {
-            if *id == 0 || ids.contains(id) {
-                return Err(BAD_BATCH.into());
-            }
-            ids.push(*id);
-        }
-        state.active.extend(started.active);
-        for (title, assignment) in started.pending {
-            if title.is_empty() || state.pending.insert(title, assignment).is_some() {
-                return Err(BAD_BATCH.into());
-            }
-        }
-        Ok(started.batch)
+        Ok(())
     }
 
     pub(crate) fn supervise(maximum: usize, operations: &mut impl Operations) -> Result<()> {
@@ -283,9 +491,7 @@ mod native {
     }
 
     fn run(maximum: usize, operations: &mut impl Operations, log: &mut impl Write) -> Result<()> {
-        if !dispatch_capacity(maximum, 0) {
-            return Err("invalid Report worker capacity".into());
-        }
+        let mut pool = super::start(maximum).ok_or("invalid Report worker capacity")?;
         // A cancelled owner can leave workers behind. Drain before admitting
         // any of this attempt's work, even if its compiler is already published.
         loop {
@@ -302,26 +508,33 @@ mod native {
             log.flush()?;
             operations.sleep(POLL)?;
         }
-        let mut batch = 0;
-        let mut published = false;
-        let mut request =
-            json!({"maximum":maximum,"published":false,"active":[],"pending":{},"cooldown":{}});
         loop {
+            let pending: BTreeMap<_, _> = pool
+                .held
+                .pending
+                .iter()
+                .map(|(key, value)| (key, value))
+                .collect();
+            let request = json!({"maximum":pool.maximum,"published":pool.held.published,
+                "active":pool.held.active,"pending":pending,"cooldown":pool.held.cooldown});
             let value = operations.poll(request)?;
             if !value.is_object() {
                 return Err(BAD_POLL.into());
             }
-            let mut state: Observation = serde_json::from_value(value).map_err(|_| BAD_POLL)?;
-            let turn = schedule(
-                maximum,
-                published,
-                state.published,
-                state.active.len(),
-                state.pending.len(),
-                state.free,
-                state.done,
-            )
-            .ok_or(BAD_POLL)?;
+            let state: Observation = serde_json::from_value(value).map_err(|_| BAD_POLL)?;
+            let turn = pool
+                .observe(
+                    Reservations {
+                        published: state.published,
+                        active: state.active,
+                        pending: state.pending.into_iter().collect(),
+                        cooldown: state.cooldown,
+                    },
+                    state.free,
+                    state.done,
+                    state.occupied.into_iter().collect(),
+                )
+                .ok_or(BAD_POLL)?;
             for (worker, id) in &state.confirmed {
                 writeln!(log, "Confirmed {worker} as run {id}.")?;
             }
@@ -334,11 +547,11 @@ mod native {
             log.flush()?;
             match turn {
                 Turn::Handoff => {
-                    if !state.pending.is_empty() {
+                    if !pool.held.pending.is_empty() {
                         writeln!(
                             log,
                             "Leaving {} unconfirmed assignments to the final publisher.",
-                            state.pending.len()
+                            pool.held.pending.len()
                         )?;
                     }
                     writeln!(log, "Pinned compiler index published. Ready to complete and publish the report index.")?;
@@ -346,11 +559,10 @@ mod native {
                     return Ok(());
                 }
                 Turn::Wait => {}
-                Turn::Discover => batch = refill(operations, maximum, &mut state, batch, log)?,
+                Turn::Discover(free, occupied) => {
+                    refill(operations, &mut pool, free, &occupied, log)?
+                }
             }
-            published = state.published;
-            request = json!({"maximum":maximum,"published":published,"active":state.active,
-                "pending":state.pending,"cooldown":state.cooldown});
             log.flush()?;
             operations.sleep(POLL)?;
         }
@@ -619,6 +831,28 @@ mod native {
                 ]
             )
             .is_err());
+        }
+
+        #[test]
+        fn rejected_receipts_keep_the_previous_batch_and_all_reservations() {
+            let mut pool = super::super::start(4).unwrap();
+            let job = (vec!["A".into()], String::from("time"));
+            let active = vec![(52, job.clone())];
+            let pending = vec![(String::from("W"), job.clone())];
+            assert!(pool.record(2, 2, active.clone(), pending.clone()));
+            for (lanes, started, titles) in [
+                (1, vec![], vec![]),
+                (1, vec![(0, job.clone())], vec![]),
+                (1, active.clone(), vec![]),
+                (2, vec![(53, job.clone()), (53, job.clone())], vec![]),
+                (1, vec![], pending.clone()),
+                (1, vec![], vec![(String::new(), job)]),
+            ] {
+                assert!(!pool.record(lanes, 3, started, titles));
+                assert_eq!(pool.batch, 2);
+                assert_eq!(pool.held.active, active);
+                assert_eq!(pool.held.pending, pending);
+            }
         }
 
         #[test]

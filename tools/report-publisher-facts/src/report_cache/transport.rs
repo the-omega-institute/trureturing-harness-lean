@@ -715,7 +715,10 @@ impl Http {
                 if let Some(range) = &req.range {
                     get = get.header("Range", range);
                 }
-                get.call().map_err(|_| Failure::interrupted())
+                get.call().map_err(|_| Failure {
+                    before_headers: true,
+                    ..Failure::interrupted()
+                })
             },
             thread::sleep,
         )

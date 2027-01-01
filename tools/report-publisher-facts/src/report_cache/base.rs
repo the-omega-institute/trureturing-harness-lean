@@ -202,7 +202,7 @@ pub(crate) use native::{version_source, Catalog};
 mod native {
     use super::super::{
         owner_release::OwnerStore,
-        release::Asset,
+        release::{Asset, Redirects},
         sdk::{self, Compression},
         transport::{Failure, Http, Remote, REPORT_RELEASE_REPO},
     };
@@ -403,6 +403,7 @@ mod native {
 
     pub(crate) struct Reader {
         http: Http,
+        compiler_redirects: Option<Redirects>,
         repo: String,
         credential: String,
         deadline: Instant,
@@ -517,6 +518,7 @@ mod native {
             let mut reader = Self::connect(deadline, false)?;
             reader.require_owner_repository()?;
             reader.http.preserve_resets();
+            reader.compiler_redirects = Some(Redirects::default());
             Ok(reader)
         }
 
@@ -562,6 +564,7 @@ mod native {
             };
             Ok(Self {
                 http: Http::bounded(deadline),
+                compiler_redirects: None,
                 repo,
                 credential: format!("Bearer {token}"),
                 deadline,
@@ -692,6 +695,7 @@ mod native {
         fn fetch(&self, version: &str, name: &str, entry: Entry, dest: &fs::File) -> Result<()> {
             let a = Asset {
                 repo: &self.repo,
+                redirects: self.compiler_redirects.as_ref(),
                 id: entry.id,
                 version,
                 name,
@@ -879,6 +883,7 @@ mod native {
         fn header(&self, tag: &str, name: &str, row: &Value, sha: &str) -> Result<[u8; 75]> {
             let asset = Asset {
                 repo: &self.repo,
+                redirects: None,
                 id: row["id"].as_u64().ok_or("missing Release asset id")?,
                 version: tag,
                 name,
@@ -908,15 +913,17 @@ mod native {
             &self,
         ) -> impl Fn(&str, &Value, &str) -> std::result::Result<Value, Failure> + Sync + '_
         {
-            let (http, repo, credential, deadline) = (
+            let (http, repo, credential, deadline, redirects) = (
                 &self.http,
                 self.repo.as_str(),
                 self.credential.as_str(),
                 self.deadline,
+                self.compiler_redirects.as_ref(),
             );
             move |version, row, sha| {
                 let asset = Asset {
                     repo,
+                    redirects,
                     id: row["id"].as_u64().unwrap_or_default(),
                     version,
                     name: row["name"].as_str().unwrap_or_default(),
@@ -951,6 +958,7 @@ mod native {
             checkpoint_with(row, fingerprint, |sha| {
                 let asset = Asset {
                     repo: &self.repo,
+                    redirects: self.compiler_redirects.as_ref(),
                     id: row["id"].as_u64().ok_or("missing Release asset id")?,
                     version: tag,
                     name,

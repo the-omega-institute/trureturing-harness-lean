@@ -17,17 +17,64 @@ fn compatible(
         && crate::archives::dispatch_capacity(workers, 0)
 }
 
-// Even an unconfirmed attempt consumes the interval. Only a confirmed
-// publication suppresses the same set of unit identities and cache hits.
-#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
-    next.is_some() <==> (now >= deadline && !unchanged),
-    next.is_some() ==> next.unwrap() == now as int + 300000000000int,
-))]
-fn refresh(now: u64, deadline: u128, unchanged: bool) -> Option<u128> {
-    if now as u128 >= deadline && !unchanged {
-        Some(now as u128 + 300_000_000_000)
-    } else {
-        None
+// None means the baseline has not been read. A confirmed miss is a real
+// baseline, retained across failed merges in exactly the same way as a hit.
+#[cfg_attr(not(verus_keep_ghost), derive(Default))]
+pub(crate) struct Catalog<T> {
+    source: String,
+    baseline: Option<T>,
+    confirmed: Option<String>,
+    next_write: u128,
+}
+
+struct Attempt {
+    signature: String,
+    next_write: u128,
+}
+
+impl<T> Catalog<T> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(attempt => ensures
+        self.source@ == source@,
+        self.baseline == if old(self).source@ == source@ { old(self).baseline } else { None::<T> },
+        self.confirmed == old(self).confirmed,
+        self.next_write == old(self).next_write,
+        attempt.is_some() <==> now >= old(self).next_write
+            && !(old(self).confirmed matches Some(prior) && prior@ == signature@),
+        attempt matches Some(a) ==> a.signature == signature && a.next_write == now as int + 300000000000int,
+    ))]
+    fn begin(&mut self, source: &str, now: u64, signature: String) -> Option<Attempt> {
+        let selected = source.to_owned();
+        if self.source != selected {
+            self.source = selected;
+            self.baseline = None;
+        }
+        if (now as u128) < self.next_write {
+            return None;
+        }
+        if let Some(prior) = &self.confirmed {
+            if *prior == signature {
+                return None;
+            }
+        }
+        Some(Attempt {
+            signature,
+            next_write: now as u128 + 300_000_000_000,
+        })
+    }
+
+    // An unconfirmed attempt consumes the interval but cannot suppress a retry.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        self.source == old(self).source, self.baseline == old(self).baseline,
+        self.next_write == attempt.next_write,
+        self.confirmed == if *receipt == Ok::<bool, E>(true) {
+            Some(attempt.signature)
+        } else { old(self).confirmed },
+    ))]
+    fn finish<E>(&mut self, attempt: Attempt, receipt: &Result<bool, E>) {
+        if matches!(receipt, Ok(true)) {
+            self.confirmed = Some(attempt.signature);
+        }
+        self.next_write = attempt.next_write;
     }
 }
 
@@ -69,13 +116,7 @@ mod native {
         }
     }
 
-    #[derive(Default)]
-    pub(crate) struct Wave {
-        source: String,
-        catalog: Value,
-        confirmed: Option<String>,
-        next_write: u128,
-    }
+    pub(crate) type Wave = super::Catalog<Value>;
 
     fn select(
         plan: &Value,
@@ -193,11 +234,7 @@ mod native {
     }
 
     fn batch_size(raw: Option<&str>) -> Result<usize> {
-        raw.filter(|s| !s.is_empty())
-            .unwrap_or("4")
-            .trim()
-            .parse::<usize>()
-            .ok()
+        crate::coordinator::positive_count(raw.filter(|s| !s.is_empty()).unwrap_or("4"))
             .and_then(super::shard_limit)
             .ok_or_else(|| "report shards per batch must be between 1 and 64".into())
     }
@@ -317,18 +354,25 @@ mod native {
         ) -> Result<bool> {
             // Keep the first read under the owner lock, including an explicit
             // miss, even if a later merge or upload fails.
-            if self.catalog.get("catalog").is_none() {
-                self.catalog["catalog"] = runtime.request(
+            if self.baseline.is_none() {
+                let catalog = runtime.request(
                     "report-read-catalog",
                     &json!({
                         "mode":"read","mathlib":input.mathlib,"source":null,"for_publication":true
                     }),
                 )?;
+                let mut state = json!({});
+                state["catalog"] = catalog;
+                self.baseline = Some(state);
             }
-            let mut request = input.request(&self.catalog["catalog"])?;
-            request["state"] = self.catalog.take();
+            let baseline = self
+                .baseline
+                .as_mut()
+                .ok_or("missing Report catalog state")?;
+            let mut request = input.request(&baseline["catalog"])?;
+            request["state"] = baseline.take();
             let reply = runtime.request("report-publish-catalog", &request);
-            self.catalog = request["state"].take();
+            *baseline = request["state"].take();
             let mut reply = reply?;
             let saved = reply["saved"]
                 .as_bool()
@@ -339,7 +383,7 @@ mod native {
             if !state.contains_key("catalog") {
                 return Err("missing Report catalog baseline".into());
             }
-            self.catalog
+            baseline
                 .as_object_mut()
                 .ok_or("missing Report catalog state")?
                 .extend(state);
@@ -352,29 +396,18 @@ mod native {
             }
             let now = runtime.monotonic_ns()?;
             let current = signature(input.source, input.units, &input.listing.cached)?;
-            if self.source != input.source {
-                self.source = input.source.to_owned();
-                self.catalog = json!({});
-            }
-            if let Some(next) = super::refresh(
-                now,
-                self.next_write,
-                self.confirmed.as_ref() == Some(&current),
-            ) {
-                match self.publish(input, runtime) {
-                    Ok(true) => self.confirmed = Some(current),
-                    Ok(false) => (),
-                    Err(error) => {
-                        if error
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
-                        {
-                            return Err(error);
-                        }
-                        println!("Report unit catalog unavailable: {error}");
+            if let Some(attempt) = self.begin(input.source, now, current) {
+                let receipt = self.publish(input, runtime);
+                self.finish(attempt, &receipt);
+                if let Err(error) = receipt {
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+                    {
+                        return Err(error);
                     }
+                    println!("Report unit catalog unavailable: {error}");
                 }
-                self.next_write = next;
             }
             Ok(())
         }
@@ -667,6 +700,128 @@ mod native {
         }
 
         #[test]
+        fn pending_then_confirmed_work_suppresses_redispatch_during_catalog_recovery() -> Result<()>
+        {
+            use crate::supervisor::{supervise, Operations};
+
+            struct Fixture {
+                root: tempfile::TempDir,
+                wave: Wave,
+                reads: Mock,
+                polls: VecDeque<(u64, Value, Value, bool)>,
+                sent: Vec<Value>,
+            }
+            impl Operations for Fixture {
+                fn poll(&mut self, request: Value) -> Result<Value> {
+                    if request.is_null() {
+                        return Ok(json!({"waiting":0}));
+                    }
+                    let (seconds, expected, jobs, published) =
+                        self.polls.pop_front().expect("unexpected worker poll");
+                    assert_eq!(request, expected);
+                    self.reads.now = seconds * 1_000_000_000;
+                    let mut reply = crate::archives::workers(json!([
+                        request["maximum"],
+                        published,
+                        self.reads.now,
+                        request["active"],
+                        request["pending"],
+                        request["cooldown"],
+                        jobs
+                    ]))?;
+                    reply["published"] = json!(published);
+                    Ok(reply)
+                }
+                fn discover(&mut self, free: usize, occupied: &[String]) -> Result<Value> {
+                    let unit = "c".repeat(64);
+                    let mut plan = json!({"source":"1".repeat(40),"mathlib":"2".repeat(40)});
+                    let layout = plan.clone();
+                    plan["compiler_dag"] = json!({"coherent":true,
+                        "units":{(unit.clone()):{"members":["A"]}}});
+                    let inventory = json!({
+                        "modules":{"A":{"source":"A.lean","build":"out"}},
+                        "targets":{"A":{"key":"d".repeat(64),"deps":[],"report_inputs":["A"]}}
+                    });
+                    self.wave.build(
+                        self.root.path(),
+                        &layout,
+                        &plan,
+                        &inventory,
+                        free,
+                        occupied,
+                        &["A".into()],
+                        &json!({}),
+                        &[(unit, json!({"sha256":"a".repeat(64),"bytes":10}))],
+                        &mut self.reads,
+                    )
+                }
+                fn dispatch(&mut self, request: Value) -> Result<Value> {
+                    self.sent.push(request);
+                    Ok(json!({"batch":2,"active":[],"pending":{"W":[["A"],"start"]}}))
+                }
+                fn sleep(&mut self, seconds: u64) -> Result<()> {
+                    assert_eq!(seconds, 30);
+                    Ok(())
+                }
+                fn quota(&mut self) -> Value {
+                    panic!("unexpected quota read")
+                }
+                fn now(&mut self) -> u64 {
+                    panic!("unexpected wall-clock read")
+                }
+            }
+
+            let idle =
+                json!({"maximum":2,"published":false,"active":[],"pending":{},"cooldown":{}});
+            let mut pending = idle.clone();
+            pending["pending"] = json!({"W":[["A"],"start"]});
+            let mut active = idle.clone();
+            active["active"] = json!([[55, [["A"], "start"]]]);
+            let mut fixture = Fixture {
+                root: tempfile::tempdir()?,
+                wave: Wave::default(),
+                reads: Mock::default(),
+                polls: VecDeque::from([
+                    (0, idle, json!([]), false),
+                    (30, pending.clone(), json!([]), false),
+                    (300, pending, json!([[55, "W", null]]), false),
+                    (600, active.clone(), json!([[55, "W", null]]), false),
+                    (630, active, json!([[55, "W", "success"]]), true),
+                ]),
+                sent: Vec::new(),
+            };
+            let listing = json!({"cached":[],"present":[]});
+            let evidence = json!({"legacy":[],"previous":[],"published":[]});
+            fixture.reads.replies.extend([
+                Ok(listing.clone()),
+                Ok(evidence.clone()),
+                Ok(Value::Null),
+                Err("offline".into()),
+                Ok(listing.clone()),
+                Ok(evidence.clone()),
+                Ok(listing.clone()),
+                Ok(evidence.clone()),
+                Ok(json!({"saved":true,"state":{"catalog":{"units":{}}}})),
+                Ok(listing),
+                Ok(evidence),
+            ]);
+            supervise(2, &mut fixture)?;
+            assert!(fixture.polls.is_empty() && fixture.reads.replies.is_empty());
+            assert_eq!(fixture.sent.len(), 1);
+            let sent = &fixture.sent[0];
+            assert_eq!(sent["batch"], 0);
+            assert_eq!(sent["free"], 2);
+            assert_eq!(sent["execution"]["lanes"][0]["modules"], json!(["A"]));
+            assert_eq!(sent["execution"]["observation"], json!([1, 0, 0, 0]));
+            let calls = &fixture.reads.calls;
+            assert_eq!(calls[2].0, "report-read-catalog");
+            assert_eq!(calls[3].0, "report-publish-catalog");
+            assert_eq!(calls[3], calls[8]);
+            assert_eq!(calls[3].1["state"], json!({"catalog":null}));
+            Ok(())
+        }
+
+        #[test]
         fn no_units_skip_listing_and_invalid_evidence_never_produces_work() -> Result<()> {
             let root = tempfile::tempdir()?;
             let mut runtime = Mock::default();
@@ -714,6 +869,8 @@ mod native {
             }
             assert_eq!(batch_size(Some(""))?, 4);
             assert_eq!(batch_size(Some("64"))?, 64);
+            assert_eq!(batch_size(Some(" +1_0 "))?, 10);
+            assert!(batch_size(Some("18446744073709551616")).is_err());
             Ok(())
         }
     }

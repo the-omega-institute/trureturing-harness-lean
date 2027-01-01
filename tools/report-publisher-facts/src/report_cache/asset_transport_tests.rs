@@ -308,11 +308,84 @@ fn only_worker_release_metadata_requires_complete_response_framing() {
 fn asset<'a>(name: &'a str, digest: &'a str) -> Asset<'a> {
     Asset {
         repo: REPORT_RELEASE_REPO,
+        redirects: None,
         id: 123,
         version: "lean-modules-older-report",
         name,
         size: 6,
         sha: digest,
+    }
+}
+
+#[test]
+fn physical_manifest_exhausted_short_body_cannot_restart_discovery() {
+    let sha = "d".repeat(64);
+    let checkpoint = asset("compiler-shard-test.tar.gz", &sha);
+    let first = "206 Partial Content\r\nContent-Range: bytes 0-5/6";
+    let deadline = Instant::now() + Duration::from_secs(300);
+    for ending in [Ending::CleanShort, Ending::Eof] {
+        let replies = std::iter::once(response(first, "123", ending))
+            .chain((0..4).map(|_| response(PARTIAL, "", ending)));
+        let http = Http::test_reader(response_agent(replies));
+        let mut ranges = Vec::new();
+        let mut delays = Vec::new();
+        let failure = checkpoint
+            .origin(
+                deadline,
+                |req| {
+                    ranges.push(req.range.clone().unwrap());
+                    http.asset_request(req, deadline, "Bearer offline-fixture")
+                },
+                |delay| delays.push(delay.as_secs()),
+            )
+            .unwrap_err();
+        assert_eq!(
+            ranges,
+            [
+                "bytes=0-5",
+                "bytes=3-5",
+                "bytes=3-5",
+                "bytes=3-5",
+                "bytes=3-5"
+            ]
+        );
+        assert_eq!(delays, [1, 2, 4, 8]);
+        assert_eq!(
+            super::compiler_error(&failure),
+            (false, "truncated Release asset".to_owned())
+        );
+    }
+}
+
+#[test]
+fn physical_requests_only_signal_connection_interruptions_before_headers() {
+    let digest = "a".repeat(64);
+    let deadline = Instant::now() + Duration::from_secs(300);
+    for (ending, retry) in [
+        (Ending::BadStatusLine, true),
+        (Ending::Disconnect(ErrorKind::ConnectionReset), false),
+    ] {
+        let http = Http::test_reader(response_agent((0..5).map(|_| {
+            response(
+                "206 Partial Content\r\nContent-Range: bytes 0-5/6",
+                "",
+                ending,
+            )
+        })));
+        let mut delays = Vec::new();
+        let failure = asset("compiler-shard-test.tar.gz", &digest)
+            .origin(
+                deadline,
+                |req| http.asset_request(req, deadline, "Bearer offline-fixture"),
+                |delay| delays.push(delay.as_secs()),
+            )
+            .unwrap_err();
+        assert_eq!(delays, [1, 2, 4, 8]);
+        let (resume, message) = super::compiler_error(&failure);
+        assert_eq!(resume, retry, "{ending:?}");
+        if resume {
+            assert_eq!(message, "GitHub connection interrupted");
+        }
     }
 }
 

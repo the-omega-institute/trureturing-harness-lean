@@ -54,7 +54,10 @@ mod native {
     impl Drop for Pipe {
         fn drop(&mut self) {
             if let Some(mut child) = self.child.take() {
-                let _ = kill_process_group(Pid::from_child(&child), Signal::TERM);
+                let pid = Pid::from_child(&child);
+                let _ = kill_process_group(pid, Signal::TERM);
+                // A stopped reader must resume to reap its private request group.
+                let _ = kill_process_group(pid, Signal::CONT);
                 let until = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < until
                     && matches!(child_group::group_exited(&child), Ok(false))
@@ -96,7 +99,7 @@ mod native {
             Ok(())
         }
 
-        fn send(&mut self, mask: &InterruptMask, mut payload: &[u8]) -> Result<()> {
+        fn send(&mut self, mask: &InterruptMask, verb: &str, mut payload: &[u8]) -> Result<()> {
             while !payload.is_empty() {
                 self.check(mask)?;
                 match self
@@ -112,6 +115,12 @@ mod native {
                     Ok(n) => payload = &payload[n..],
                     Err(e) if e.kind() == ErrorKind::WouldBlock => thread::sleep(PAUSE),
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+                        // A failed reader can exit between requests. Preserve its
+                        // status even when the first indication is a write error.
+                        self.read(mask, verb, false)?;
+                        return Err(e.into());
+                    }
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -254,6 +263,22 @@ mod native {
                 false,
             )?)?)
         }
+        pub(crate) fn checkout_git(
+            &self,
+            root: &std::path::Path,
+            args: &[&str],
+        ) -> io::Result<Vec<u8>> {
+            Pipe::start(
+                self.mask,
+                Command::new("git").current_dir(root).args(args),
+                None,
+            )
+            .and_then(|mut pipe| pipe.read(self.mask, "git", false))
+            .map_err(|error| match error.downcast::<io::Error>() {
+                Ok(error) => *error,
+                Err(error) => io::Error::other(error.to_string()),
+            })
+        }
         fn single(&mut self, verb: &str, input: &Value) -> Result<Value> {
             let bytes = match verb {
                 "report-dispatch-batch" => {
@@ -265,7 +290,7 @@ mod native {
                 _ => serde_json::to_vec(input)?,
             };
             let mut pipe = Pipe::start(self.mask, Command::new(&self.program).arg(verb), None)?;
-            pipe.send(self.mask, &bytes)?;
+            pipe.send(self.mask, verb, &bytes)?;
             drop(bytes);
             let bytes = pipe.read(self.mask, verb, false)?;
             self.mask.check()?;
@@ -308,7 +333,7 @@ mod native {
             let pipe = self.sessions.get_mut(verb).unwrap();
             let mut request = serde_json::to_vec(input)?;
             request.push(b'\n');
-            pipe.send(self.mask, &request)?;
+            pipe.send(self.mask, verb, &request)?;
             drop(request);
             let bytes = pipe.read(self.mask, verb, true)?;
             let row: Value = if verb == "report-ensure-owners" && bytes.first() == Some(&b'{') {
@@ -394,6 +419,60 @@ mod native {
                 .as_ref()
                 .expect("active compiler reader")
                 .origins()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use rustix::process::{getpid, kill_process, waitid, WaitId, WaitIdOptions};
+        use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+        #[test]
+        fn broken_session_input_reports_the_reader_exit_before_the_pipe_error() -> Result<()> {
+            const MODE: &str = "REPORT_READER_EXIT_FIXTURE";
+            if let Ok(mode) = env::var(MODE) {
+                if mode == "signal" {
+                    kill_process(getpid(), Signal::KILL)?;
+                    unreachable!();
+                }
+                std::process::exit(mode.parse()?);
+            }
+            let mask = InterruptMask::block()?;
+            let thread = thread::current();
+            let test = thread.name().ok_or("missing test name")?;
+            for (verb, mode, status) in [
+                ("report-ensure-owners", "19", 19 << 8),
+                ("report-compiler-session", "signal", libc::SIGKILL),
+                ("report-compiler-session", "0", 0),
+            ] {
+                let mut cmd = Command::new(env::current_exe()?);
+                cmd.args(["--exact", test]).env(MODE, mode);
+                let pipe = Pipe::start(&mask, &mut cmd, None)?;
+                let pid = Pid::from_child(pipe.child.as_ref().unwrap());
+                // Ensure the next write hits EPIPE. Keep the child waitable for the reader.
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                )?;
+                let mut readers = Readers::new(&mask, 0)?;
+                readers.sessions.insert(verb.to_owned(), pipe);
+                let error = readers.request(verb, &Value::Null).unwrap_err();
+                if status == 0 {
+                    assert_eq!(
+                        error.downcast_ref::<io::Error>().unwrap().kind(),
+                        ErrorKind::BrokenPipe
+                    );
+                } else {
+                    let expected = ExitStatus::from_raw(status);
+                    assert_eq!(error.to_string(), format!("{verb} exited with {expected}"));
+                }
+                assert_eq!(
+                    rustix::process::test_kill_process(pid),
+                    Err(rustix::io::Errno::SRCH)
+                );
+            }
+            Ok(())
         }
     }
 }

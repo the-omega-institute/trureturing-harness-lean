@@ -138,7 +138,7 @@ mod native {
             planned: &Value,
             response: Value,
         ) -> Result<Self> {
-            let archive = Self::verified(output, planned, &response)?;
+            let archive = Self::verified(output, planned, &response, None)?;
             // The upload owns only the open descriptor. Even a fatal signal
             // during network I/O cannot leave the packed file on disk.
             scratch.close()?;
@@ -149,6 +149,7 @@ mod native {
             output: &Path,
             planned: &Value,
             response: &Value,
+            deadline: Option<std::time::Instant>,
         ) -> Result<Self> {
             let sha = field(response, "sha256")?.to_owned();
             let bytes = response["bytes"]
@@ -166,7 +167,22 @@ mod native {
             }
             check_header(&mut file, field(planned, "fingerprint")?)?;
             file.rewind()?;
-            if !verified_reader(&file, bytes, &sha)? {
+            struct Input<'a>(&'a File, Option<std::time::Instant>);
+            impl Read for Input<'_> {
+                fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                    if self
+                        .1
+                        .is_some_and(|until| std::time::Instant::now() >= until)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Release operation deadline exhausted",
+                        ));
+                    }
+                    self.0.read(bytes)
+                }
+            }
+            if !verified_reader(Input(&file, deadline), bytes, &sha)? {
                 return Err("local shard differs from its advertised payload".into());
             }
             file.rewind()?;

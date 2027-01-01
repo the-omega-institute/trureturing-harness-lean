@@ -33,7 +33,7 @@ fn reserve(id: u64, reserved: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{decode_execution, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -41,12 +41,16 @@ mod native {
         archives, assignment, compiler_transport::runtime::Api, report_cache::request,
         report_submit, stage,
     };
-    use serde::Deserialize;
+    use serde::{
+        de::{Error as _, MapAccess, Visitor},
+        Deserialize, Deserializer,
+    };
     use serde_json::{json, value::RawValue, Value};
     use std::{
         collections::{BTreeMap, BTreeSet},
         env,
         error::Error,
+        fmt,
         io::{self, Read, Write},
         thread,
         time::Duration,
@@ -66,22 +70,46 @@ mod native {
         execution: &'a RawValue,
     }
 
-    // Only the immutable owner layout may carry deep historical extensions.
-    // Other execution fields keep the normal JSON depth limit.
-    fn decode_execution(raw: &RawValue) -> Result<(Value, Option<Box<RawValue>>)> {
-        let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
-        let mut execution = json!({});
-        let mut original = None;
-        for (name, value) in fields {
-            execution[&name] = if name == "layout" {
-                let doc = crate::owner_layout::decode_owners(value.get().as_bytes())?;
-                original = doc.original;
-                doc.layout
-            } else {
-                serde_json::from_str(value.get())?
-            };
+    /// Only the immutable owner layout may carry deep historical extensions.
+    /// Other execution fields keep the normal JSON depth limit.
+    pub(crate) fn decode_execution(raw: &RawValue) -> Result<(Value, Option<Box<RawValue>>)> {
+        struct Execution;
+        impl<'de> Visitor<'de> for Execution {
+            type Value = (Value, Option<Box<RawValue>>);
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Report assignment with unique fields")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut fields: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                let mut execution = serde_json::Map::new();
+                let mut original = None;
+                while let Some(name) = fields.next_key::<String>()? {
+                    if execution.contains_key(&name) {
+                        return Err(M::Error::custom(format!("{name}: duplicate JSON field")));
+                    }
+                    let bytes = fields.next_value::<&RawValue>()?.get().as_bytes();
+                    let value = if name == "layout" {
+                        let doc =
+                            crate::owner_layout::decode_owners(bytes).map_err(M::Error::custom)?;
+                        original = doc.original;
+                        doc.layout
+                    } else {
+                        crate::unique_json::decode(bytes).map_err(M::Error::custom)?
+                    };
+                    execution.insert(name, value);
+                }
+                Ok((Value::Object(execution), original))
+            }
         }
-        Ok((execution, original))
+
+        let mut decoder = serde_json::Deserializer::from_str(raw.get());
+        let execution = decoder.deserialize_map(Execution)?;
+        decoder.end()?;
+        Ok(execution)
     }
 
     fn run_number(name: &str) -> Result<u64> {
@@ -209,5 +237,55 @@ mod native {
         out.write_all(b"\n")?;
         out.flush()?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn decode(text: &str) -> Result<(Value, Option<Box<RawValue>>)> {
+            decode_execution(serde_json::from_str(text)?)
+        }
+
+        #[test]
+        fn execution_requires_unique_fields_even_in_extensions() -> Result<()> {
+            let (empty, original) = decode("{}")?;
+            assert_eq!(empty, json!({}));
+            assert!(original.is_none());
+            for text in [
+                r#"{"layout":{},"\u006cayout":{}}"#,
+                r#"{"reuse":null,"reuse":{}}"#,
+                r#"{"lanes":[{"modules":[],"\u006dodules":[]}]}"#,
+                r#"{"layout":{"extra":{"n":1,"\u006e":2}}}"#,
+            ] {
+                let error = decode(text).unwrap_err();
+                assert!(
+                    error.to_string().contains("duplicate JSON field"),
+                    "{text}: {error}"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn only_owner_extensions_allow_deep_nesting_and_retain_wide_integers() -> Result<()> {
+            let deep = format!("{}null{}", "[".repeat(130), "]".repeat(130));
+            assert!(decode(&format!(r#"{{"reuse":{deep}}}"#)).is_err());
+            assert!(decode(&format!(r#"{{"layout":{{"lanes":{deep}}}}}"#)).is_err());
+            let duplicate = format!(r#"{{"layout":{{"extra":{deep},"n":1,"n":2}}}}"#);
+            assert!(decode(&duplicate).is_err());
+            for layout in [
+                format!(r#"{{"extra":{deep}}}"#),
+                r#"{"number":18446744073709551616}"#.into(),
+                r#"{"number":18446744073709551617}"#.into(),
+            ] {
+                let (execution, original) =
+                    decode(&format!(r#"{{"layout":{layout},"reuse":{{}}}}"#))?;
+                assert_eq!(execution["reuse"], json!({}));
+                let wire = original.ok_or("missing exact owner layout")?;
+                assert_eq!(wire.get(), layout);
+            }
+            Ok(())
+        }
     }
 }

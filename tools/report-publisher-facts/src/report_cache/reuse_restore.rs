@@ -51,6 +51,26 @@ fn terminal(cancelled: bool, interrupted: bool, catalog_framing: bool) -> bool {
     cancelled || interrupted || catalog_framing
 }
 
+enum RecoveryRead {
+    CurrentShard,
+    PreviousIndex,
+    PreviousShard { combined: bool },
+}
+
+// The current archive verifier can skip an exhausted chunked transfer.
+// A malformed catalog has framing damage without a resumable transfer.
+#[cfg_attr(verus_keep_ghost, verus_spec(skip => ensures
+    skip <==> (origin is CurrentShard) && framing && transfer_interrupted && corrupt,
+))]
+fn skip_truncation(
+    origin: RecoveryRead,
+    framing: bool,
+    transfer_interrupted: bool,
+    corrupt: bool,
+) -> bool {
+    matches!(origin, RecoveryRead::CurrentShard) && framing && transfer_interrupted && corrupt
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) use native::{fatal, recover};
 
@@ -66,7 +86,7 @@ mod native {
         unit_install::Cancelled,
         unit_restore,
     };
-    use super::{needed, remember, reusable, terminal};
+    use super::{needed, remember, reusable, skip_truncation, terminal, RecoveryRead};
     use crate::{archives, final_report, inputs};
     use serde::Deserialize;
     use serde_json::{json, Value};
@@ -120,11 +140,17 @@ mod native {
         )
     }
 
-    fn optional<T>(read: Result<T>, what: &str) -> Result<Option<T>> {
+    fn optional<T>(read: Result<T>, what: &str, origin: RecoveryRead) -> Result<Option<T>> {
         match read {
             Ok(value) => Ok(Some(value)),
-            Err(error) if fatal(error.as_ref()) => Err(error),
             Err(error) => {
+                if fatal(error.as_ref())
+                    && !error.downcast_ref::<Failure>().is_some_and(|e| {
+                        skip_truncation(origin, e.catalog_framing, e.interrupted, e.corrupt)
+                    })
+                {
+                    return Err(error);
+                }
                 eprintln!("Report {what} unavailable: {error}");
                 Ok(None)
             }
@@ -171,13 +197,14 @@ mod native {
             group: &str,
             row: &Value,
             names: &Names,
-            combined: bool,
+            origin: RecoveryRead,
             install: &mut Install<'_, R>,
         ) -> Result<Option<Names>> {
+            let combined = matches!(origin, RecoveryRead::PreviousShard { combined: true });
             let read = self
                 .reader(combined)
                 .and_then(|r| install(r, row, names, combined));
-            let installed = optional(read, group)?;
+            let installed = optional(read, group, origin)?;
             if installed
                 .as_ref()
                 .is_some_and(|hits| !hits.is_subset(names))
@@ -218,7 +245,9 @@ mod native {
                 row["version"] = json!(tag);
                 row["bytes"] = json!(bytes);
                 row["sha256"] = json!(sha);
-                if let Some(installed) = self.shard(&group, &row, &names, false, install)? {
+                if let Some(installed) =
+                    self.shard(&group, &row, &names, RecoveryRead::CurrentShard, install)?
+                {
                     let all = Vec::<String>::deserialize(&row["members"])?;
                     remember(&mut result.published, group, owner, &all, &installed);
                     result.restored.extend(installed);
@@ -239,7 +268,8 @@ mod native {
             }
             let keys = keys.into_iter().collect::<Vec<_>>();
             let read = worker_baseline(self, "seed", mathlib, &keys);
-            let Some(mut previous) = optional(read, "previous index")? else {
+            let Some(mut previous) = optional(read, "previous index", RecoveryRead::PreviousIndex)?
+            else {
                 return Ok(());
             };
             let Some(groups) = previous.get("groups") else {
@@ -253,7 +283,13 @@ mod native {
             let index = previous["index"].take();
             for (group, names) in groups {
                 let row = &index["shards"][&group];
-                if let Some(installed) = self.shard(&group, row, &names, combined, install)? {
+                if let Some(installed) = self.shard(
+                    &group,
+                    row,
+                    &names,
+                    RecoveryRead::PreviousShard { combined },
+                    install,
+                )? {
                     result.restored.extend(installed);
                 }
             }
@@ -352,13 +388,25 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::report_cache::base::{Catalog, Publications};
+        use crate::report_cache::{
+            base::{Catalog, Publications},
+            release::Asset,
+            transport::{inherited_catalog, REPORT_RELEASE_REPO},
+        };
         use std::{
-            io::{self, Write},
+            io::{self, Read, Write},
             time::Duration,
         };
+        use ureq::{http::Response, Body};
 
-        #[derive(Default)]
+        struct Truncated;
+        impl Read for Truncated {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+
+        #[derive(Clone, Default)]
         struct Remote {
             compiler: bool,
             catalog: Catalog,
@@ -514,6 +562,31 @@ mod native {
             };
             reports.add(&asset);
             let assigned = Names::from(["A".into()]);
+            // A separate promoted Report and a legacy shard both use the
+            // Report reader. Only the legacy download may lose its last chunk.
+            for truncated in ["prior-report", "version"] {
+                let mut attempts = Vec::new();
+                let result = sources(&mut reports.clone(), &mut compiler.clone()).recover_shards(
+                    &lane,
+                    &assigned,
+                    Names::new(),
+                    &mut |_, row, _, combined| {
+                        assert!(!combined);
+                        attempts.push(row["version"].clone());
+                        if row["version"] == truncated {
+                            return Err(Failure::truncated(true).into());
+                        }
+                        Err("unavailable".into())
+                    },
+                );
+                if truncated == "prior-report" {
+                    assert_eq!(attempts, [json!("prior-report")]);
+                    assert!(result.is_err_and(|error| fatal(&*error)));
+                } else {
+                    assert_eq!(attempts, [json!("prior-report"), json!("version")]);
+                    assert!(result?.restored.is_empty());
+                }
+            }
             let mut seen = Vec::new();
             let state = sources(&mut reports, &mut compiler).recover_shards(
                 &lane,
@@ -577,6 +650,54 @@ mod native {
         }
 
         #[test]
+        fn truncated_chunked_source_or_owner_skips_only_that_group() -> Result<()> {
+            for kind in ["source_shards", "shards"] {
+                let root = tempfile::tempdir()?;
+                let mut lane = lane();
+                lane.plan[kind] = json!({
+                    "g":{"asset":"broken","key":"broken","members":["A"],
+                         "artifact_kind":"report","fingerprint":"f".repeat(64)},
+                    "h":{"asset":"next","members":["B"]}
+                });
+                let mut reports = Remote::default();
+                reports.add("broken");
+                reports.add("next");
+                let mut compiler = Remote::default();
+                let mut seen = Vec::new();
+                let state = sources(&mut reports, &mut compiler).recover_shards(
+                    &lane,
+                    &Names::from(["A".into(), "B".into()]),
+                    Names::new(),
+                    &mut |remote, row, names, combined| {
+                        seen.push(row["asset"].clone());
+                        if row["asset"] == "next" {
+                            return Ok(names.clone());
+                        }
+                        let modules = BTreeMap::from([(
+                            "A".into(),
+                            ("k".into(), "A.lean".into(), Value::Null),
+                        )]);
+                        final_report::restore_download(
+                            root.path(),
+                            remote,
+                            row,
+                            modules,
+                            combined,
+                            &mut None,
+                        )
+                    },
+                )?;
+                assert_eq!(seen, [json!("broken"), json!("next")]);
+                assert_eq!(reports.checked, 2);
+                assert_eq!(json!(state.restored), json!(["B"]));
+                assert!(state.confirmed.is_empty() && !state.published.contains("g"));
+                assert_eq!(state.published.contains("h"), kind == "shards");
+                assert!(!root.path().join(".lake/build").exists());
+            }
+            Ok(())
+        }
+
+        #[test]
         fn interrupted_or_unrequested_installation_stops_before_the_next_archive() {
             let mut lane = lane();
             lane.plan["shards"] = json!({"g":{"asset":"first", "members":["A"]},
@@ -589,7 +710,11 @@ mod native {
             for outcome in [
                 Err(Cancelled.into()),
                 Err(io::Error::from(io::ErrorKind::Interrupted).into()),
-                Err(Failure::truncated(true).into()),
+                Err(
+                    inherited_catalog(Response::new(Body::builder().reader(Truncated)))
+                        .unwrap_err()
+                        .into(),
+                ),
                 Ok(Names::from(["B".into()])),
             ] {
                 let mut once = Some(outcome);
@@ -613,11 +738,52 @@ mod native {
                 version: &str,
                 asset: &str,
                 key: &str,
-                _: &str,
+                sha: &str,
                 size: u64,
                 mut dest: &std::fs::File,
             ) -> Result<()> {
                 assert!(!combined);
+                if asset == "broken" {
+                    self.checked += 1;
+                    let mut attempts = 0;
+                    let shard = Asset {
+                        repo: REPORT_RELEASE_REPO,
+                        compiler: None,
+                        id: 17,
+                        name: asset,
+                        version,
+                        size,
+                        sha,
+                    };
+                    let error = shard
+                        .transfer(
+                            dest,
+                            Instant::now() + Duration::from_secs(60),
+                            |request| {
+                                attempts += 1;
+                                let mut reply =
+                                    Response::builder().header("transfer-encoding", "chunked");
+                                let prefix = if attempts == 1 {
+                                    assert!(request.range.is_none());
+                                    b"abc".as_slice()
+                                } else {
+                                    assert_eq!(request.range.as_deref(), Some("bytes=3-74"));
+                                    reply =
+                                        reply.status(206).header("content-range", "bytes 3-74/75");
+                                    b"".as_slice()
+                                };
+                                Ok(reply
+                                    .body(Body::builder().reader(prefix.chain(Truncated)))
+                                    .unwrap())
+                            },
+                            |_| {},
+                        )
+                        .unwrap_err();
+                    assert_eq!(attempts, 5);
+                    assert!(error.catalog_framing && error.interrupted);
+                    assert_eq!(dest.metadata()?.len(), 0);
+                    return Err(error.into());
+                }
                 assert_eq!(
                     (version, asset, key, size),
                     ("version", "archive", "archive", 75)

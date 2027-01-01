@@ -1,3 +1,4 @@
+#![cfg(not(verus_keep_ghost))]
 use super::native::Assignment;
 use crate::{
     archives, inputs,

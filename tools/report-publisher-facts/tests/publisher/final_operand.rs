@@ -125,7 +125,57 @@ fn reuse(install: &Path, worker: &Path, temp: &Path) {
     expect(&mut run(), Some(b""));
     fs::write(&plan, b"{\"reuse\":{}}").unwrap();
     expect(&mut run(), None);
-    assert_eq!(fs::read(output).unwrap(), b"earlier=1\ncomplete=false\n");
+    // A blocked read models a transfer that cannot run a Rust destructor.
+    // Wait for its reader before signalling only the outer process.
+    use rustix::process::{kill_process, Pid, Signal};
+    use std::{
+        os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
+        time::{Duration, Instant},
+    };
+    fs::remove_file(&plan).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&plan)
+        .status()
+        .unwrap()
+        .success());
+    let tmp = temp.join("temporary");
+    fs::create_dir(&tmp).unwrap();
+    let neighbor = tmp.join("other");
+    fs::write(&neighbor, b"keep").unwrap();
+    for signal in [Signal::TERM, Signal::INT] {
+        let mut child = run().env("TMPDIR", &tmp).spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        let writer = loop {
+            assert!(child.try_wait().unwrap().is_none());
+            if let Ok(stream) = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&plan)
+            {
+                break stream;
+            }
+            if Instant::now() >= until {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("reuse did not open the plan");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        kill_process(Pid::from_child(&child), signal).unwrap();
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= until {
+                drop(writer);
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("reuse did not cancel the blocked read");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(child.wait().unwrap().signal(), Some(signal.as_raw()));
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 1);
+        assert_eq!(fs::read(&neighbor).unwrap(), b"keep");
+        assert_eq!(fs::read(&output).unwrap(), b"earlier=1\ncomplete=false\n");
+    }
 }
 
 pub(super) fn check(install: &Path) {

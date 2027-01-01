@@ -407,5 +407,5 @@ mod native {
     }
 }
 
-#[cfg(all(test, not(verus_keep_ghost)))]
+#[cfg(any(test, verus_keep_ghost))]
 mod tests;

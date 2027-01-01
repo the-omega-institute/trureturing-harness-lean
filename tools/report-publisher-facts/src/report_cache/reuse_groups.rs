@@ -38,14 +38,18 @@ mod native {
 
     fn eligible(lane: &Lane, state: &Recovery) -> Result<Vec<String>> {
         let mut groups = Vec::new();
-        for name in Vec::<String>::deserialize(&lane.scope["owners"])? {
-            let members = Vec::<String>::deserialize(&lane.plan["shards"][&name]["members"])?;
+        for name in lane.plan["shards"]
+            .as_object()
+            .ok_or("missing Report owners")?
+            .keys()
+        {
+            let members = Vec::<String>::deserialize(&lane.plan["shards"][name]["members"])?;
             if super::pending(
-                state.published.contains(&name),
+                state.published.contains(name),
                 reuse_units::complete(&members, &state.restored),
                 members.is_empty(),
             ) {
-                groups.push(name);
+                groups.push(name.clone());
             }
         }
         Ok(groups)
@@ -140,7 +144,13 @@ mod native {
         lane: &Lane,
         name: &str,
         archive: &mut Archive,
+        deadline: Instant,
     ) -> Result<bool> {
+        // A catalog hit can complete without an HTTP call. Mirror retries
+        // and local verification still consume the Release budget.
+        if Instant::now() >= deadline {
+            return Err("Release operation deadline exhausted".into());
+        }
         let shard = &lane.plan["shards"][name];
         let destination = Destination {
             source: lane.source.clone(),
@@ -178,14 +188,15 @@ mod native {
         name: &str,
         dir: tempfile::TempDir,
         row: Value,
+        deadline: Instant,
         pending: &mut Option<InstallMask>,
     ) -> Result<bool> {
         let shard = &lane.plan["shards"][name];
         let output = dir.path().join("report.tar.gz");
-        let mut archive = Archive::verified(&output, shard, &row)?;
+        let mut archive = Archive::verified(&output, shard, &row, Some(deadline))?;
         mirror(lane, shard, &output, &row, pending)?;
         dir.close()?;
-        store(reports, lane, name, &mut archive)
+        store(reports, lane, name, &mut archive, deadline)
     }
 
     pub(in crate::report_cache) fn publish(
@@ -235,7 +246,15 @@ mod native {
                         row,
                         &path,
                     )? {
-                        if save(lane, reports, &name, dir, row.clone(), &mut pending_signal)? {
+                        if save(
+                            lane,
+                            reports,
+                            &name,
+                            dir,
+                            row.clone(),
+                            deadline,
+                            &mut pending_signal,
+                        )? {
                             state.published.insert(name);
                         }
                         continue;
@@ -253,7 +272,15 @@ mod native {
             let row = pack(root, lane, &lane.plan["shards"][&name], &path, &mask)?;
             mask.check()?;
             drop(mask);
-            if save(lane, reports, &name, dir, row, &mut pending_signal)? {
+            if save(
+                lane,
+                reports,
+                &name,
+                dir,
+                row,
+                deadline,
+                &mut pending_signal,
+            )? {
                 state.published.insert(name);
             }
         }
@@ -274,7 +301,7 @@ mod native {
                 width: 1,
                 modules: Value::Null,
                 targets: Value::Null,
-                scope: json!({"owners":["A","BC","empty","prior"]}),
+                scope: json!({"owners":["A","A","BC","empty","prior"]}),
                 plan: json!({"version":format!("lean-modules-{SOURCE}-report"),"shards":{
                     "A":{"key":KEY,"asset":KEY,"artifact_kind":"report","members":["A"]},
                     "BC":{"members":["B","C"]},"empty":{"members":[]},"prior":{"members":["D"]}}}),
@@ -334,12 +361,18 @@ mod native {
                 bytes: 42,
                 sha: "f".repeat(64),
             };
-            assert!(store(&mut service, &lane(), "A", &mut archive)?);
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            assert!(store(&mut service, &lane(), "A", &mut archive, until)?);
             assert_eq!(service.reads, [false, true]);
             assert_eq!((service.uploads, service.caches.get()), (1, 1));
             service.reads.clear();
+            let expired =
+                store(&mut service, &lane(), "A", &mut archive, Instant::now()).unwrap_err();
+            assert!(expired.to_string().contains("deadline exhausted"));
+            assert!(service.reads.is_empty());
+            assert_eq!((service.uploads, service.caches.get()), (1, 1));
             archive.sha = "e".repeat(64);
-            assert!(!store(&mut service, &lane(), "A", &mut archive)?);
+            assert!(!store(&mut service, &lane(), "A", &mut archive, until)?);
             assert_eq!(service.reads, [false]);
             assert_eq!((service.uploads, service.caches.get()), (1, 1));
             Ok(())

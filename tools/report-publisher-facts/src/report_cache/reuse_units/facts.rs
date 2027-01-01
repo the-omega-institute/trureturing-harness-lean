@@ -62,6 +62,10 @@ mod native {
         unique_json,
     };
     use flate2::bufread::GzDecoder;
+    use rustix::{
+        fs::{self, AtFlags, FileType, Mode, OFlags},
+        io::Errno,
+    };
     use serde::{Deserialize, Serialize};
     use serde_json::{
         value::{to_raw_value, RawValue},
@@ -69,9 +73,9 @@ mod native {
     };
     use std::{
         collections::BTreeMap,
-        fs::{self, File},
+        fs::File,
         io::{self, BufRead, BufReader, BufWriter, Read},
-        path::{Path, PathBuf},
+        path::Path,
     };
 
     const SCHEMA: &str = "lean-report-root-facts-v1";
@@ -134,8 +138,45 @@ mod native {
         Ok(content)
     }
 
+    const FACTS: &str = "report-facts";
+    const DIRECTORY: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    // Inspect each component relative to its open parent. Even a dangling
+    // link is an error. Every subsequent open independently refuses links.
+    fn kind(parent: &File, name: &str) -> Result<Option<FileType>> {
+        let info = match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => return Ok(None),
+            other => other?,
+        };
+        match FileType::from_raw_mode(info.st_mode) {
+            FileType::Symlink => Err(format!("unsafe Inspector link: {name}").into()),
+            kind => Ok(Some(kind)),
+        }
+    }
+
+    fn directory(parent: &File, name: &str) -> Result<Option<File>> {
+        match fs::openat(parent, name, DIRECTORY, Mode::empty()) {
+            Err(Errno::NOENT) => Ok(None),
+            other => Ok(Some(other?.into())),
+        }
+    }
+
+    fn inspector(root: &Path) -> Result<Option<File>> {
+        let mut dir = File::from(fs::open(root, DIRECTORY, Mode::empty())?);
+        for part in [".lake", "build", "lean-inspector"] {
+            let Some(child) = directory(&dir, part)? else {
+                return Ok(None);
+            };
+            dir = child;
+        }
+        Ok(Some(dir))
+    }
+
     struct Store {
-        inspector: PathBuf,
+        inspector: Option<File>,
         keys: Keys,
         parents: Graph,
     }
@@ -393,7 +434,46 @@ mod native {
     }
 
     impl Store {
-        fn address(&self, name: &str) -> Result<(PathBuf, &str)> {
+        fn input(&self, area: &str, name: &str) -> Result<Option<File>> {
+            let Some(inspector) = &self.inspector else {
+                return Ok(None);
+            };
+            // ZIP selection skips non-files and tries report-candidates.
+            // An existing fact must always be a readable regular file.
+            if area != FACTS && kind(inspector, area)? != Some(FileType::Directory) {
+                return Ok(None);
+            }
+            let Some(dir) = directory(inspector, area)? else {
+                return Ok(None);
+            };
+            match kind(&dir, name)? {
+                Some(FileType::RegularFile) => {}
+                None => return Ok(None),
+                _ if area != FACTS => return Ok(None),
+                _ => return Err(format!("invalid Report facts file: {name}").into()),
+            }
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+            let file = match fs::openat(&dir, name, flags, Mode::empty()) {
+                Err(Errno::NOENT) => return Ok(None),
+                other => File::from(other?),
+            };
+            if !file.metadata()?.is_file() {
+                return Err(format!("expected a regular Inspector input: {area}/{name}").into());
+            }
+            Ok(Some(file))
+        }
+
+        fn archive(&self, name: &str) -> Result<Option<File>> {
+            let zip = format!("{name}.zip");
+            for area in ["modules", "report-candidates"] {
+                if let Some(file) = self.input(area, &zip)? {
+                    return Ok(Some(file));
+                }
+            }
+            Ok(None)
+        }
+
+        fn address(&self, name: &str) -> Result<(String, &str)> {
             if !super::fact_name(name.as_bytes()) {
                 return Err("invalid report fact module".into());
             }
@@ -402,20 +482,13 @@ mod native {
                 .get(name)
                 .filter(|k| report_digest(k.as_bytes()))
                 .ok_or("invalid report fact input")?;
-            Ok((
-                self.inspector
-                    .join("report-facts")
-                    .join(format!("{name}.json.gz")),
-                key,
-            ))
+            Ok((format!("{name}.json.gz"), key))
         }
 
         fn read(&self, name: &str) -> Result<Option<Bundle>> {
             let (path, key) = self.address(name)?;
-            let file = match File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.into()),
+            let Some(file) = self.input(FACTS, &path)? else {
+                return Ok(None);
             };
             // gzip.open accepts padding between members and after the
             // final trailer. Check every member including its CRC and size.
@@ -451,6 +524,48 @@ mod native {
             Ok(Some(Bundle { decoded, exact }))
         }
 
+        // Keep creation, replacement and cleanup on the same directory
+        // descriptor. A renamed parent must never redirect a pending write.
+        fn publish(&self, name: &str, output: &Output<'_>) -> Result<()> {
+            let base = self
+                .inspector
+                .as_ref()
+                .ok_or("missing Inspector directory")?;
+            match fs::mkdirat(base, FACTS, Mode::from_raw_mode(0o777)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
+            let parent = directory(base, FACTS)?.ok_or("missing Report facts directory")?;
+            let mask = InstallMask::block()?;
+            let temp = format!(".facts-{}", uuid::Uuid::new_v4());
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+            let mut pending = File::from(fs::openat(
+                &parent,
+                temp.as_str(),
+                flags,
+                Mode::from_raw_mode(0o600),
+            )?);
+            let result = (|| -> Result<()> {
+                let mut gzip = crate::gzip::Encoder::new(BufWriter::new(&mut pending), 1)?;
+                serde_json::to_writer(&mut gzip, output)?;
+                gzip.finish()?;
+                observer_io::close_file(pending)?;
+                if !matches!(kind(&parent, name)?, None | Some(FileType::RegularFile)) {
+                    return Err("unsafe Report facts destination".into());
+                }
+                mask.check()?;
+                fs::renameat(&parent, temp.as_str(), &parent, name)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                match fs::unlinkat(&parent, temp.as_str(), AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            result
+        }
+
         fn compose(&self, name: &str) -> Result<bool> {
             let (path, input) = self.address(name)?;
             let deps = self
@@ -468,31 +583,17 @@ mod native {
             if facts.contains_key(name) {
                 return Err(format!("cycle in report facts: {name}").into());
             }
-            let Some(archive) = ["modules", "report-candidates"]
-                .into_iter()
-                .map(|dir| self.inspector.join(dir).join(format!("{name}.zip")))
-                .find(|file| file.is_file())
-            else {
+            let Some(archive) = self.archive(name)? else {
                 return Ok(false);
             };
-            facts.insert(name.to_owned(), own_fact(File::open(archive)?, name)?);
+            facts.insert(name.to_owned(), own_fact(archive, name)?);
             let output = Output {
                 facts,
                 input,
                 module: name,
                 schema: SCHEMA,
             };
-            let parent = path.parent().ok_or("missing Report facts directory")?;
-            fs::create_dir_all(parent)?;
-            let mask = InstallMask::block()?;
-            let mut pending = tempfile::NamedTempFile::new_in(parent)?;
-            let mut gzip = crate::gzip::Encoder::new(BufWriter::new(&mut pending), 1)?;
-            serde_json::to_writer(&mut gzip, &output)?;
-            gzip.finish()?;
-            let (file, pending) = pending.into_parts();
-            observer_io::close_file(file)?;
-            mask.check()?;
-            pending.persist(path)?;
+            self.publish(&path, &output)?;
             Ok(true)
         }
     }
@@ -505,7 +606,7 @@ mod native {
     ) -> Result<Names> {
         let (keys, parents) = <(Keys, Graph)>::deserialize(graph)?;
         let store = Store {
-            inspector: root.join(".lake/build/lean-inspector"),
+            inspector: inspector(root)?,
             keys,
             parents,
         };
@@ -874,6 +975,99 @@ mod tests {
         // A final DEFLATE block with reserved type 3.
         fs::write(&path, [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255, 7])?;
         assert!(fatal(&*bad()));
+        Ok(())
+    }
+
+    #[test]
+    fn linked_fact_directory_and_leaf_cannot_supply_or_receive_facts() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let workspace = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = workspace.path();
+        let names = Names::from(["A".into()]);
+        let key = "a".repeat(64);
+        let graph = json!([{"A":key},{"A":[]}]);
+        let run = || prepare(root, &names, &graph, &names);
+        archive(root, "modules", "A", Encoding::Canonical)?;
+        let path = file(root, "A");
+        let parent = path.parent().unwrap();
+        symlink(outside.path(), parent)?;
+        let result = run();
+        assert!(outside.path().read_dir()?.next().is_none());
+        assert!(!fatal(&*result.unwrap_err()));
+        fs::remove_file(parent)?;
+
+        fs::create_dir(parent)?;
+        let target = file(outside.path(), "A");
+        symlink(&target, &path)?;
+        assert!(run().is_err());
+        assert!(path.is_symlink() && !target.exists());
+        bundle(outside.path(), "A", &key, json!({"A":{}}))?;
+        let bytes = fs::read(&target)?;
+        assert!(run().is_err());
+        assert!(path.is_symlink());
+        fs::remove_file(&path)?;
+        assert_eq!(run()?, names);
+        assert_eq!(fs::read(target)?, bytes);
+        assert_eq!(parent.read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn inspector_ancestors_and_both_archive_locations_reject_links() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let names = Names::from(["A".into()]);
+        let graph = json!([{"A":"a".repeat(64)},{"A":[]}]);
+        for relative in [
+            ".lake",
+            ".lake/build",
+            BASE,
+            "modules",
+            "modules/A.zip",
+            "report-candidates",
+            "report-candidates/A.zip",
+        ] {
+            let workspace = tempfile::tempdir()?;
+            let outside = tempfile::tempdir()?;
+            let root = workspace.path();
+            let target = outside.path().join("moved");
+            let link = if relative.starts_with(".lake") {
+                root.join(relative)
+            } else {
+                root.join(BASE).join(relative)
+            };
+            archive(root, "report-candidates", "A", Encoding::Canonical)?;
+            if !relative.starts_with("report-candidates") {
+                archive(root, "modules", "A", Encoding::Canonical)?;
+            }
+            let run = || prepare(root, &names, &graph, &names);
+            fs::rename(&link, &target)?;
+            symlink(&target, &link)?;
+            let result = run();
+            assert!(!file(root, "A").exists(), "{relative}");
+            assert!(!fatal(&*result.unwrap_err()), "{relative}");
+            fs::remove_file(&link)?;
+            fs::rename(&target, &link)?;
+            assert_eq!(run()?, names, "{relative}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_non_files_still_allow_candidate_selection() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path();
+        let names = Names::from(["A".into()]);
+        let graph = json!([{"A":"a".repeat(64)},{"A":[]}]);
+        let run = || prepare(root, &names, &graph, &names);
+        archive(root, "report-candidates", "A", Encoding::Canonical)?;
+        let modules = root.join(BASE).join("modules");
+        fs::write(&modules, b"")?;
+        assert_eq!(run()?, names);
+        fs::remove_file(modules.as_path())?;
+        fs::remove_file(file(root, "A"))?;
+        fs::create_dir_all(modules.join("A.zip"))?;
+        assert_eq!(run()?, names);
         Ok(())
     }
 

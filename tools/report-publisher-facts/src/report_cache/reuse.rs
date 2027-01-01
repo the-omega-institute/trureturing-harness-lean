@@ -41,7 +41,7 @@ mod native {
         operation_budget, poll, publication_policy::REPORT_OWNERS_ASSET, unique_json,
         worker_install,
     };
-    use serde_json::json;
+    use serde_json::{json, value::RawValue};
     use sha2::{Digest, Sha256};
     use std::{
         env,
@@ -57,13 +57,17 @@ mod native {
         source: &str,
         tag: &str,
         layout: &Value,
+        original: Option<&RawValue>,
     ) -> Result<()> {
         remote.check_source(tag, source, false)?;
         let (_, rows) = remote.volume(tag, false)?.ok_or("missing Report Release")?;
         let asset = rows
             .get(REPORT_OWNERS_ASSET)
             .ok_or("missing durable Report owner layout")?;
-        let mut data = batch::canonical(layout)?;
+        let mut data = match original {
+            Some(raw) => batch::canonical(raw)?,
+            None => batch::canonical(layout)?,
+        };
         data.pop();
         let size = asset["size"].as_u64().unwrap_or_default();
         if super::identical(
@@ -74,7 +78,12 @@ mod native {
         ) {
             return Ok(());
         }
-        if remote.fetch_owners(tag, asset)?.layout != *layout {
+        let remote = remote.fetch_owners(tag, asset)?;
+        // Extended owner documents preserve exact integer tokens even when
+        // the selected JSON view can only represent an approximate number.
+        if remote.original.as_deref().map(RawValue::get) != original.map(RawValue::get)
+            || remote.layout != *layout
+        {
             return Err("report reuse differs from its durable source layout".into());
         }
         Ok(())
@@ -115,9 +124,11 @@ mod native {
             modules.insert(name.clone(),json!({"key":target["key"],"confirmed":state.confirmed.contains(name),"files":local_hashes(root,name)?}));
         }
         let bytes = batch::canonical(json!({"version":lane.plan["version"],"modules":modules}))?;
+        let mask = crate::report_shard::InstallMask::block()?;
         let mut pending = tempfile::NamedTempFile::new_in(temp)?;
         pending.write_all(&bytes)?;
         pending.flush()?;
+        mask.check()?;
         pending.persist(temp.join("local-report-reuse.json"))?;
         Ok(())
     }
@@ -207,13 +218,22 @@ mod native {
     }
 
     fn result(reply: &Value, recover: impl FnOnce() -> Result<bool>) -> Result<bool> {
-        match reply["action"].as_str() {
-            Some("handoff")
-                if matches!(reply["status"].as_str(), Some("success" | "published")) =>
-            {
-                Ok(true)
-            }
-            Some("continue") => match recover() {
+        let action = reply["action"].as_str().unwrap_or_default();
+        let field = if action == "handoff" {
+            "status"
+        } else {
+            "recheck"
+        };
+        let count = reply.as_object().map_or(0, serde_json::Map::len);
+        let status = reply[field].as_str().unwrap_or_default();
+        match super::handoff(
+            count,
+            action.as_bytes(),
+            status.as_bytes(),
+            reply.get(field) == Some(&Value::Null),
+        ) {
+            Some(true) => Ok(true),
+            Some(false) => match recover() {
                 Ok(done) => Ok(done),
                 Err(e) if reuse_restore::fatal(&*e) || reuse_units::fatal(&*e) => Err(e),
                 Err(e) => {
@@ -225,7 +245,7 @@ mod native {
         }
     }
 
-    fn process(temp: &Path, execution: &Value) -> Result<bool> {
+    fn process(temp: &Path, execution: &Value, original: Option<&RawValue>) -> Result<bool> {
         if execution.get("reuse").is_none() {
             return Ok(false);
         }
@@ -258,7 +278,7 @@ mod native {
             run,
             attempt,
             lane,
-            |tag, layout| durable(reports, &source, tag, layout),
+            |tag, layout| durable(reports, &source, tag, layout, original),
         )?;
         let bound = super::super::worker_parent_session::parent()?;
         if bound != (run, attempt) {
@@ -289,7 +309,42 @@ mod native {
         })
     }
 
+    // The supervisor owns the scratch tree across the entire lane, including
+    // uninterruptible network reads and the waits between cache attempts.
+    // Its child must perform every authority and assignment check itself.
+    const PARENT: &str = "TRURETURING_REPORT_REUSE_PARENT";
+
+    fn supervise(command: &mut std::process::Command) -> Result<()> {
+        let mask = crate::report_shard::InstallMask::block()?;
+        let scratch = tempfile::Builder::new().prefix("report-reuse-").tempdir()?;
+        command
+            .env(PARENT, std::process::id().to_string())
+            .env("TMPDIR", scratch.path().canonicalize()?);
+        crate::coordinator_io::supervised(&mask, command)?;
+        scratch.close()?;
+        mask.check()?;
+        Ok(())
+    }
+
     pub(crate) fn run() -> Result<()> {
+        let Some(id) = env::var_os(PARENT) else {
+            return supervise(std::process::Command::new(env::current_exe()?).arg("report-reuse"));
+        };
+        let parent = rustix::process::getppid().ok_or("missing reuse supervisor")?;
+        if id != std::ffi::OsStr::new(&parent.as_raw_nonzero().get().to_string()) {
+            return Err("changed Report reuse supervisor".into());
+        }
+        let done = worker()?;
+        let mut out = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?)?;
+        writeln!(out, "complete={done}")?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn worker() -> Result<bool> {
         let get = |k: &str| env::var(k).unwrap_or_default();
         if !super::authorized(
             poll::authorized(
@@ -306,16 +361,11 @@ mod native {
             env::var_os("TRURETURING_REPORT_WORKER_RUNTIME").ok_or("missing Report worker")?;
         worker_install::observe(Path::new(&worker))?;
         let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?);
-        let execution =
-            unique_json::decode(&fs::read(temp.join("report-progress/report-plan.json"))?)?;
-        let done = process(&temp, &execution)?;
-        let mut out = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?)?;
-        writeln!(out, "complete={done}")?;
-        out.flush()?;
-        Ok(())
+        let bytes = fs::read(temp.join("report-progress/report-plan.json"))?;
+        let (execution, original) =
+            crate::handoff::decode_execution(serde_json::from_slice(&bytes)?)?;
+        drop(bytes);
+        process(&temp, &execution, original.as_deref())
     }
 
     #[cfg(test)]
@@ -331,16 +381,57 @@ mod native {
             let tag = format!("lean-modules-{SOURCE}-report");
             let plan = layout(1);
             let mut canonical = Store::from_body(serde_json::to_vec(&plan)?);
-            durable(&mut canonical, SOURCE, &tag, &plan)?;
+            durable(&mut canonical, SOURCE, &tag, &plan, None)?;
             assert_eq!(canonical.take_calls(), [Lookup]);
             let mut historical = Store::from_body(serde_json::to_vec_pretty(&plan)?);
-            durable(&mut historical, SOURCE, &tag, &plan)?;
+            durable(&mut historical, SOURCE, &tag, &plan, None)?;
             assert_eq!(historical.take_calls(), [Lookup, Fetch(ASSET)]);
             let mut changed = Store::from_body(serde_json::to_vec(&layout(2))?);
-            assert!(durable(&mut changed, SOURCE, &tag, &plan).is_err());
+            assert!(durable(&mut changed, SOURCE, &tag, &plan, None).is_err());
             assert_eq!(changed.take_calls(), [Lookup, Fetch(ASSET)]);
-            assert!(durable(&mut Store::default(), SOURCE, &tag, &plan).is_err());
-            assert!(durable(&mut Store::existing(), SOURCE, &tag, &plan).is_err());
+            assert!(durable(&mut Store::default(), SOURCE, &tag, &plan, None).is_err());
+            assert!(durable(&mut Store::existing(), SOURCE, &tag, &plan, None).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn exact_durable_identity_includes_historical_extensions() -> Result<()> {
+            let tag = format!("lean-modules-{SOURCE}-report");
+            let body = |value: &str| {
+                layout(1).to_string().replacen(
+                    '{',
+                    &format!(
+                        "{{\"metadata\":{}{}{},",
+                        "[".repeat(130),
+                        value,
+                        "]".repeat(130)
+                    ),
+                    1,
+                )
+            };
+            let assigned = body("18446744073709551616");
+            let plan = format!("{{\"layout\":{assigned}}}");
+            let (execution, original) =
+                crate::handoff::decode_execution(serde_json::from_str(&plan)?)?;
+            let mut durable_store = Store::from_body(assigned.into_bytes());
+            durable(
+                &mut durable_store,
+                SOURCE,
+                &tag,
+                &execution["layout"],
+                original.as_deref(),
+            )?;
+            assert_eq!(durable_store.take_calls(), [Lookup, Fetch(ASSET)]);
+            let mut changed = Store::from_body(body("18446744073709551617").into_bytes());
+            assert!(durable(
+                &mut changed,
+                SOURCE,
+                &tag,
+                &execution["layout"],
+                original.as_deref()
+            )
+            .is_err());
+            assert_eq!(changed.take_calls(), [Lookup, Fetch(ASSET)]);
             Ok(())
         }
 
@@ -354,7 +445,22 @@ mod native {
             }
             assert!(result(&json!({"action":"handoff","status":"failure"}), || panic!()).is_err());
             assert!(result(&Value::Null, || panic!()).is_err());
-            let reply = json!({"action":"continue"});
+            for invalid in [
+                json!({"action":"handoff","status":"success","extra":false}),
+                json!({"action":"continue"}),
+                json!({"action":"continue","recheck":null,"status":null}),
+                json!({"action":"continue","recheck":"success"}),
+                json!({"action":"continue","recheck":"published"}),
+                json!({"action":"continue","recheck":""}),
+                json!({"action":"continue","recheck":0}),
+            ] {
+                assert!(result(&invalid, || panic!("unexpected recovery")).is_err());
+            }
+            assert!(result(
+                &json!({"action":"continue","recheck":"failure"}),
+                || Ok(true)
+            )?);
+            let reply = json!({"action":"continue","recheck":null});
             assert!(!result(&reply, || Err("unavailable".into()))?);
             assert!(result(&reply, || Err(Cancelled.into()))
                 .unwrap_err()
@@ -485,4 +591,26 @@ fn settlement(
 ) -> (bool, bool) {
     let done = confirmed(saved, writes) && confirmed(published, owners);
     (done, installed && !done)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == Some(true) <==> (count == 2 && action@ == "handoff".spec_bytes() && !null &&
+        (status@ == "success".spec_bytes() || status@ == "published".spec_bytes())),
+    result == Some(false) <==> (count == 2 && action@ == "continue".spec_bytes() &&
+        (null || (status.len() > 0 && status@ != "success".spec_bytes() && status@ != "published".spec_bytes()))),
+))]
+fn handoff(count: usize, action: &[u8], status: &[u8], null: bool) -> Option<bool> {
+    use crate::publication_policy::equal_bytes;
+    let done =
+        equal_bytes(status, "success".as_bytes()) || equal_bytes(status, "published".as_bytes());
+    if count != 2 {
+        None
+    } else if equal_bytes(action, "handoff".as_bytes()) && !null && done {
+        Some(true)
+    } else if equal_bytes(action, "continue".as_bytes()) && (null || (!status.is_empty() && !done))
+    {
+        Some(false)
+    } else {
+        None
+    }
 }

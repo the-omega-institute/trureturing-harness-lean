@@ -21,6 +21,8 @@ mod poll;
 mod session;
 #[path = "publisher/units.rs"]
 mod units;
+#[path = "publisher/worker_baseline.rs"]
+mod worker_baseline;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -248,6 +250,7 @@ mod cases {
             "report-worker-owner",
             "report-verify-worker",
             "report-inherit",
+            "report-worker-baseline",
             "report-wave",
             "report-ready-wave",
             "report-group-reads",
@@ -483,6 +486,7 @@ mod cases {
             vec!["report-assignment-name", "extra"],
             vec!["report-verify-worker", "extra"],
             vec!["report-inherit", "extra"],
+            vec!["report-worker-baseline", "extra"],
         ] {
             let bad = Command::new(install.join(NAME))
                 .env_clear()
@@ -662,7 +666,7 @@ mod cases {
             (
                 "publish",
                 format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout report-compiler-availability {facts} report-worker-owner \
-                         report-verify-worker report-inherit report-wave report-compose-facts report-select-units report-prebuilt-misses"),
+                         report-verify-worker report-inherit report-worker-baseline report-wave report-compose-facts report-select-units report-prebuilt-misses"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
                 false,
@@ -681,7 +685,7 @@ mod cases {
             (
                 "reuse",
                 format!("report-unit-row report-unit-writes {facts} report-worker-owner \
-                         report-verify-worker report-inherit report-assigned-facts report-compose-facts"),
+                         report-verify-worker report-inherit report-worker-baseline report-assigned-facts report-compose-facts"),
                 "",
                 ([false, false], [true, true]),
                 false,
@@ -2256,6 +2260,9 @@ mod cases {
     pub fn run() {
         let args: Vec<_> = env::args().collect();
         let tool = Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
+        if env::var_os(super::worker_baseline::MOCK).is_some() {
+            return super::worker_baseline::mock(tool, &args[1..]);
+        }
         if env::var_os(super::session::MOCK).is_some() {
             return super::session::mock(tool, &args[1..]);
         }
@@ -2290,6 +2297,7 @@ mod cases {
         super::session::installed(&install);
         super::availability::installed(&install);
         super::inheritance::installed(&install);
+        super::worker_baseline::installed(&install);
         super::owner_layout::installed(&install);
         super::poll::check(root, &install);
         inherited_facts(&install);

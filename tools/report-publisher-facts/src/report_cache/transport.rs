@@ -27,6 +27,9 @@ pub(super) struct Failure {
     // for a consumer that can build the same shard from current inputs.
     pub(super) transfer_unavailable: bool,
     pub corrupt: bool,
+    // A malformed chunk or short whole-catalog read escapes the worker's
+    // optional read boundary. A ranged asset may resume before failing.
+    pub(super) catalog_framing: bool,
     delay: Option<u64>,
     exhausted: bool,
     pub(super) inventory_wait: Option<Duration>,
@@ -69,6 +72,7 @@ impl Failure {
             interrupted: false,
             transfer_unavailable: false,
             corrupt: false,
+            catalog_framing: false,
             delay: None,
             exhausted: false,
             inventory_wait: None,
@@ -86,6 +90,12 @@ impl Failure {
         Self {
             corrupt: true,
             ..Self::invalid(category)
+        }
+    }
+    fn framing(category: &'static str) -> Self {
+        Self {
+            catalog_framing: true,
+            ..Self::corrupt(category)
         }
     }
     pub(super) fn inventory_error(&self, page: u64) {
@@ -113,9 +123,10 @@ impl Failure {
 
     // Short bodies may resume at the last committed byte. A final EOF
     // is a truncated asset even if every preceding attempt disconnected.
-    pub(super) fn truncated() -> Self {
+    pub(super) fn truncated(catalog_framing: bool) -> Self {
         Self {
             interrupted: true,
+            catalog_framing,
             ..Self::corrupt("truncated Release asset")
         }
     }
@@ -381,26 +392,36 @@ pub(super) fn catalog_error(error: ureq::Error) -> Failure {
     }
 }
 
-fn decode_with(reply: Response<Body>, error: impl FnOnce(io::Error) -> Failure) -> Result<Value> {
+fn decode_with(
+    reply: Response<Body>,
+    worker: bool,
+    error: impl FnOnce(io::Error) -> Failure,
+) -> Result<Value> {
     let mut bytes = Vec::new();
-    checked(reply)?
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(error)?;
+    let framed = worker && chunked(reply.headers());
+    let mut reader = checked(reply)?.into_reader();
+    if framed {
+        super::asset_transport::read_chunked(reader, &mut bytes, None)
+    } else {
+        reader.read_to_end(&mut bytes).map(|_| ())
+    }
+    .map_err(error)?;
     serde_json::from_slice(&bytes).map_err(|_| Failure::invalid("invalid cache response"))
 }
 
 fn decoded(reply: Response<Body>) -> Result<Value> {
-    decode_with(reply, Failure::from)
+    decode_with(reply, false, Failure::from)
 }
 
 // A partial catalog body after a successful response is distinct from
 // a stale connection before the server sent any response headers.
 pub(super) fn inherited_catalog(reply: Response<Body>) -> Result<Value> {
-    decode_with(reply, |err| match ureq::Error::from(err) {
-        ureq::Error::Protocol(_) => Failure::corrupt("invalid Release catalog framing"),
+    decode_with(reply, true, |err| match ureq::Error::from(err) {
+        ureq::Error::Protocol(_) | ureq::Error::BodyStalled => {
+            Failure::framing("invalid Release catalog framing")
+        }
         ureq::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            Failure::corrupt("truncated Release catalog")
+            Failure::framing("truncated Release catalog")
         }
         other => catalog_error(other),
     })
@@ -455,8 +476,17 @@ fn release_get(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Endpoint {
     Api,
+    WorkerCatalog,
+    WorkerAsset,
+    WorkerBlob,
     Blob,
     Listing,
+}
+
+pub(super) fn chunked(headers: &ureq::http::HeaderMap) -> bool {
+    headers
+        .get("transfer-encoding")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"chunked"))
 }
 
 fn release_response(
@@ -472,13 +502,21 @@ fn release_response(
         ..Failure::unavailable("Release read deadline exhausted")
     };
     for attempt in 0..8 {
-        let timeout = remaining().min(Duration::from_secs(120));
+        let budget_left = remaining();
+        let timeout = match endpoint {
+            Endpoint::WorkerCatalog | Endpoint::WorkerAsset | Endpoint::WorkerBlob
+                if budget_left != Duration::MAX =>
+            {
+                budget_left
+            }
+            _ => budget_left.min(Duration::from_secs(120)),
+        };
         if timeout.is_zero() {
             return Err(budget());
         }
         let reply = get(url, timeout)?;
         let code = reply.status().as_u16();
-        if reply.status().is_success() || code == 302 {
+        if reply.status().is_success() || (code == 302 && endpoint != Endpoint::WorkerCatalog) {
             return Ok(reply);
         }
         let (parts, body) = reply.into_parts();
@@ -498,13 +536,42 @@ fn release_response(
             crate::catalog_rate::runtime::retry_delay(code, &headers, message, attempt)
                 .map_err(|_| Failure::invalid("invalid GitHub rate limit header"))
         };
-        let mut suggested = delay_for("")?;
+        let mut message = Vec::new();
+        let framed = matches!(endpoint, Endpoint::WorkerCatalog | Endpoint::WorkerAsset);
+        let mut suggested = if framed { None } else { delay_for("")? };
         let mut category = "Release retry budget exhausted";
-        if endpoint != Endpoint::Blob && code == 403 && (suggested.is_none() || attempt == 7) {
-            let mut message = Vec::new();
-            // The body only supplies an optional quota hint. A disconnect
-            // here cannot turn an observed 403 into a retryable transport error.
-            let _ = body.into_reader().take(8192).read_to_end(&mut message);
+        if framed
+            || (!matches!(endpoint, Endpoint::Blob | Endpoint::WorkerBlob)
+                && code == 403
+                && (suggested.is_none() || attempt == 7))
+        {
+            // Authenticated worker reads consume at most 8192 diagnostic bytes.
+            // A bounded fixed-length read can finish early, but an invalid
+            // chunk cannot be treated as a missing or retryable publication.
+            let chunks = chunked(&parts.headers);
+            let outcome = if framed && chunks {
+                super::asset_transport::read_chunked(body.into_reader(), &mut message, Some(8192))
+            } else {
+                body.into_reader()
+                    .take(8192)
+                    .read_to_end(&mut message)
+                    .map(|_| ())
+            };
+            if let Err(err) = outcome {
+                if framed {
+                    match ureq::Error::from(err) {
+                        ureq::Error::Protocol(_) | ureq::Error::BodyStalled if chunks => {
+                            return Err(Failure::framing("invalid Release error framing"))
+                        }
+                        ureq::Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                            if chunks {
+                                return Err(Failure::framing("incomplete Release error chunk"));
+                            }
+                        }
+                        other => return Err(catalog_error(other)),
+                    }
+                }
+            }
             let message = String::from_utf8_lossy(&message);
             if suggested.is_none() {
                 suggested = delay_for(&message)?;
@@ -542,6 +609,10 @@ fn release_response(
     unreachable!("the eighth request cannot retry")
 }
 
+// The ordinary worker uses whole-block reads for its index.
+#[derive(Clone, Copy)]
+pub(super) struct WorkerRead;
+
 pub(super) struct Http {
     agent: Agent,
     deadline: Option<Instant>,
@@ -549,6 +620,19 @@ pub(super) struct Http {
     framed_catalog: bool,
 }
 impl Http {
+    #[cfg(test)]
+    pub(super) fn test_reader(agent: Agent) -> Self {
+        Self {
+            agent,
+            framed_catalog: true,
+            ..Self::bounded(Instant::now() + Duration::from_secs(300))
+        }
+    }
+
+    pub(super) fn worker_reads(&self) -> bool {
+        self.framed_catalog
+    }
+
     pub(super) fn preserve_resets(&mut self) {
         self.agent = super::asset_transport::reader(&self.agent);
         self.framed_catalog = true;
@@ -582,7 +666,7 @@ impl Http {
         )
     }
 
-    fn asset_request(
+    pub(super) fn asset_request(
         &self,
         req: super::release::Request<'_>,
         deadline: Instant,
@@ -591,7 +675,11 @@ impl Http {
         release_response(
             "Module Release asset",
             req.url,
-            if req.api {
+            if req.api && self.worker_reads() {
+                Endpoint::WorkerAsset
+            } else if self.worker_reads() {
+                Endpoint::WorkerBlob
+            } else if req.api {
                 Endpoint::Api
             } else {
                 Endpoint::Blob
@@ -602,6 +690,7 @@ impl Http {
                     .agent
                     .get(url)
                     .config()
+                    .timeout_connect(Some(timeout.min(Duration::from_secs(120))))
                     .timeout_global(Some(timeout))
                     .build();
                 if req.api {
@@ -626,6 +715,23 @@ impl Http {
             },
             thread::sleep,
         )
+        .map(|mut reply| {
+            if self.worker_reads() {
+                reply.extensions_mut().insert(WorkerRead);
+            }
+            reply
+        })
+        .map_err(|error| {
+            // A broken diagnostic body interrupts this asset attempt. A
+            // quota delay that cannot fit the budget is still terminal.
+            if error.catalog_framing {
+                Failure::truncated(true)
+            } else if error.transfer_unavailable && error.inventory_wait.is_none() {
+                Failure::interrupted()
+            } else {
+                error
+            }
+        })
     }
 
     // The compiler index comes from the Release reader. Its retry and timeout
@@ -804,6 +910,7 @@ impl Http {
                 self.agent
                     .get(url)
                     .config()
+                    .timeout_connect(Some(timeout.min(Duration::from_secs(120))))
                     .timeout_global(Some(timeout))
                     .build()
                     .header("Accept", "application/vnd.github+json")
@@ -815,7 +922,7 @@ impl Http {
         )?;
         match endpoint {
             Endpoint::Listing => listing_page(reply),
-            _ if self.framed_catalog => inherited_catalog(reply),
+            Endpoint::WorkerCatalog => inherited_catalog(reply),
             _ => decoded(reply),
         }
     }

@@ -1,7 +1,16 @@
 //! Stream the physical Release asset. The module cache is optional, but
 //! failure of the authenticated Release is terminal for this final lane.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+// The worker reads index.json in whole blocks. Shards and range probes
+// resume at the last streamed byte, even after a connection reset.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (worker && !header && name@ == "index.json".spec_bytes()),
+))]
+fn index_blocks(worker: bool, header: bool, name: &[u8]) -> bool {
+    worker && !header && crate::publication_policy::equal_bytes(name, "index.json".as_bytes())
+}
 
 // Only a complete local write may commit this cursor for a later Range.
 #[cfg_attr(verus_keep_ghost, verus_spec(next =>
@@ -264,39 +273,89 @@ impl Asset<'_> {
                 return Err(Failure::invalid("Release asset Content-Length mismatch"));
             }
         }
+        let chunked = super::transport::chunked(headers);
+        let worker = reply
+            .extensions()
+            .get::<super::transport::WorkerRead>()
+            .is_some();
+        let blocks = index_blocks(worker, header, self.name.as_bytes());
+        let check_end = worker && !header;
         let mut reader = reply.into_body().into_reader();
-        let mut buf = [0; 64 * 1024];
-        loop {
+        // Commit only complete Remote blocks. An interrupted block leaves
+        // both the hash and the next Range at its starting offset.
+        let mut buf = vec![
+            0;
+            if blocks {
+                end.min(1024 * 1024) as usize
+            } else {
+                64 * 1024
+            }
+        ];
+        let mut read = |dst: &mut [u8]| {
             if Instant::now() >= deadline {
                 return Err(Failure::unavailable(DEADLINE));
             }
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| match ureq::Error::from(e) {
-                    ureq::Error::Protocol(_) => Failure::truncated(),
-                    ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        Failure::truncated()
+            match reader.read(dst).map_err(ureq::Error::from) {
+                Ok(n) => Ok(n),
+                Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    if chunked {
+                        Err(Failure::truncated(true))
+                    } else {
+                        Ok(0)
                     }
-                    ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                        Failure::invalid("Release read interrupted")
-                    }
-                    _ => Failure::interrupted(),
-                })?;
+                }
+                Err(ureq::Error::Protocol(_) | ureq::Error::BodyStalled) => {
+                    Err(Failure::truncated(chunked))
+                }
+                Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    Err(Failure::invalid("Release read interrupted"))
+                }
+                Err(_) => Err(Failure::interrupted()),
+            }
+        };
+        loop {
+            let want = if blocks {
+                (end - *cursor).min(buf.len() as u64) as usize
+            } else {
+                buf.len()
+            };
+            let mut n = 0;
+            while n < want {
+                let count = read(&mut buf[n..want])?;
+                if count == 0 {
+                    break;
+                }
+                n += count;
+                if !blocks {
+                    // Shards, coordinator reads and header probes resume at each read.
+                    break;
+                }
+            }
             if n == 0 {
                 return if *cursor == end {
                     Ok(())
                 } else {
-                    Err(Failure::truncated())
+                    Err(Failure::truncated(false))
                 };
             }
             let next = advance(*cursor, n as u64, end)
                 .ok_or_else(|| Failure::invalid("Release asset exceeded requested length"))?;
+            // A missing chunk terminator must leave a valid retry range.
+            if check_end && next == end && read(&mut [0])? != 0 {
+                return Err(Failure::invalid("Release asset exceeded requested length"));
+            }
             // A partial local write can advance the file without advancing
             // the digest or request cursor. Only the input is resumable.
             out.write_all(&buf[..n])
                 .map_err(|_| Failure::unavailable("Release staging write failed"))?;
             hash.update(&buf[..n]);
             *cursor = next;
+            if check_end && next == end {
+                return Ok(());
+            }
+            if blocks && n < want {
+                return Err(Failure::truncated(false));
+            }
         }
     }
 }

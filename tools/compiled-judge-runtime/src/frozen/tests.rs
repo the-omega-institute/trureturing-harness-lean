@@ -555,6 +555,9 @@ mod controls {
             let pkg = r.join(PKG);
             let fault = self.fault;
             if program == "lake" {
+                if args.contains(&"--no-build") {
+                    assert_eq!(env("LAKE_ARTIFACT_CACHE"), Some("false".into()));
+                }
                 let bin =
                     env("TRURETURING_FROZEN_GIT_BIN").expect("private Git for all Lake reads");
                 assert_eq!(
@@ -824,6 +827,13 @@ mod controls {
                     if fault == "late" {
                         write(&r.join("D5/Raw.lean"), "changed");
                     }
+                    if fault == "replaced-inspector" {
+                        let inspector =
+                            r.join(".lake/build/lean-inspector/producer/bin/reportInspector");
+                        let other = inspector.with_extension("replacement");
+                        fs::copy(&inspector, &other)?;
+                        fs::rename(other, inspector)?;
+                    }
                     if fault == "snapshot" {
                         write(
                             &input.parent().unwrap().join("standard/extra"),
@@ -886,11 +896,18 @@ mod controls {
             "cert",
             "child",
             "late",
+            "replaced-inspector",
             "snapshot",
         ] {
             let (result, events) = run(fault);
             assert!(result.is_err(), "{fault}: {events:?}");
             assert!(!out.exists());
+            if fault == "replaced-inspector" {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .ends_with("/reportInspector"));
+            }
             if matches!(fault, "unprepared" | "dirty" | "revision") {
                 assert!(events.is_empty());
             }

@@ -317,7 +317,11 @@ mod native {
         let view = view(r.root)?;
         let lake = || {
             let mut cmd = clean(r.root, "lake");
-            cmd.arg("-d")
+            // --no-cache prevents downloads. Lake 4.35 can still hard-link the
+            // prepared Inspector into a local artifact cache, changing its ctime
+            // mid-read when Make enables caching for deposit or frozen-refresh.
+            cmd.env("LAKE_ARTIFACT_CACHE", "false")
+                .arg("-d")
                 .arg(view.path())
                 .args(["--log-level=error", "--no-cache", "--no-build"]);
             cmd

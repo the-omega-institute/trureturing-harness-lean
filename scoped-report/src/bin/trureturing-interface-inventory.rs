@@ -57,10 +57,80 @@ fn resolved_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+fn lake_query(count: &std::ffi::OsStr, parameters: Option<std::ffi::OsString>) -> Result<Command> {
+    // Lake runs git diff for every package. A stat-only difference after
+    // copying a prepared checkout would otherwise refresh the shared index.
+    let index = count
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or("invalid GIT_CONFIG_COUNT")?;
+    let next = policy::next_git_count(index).ok_or("cannot extend GIT_CONFIG_COUNT")?;
+    let mut cmd = Command::new("lake");
+    cmd.env("GIT_CONFIG_COUNT", next.to_string())
+        .env(format!("GIT_CONFIG_KEY_{index}"), "diff.autoRefreshIndex")
+        .env(format!("GIT_CONFIG_VALUE_{index}"), "false");
+    // Options inherited from git -c take precedence over the numbered entries.
+    if let Some(mut options) = parameters {
+        options.push(" 'diff.autoRefreshIndex=false'");
+        cmd.env("GIT_CONFIG_PARAMETERS", options);
+    }
+    Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn lake_overrides_refresh_without_replacing_inherited_git_settings() {
+        for (count, index, next) in [("0", "0", "1"), ("0002", "2", "3")] {
+            let cmd = lake_query(OsStr::new(count), None).unwrap();
+            let value = |key: &str| {
+                cmd.get_envs()
+                    .find(|(k, _)| *k == key)
+                    .and_then(|(_, v)| v)
+                    .and_then(OsStr::to_str)
+            };
+            assert_eq!(value("GIT_CONFIG_COUNT"), Some(next));
+            assert_eq!(
+                value(&format!("GIT_CONFIG_KEY_{index}")),
+                Some("diff.autoRefreshIndex")
+            );
+            assert_eq!(value(&format!("GIT_CONFIG_VALUE_{index}")), Some("false"));
+            assert_eq!(value("GIT_CONFIG_PARAMETERS"), None);
+            if count != "0" {
+                assert_eq!(value("GIT_CONFIG_KEY_0"), None);
+                assert_eq!(value("GIT_CONFIG_VALUE_1"), None);
+            }
+        }
+        let inherited = "'core.quotepath=false' 'diff.autoRefreshIndex=true'";
+        let cmd = lake_query(OsStr::new("0"), Some(inherited.into())).unwrap();
+        assert!(cmd.get_envs().any(|(k, v)| k == "GIT_CONFIG_PARAMETERS"
+            && v == Some(OsStr::new(&format!(
+                "{inherited} 'diff.autoRefreshIndex=false'"
+            )))));
+    }
+
+    #[test]
+    fn malformed_or_exhausted_git_counts_do_not_launch_lake() {
+        for invalid in ["", "+1", "-1", " 1", "0x0", "2147483647", "4294967296"] {
+            assert!(
+                lake_query(OsStr::new(invalid), None).is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+}
+
 fn check_lake_paths(root: &Path, files: &[&str]) -> Result<()> {
     let source_root = Path::new("tools/lean-inspector-interface");
     let lib = root.join(".lake/build").join(BUILD).join("lib/lean");
-    let mut cmd = Command::new("lake");
+    let mut cmd = lake_query(
+        &std::env::var_os("GIT_CONFIG_COUNT").unwrap_or_else(|| "0".into()),
+        std::env::var_os("GIT_CONFIG_PARAMETERS"),
+    )?;
     cmd.current_dir(root.join("Reg")).args([
         "script",
         "run",

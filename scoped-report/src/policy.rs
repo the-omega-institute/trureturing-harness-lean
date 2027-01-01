@@ -43,6 +43,18 @@ pub fn exact_oid(revision: &[u8]) -> (valid: bool)
     true
 }
 
+/// Git indexes its inherited configuration with signed integers. Reserve one
+/// additional slot without reusing any of the caller's entries.
+#[allow(dead_code)]
+pub fn next_git_count(count: u32) -> (next: Option<u32>)
+    ensures
+        count < i32::MAX ==> next == Some((count + 1) as u32),
+        count >= i32::MAX ==> next == None::<u32>,
+        next matches Some(n) ==> count < n && n <= i32::MAX,
+{
+    if count < i32::MAX as u32 { Some(count + 1) } else { None }
+}
+
 /// Lake supplies the ordered, independently requested set. Accept exactly one matching row per entry.
 pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: bool)
     ensures accepted == (request.len() > 0 && request.len() == observed.len()

@@ -192,6 +192,10 @@ fn main() -> std::process::ExitCode {
             b"report-worker-baseline",
             Entry::Run(report_cache::worker_baseline::run),
         ),
+        (
+            b"report-worker-parent",
+            Entry::Run(report_cache::worker_parent_session::run),
+        ),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),

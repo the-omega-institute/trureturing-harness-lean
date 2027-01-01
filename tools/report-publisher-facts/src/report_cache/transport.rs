@@ -900,6 +900,15 @@ impl Http {
         })
     }
 
+    pub(super) fn worker_parent(&self, run: u64, credential: &str) -> Result<Value> {
+        // The worker reads this HTTP response directly, including any error body.
+        self.catalog(
+            &format!("https://api.github.com/repos/{REPORT_RELEASE_REPO}/actions/runs/{run}"),
+            credential,
+            Endpoint::WorkerCatalog,
+        )
+    }
+
     pub(super) fn catalog(&self, url: &str, credential: &str, endpoint: Endpoint) -> Result<Value> {
         let reply = release_response(
             if endpoint == Endpoint::Listing {

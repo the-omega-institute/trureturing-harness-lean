@@ -25,6 +25,8 @@ mod units;
 mod warm;
 #[path = "publisher/worker_baseline.rs"]
 mod worker_baseline;
+#[path = "publisher/worker_parent.rs"]
+mod worker_parent;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -254,6 +256,7 @@ mod cases {
             "report-verify-worker",
             "report-inherit",
             "report-worker-baseline",
+            "report-worker-parent",
             "report-wave",
             "report-ready-wave",
             "report-group-reads",
@@ -491,6 +494,7 @@ mod cases {
             vec!["report-verify-worker", "extra"],
             vec!["report-inherit", "extra"],
             vec!["report-worker-baseline", "extra"],
+            vec!["report-worker-parent", "extra"],
         ] {
             let bad = Command::new(install.join(NAME))
                 .env_clear()
@@ -670,7 +674,7 @@ mod cases {
             (
                 "publish",
                 format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers {facts} report-worker-owner \
-                         report-verify-worker report-inherit report-worker-baseline report-wave report-compose-facts report-select-units report-prebuilt-misses"),
+                         report-verify-worker report-inherit report-worker-baseline report-worker-parent report-wave report-compose-facts report-select-units report-prebuilt-misses"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
                 false,
@@ -689,7 +693,7 @@ mod cases {
             (
                 "reuse",
                 format!("report-unit-row report-unit-writes {facts} report-worker-owner \
-                         report-verify-worker report-inherit report-worker-baseline report-assigned-facts report-compose-facts"),
+                         report-verify-worker report-inherit report-worker-baseline report-worker-parent report-assigned-facts report-compose-facts"),
                 "",
                 ([false, false], [true, true]),
                 false,
@@ -2303,6 +2307,7 @@ mod cases {
         super::inheritance::installed(&install);
         super::warm::installed(&install);
         super::worker_baseline::installed(&install);
+        super::worker_parent::check(&install);
         super::owner_layout::installed(&install);
         super::poll::check(root, &install);
         inherited_facts(&install);

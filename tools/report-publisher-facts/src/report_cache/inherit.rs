@@ -7,7 +7,7 @@ use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (authorized && (role@ == "publish".spec_bytes() || role@ == "reuse".spec_bytes())),
 ))]
-fn worker(authorized: bool, role: &[u8]) -> bool {
+pub(super) fn worker(authorized: bool, role: &[u8]) -> bool {
     authorized && (equal_bytes(role, "publish".as_bytes()) || equal_bytes(role, "reuse".as_bytes()))
 }
 
@@ -75,7 +75,7 @@ mod native {
         if ns == 0 && reader.is_none() {
             return Err("Release operation deadline exhausted".into());
         }
-        let remote = Reader::for_inheritance(reader, start + Duration::from_nanos(ns))?;
+        let remote = Reader::for_worker(reader, start + Duration::from_nanos(ns))?;
         if inherited_read::copy(
             remote,
             checked,

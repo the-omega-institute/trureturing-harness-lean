@@ -184,6 +184,10 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::evidence::run),
         ),
         (b"report-inherit", Entry::Run(report_cache::inherit::run)),
+        (
+            b"report-worker-baseline",
+            Entry::Run(report_cache::worker_baseline::run),
+        ),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
@@ -224,6 +228,9 @@ fn main() -> std::process::ExitCode {
         Entry::Run(run) => {
             if let Err(error) = run() {
                 eprintln!("{}: {error}", args[0].to_string_lossy());
+                if error.is::<report_cache::worker_baseline::Unavailable>() {
+                    return ExitCode::from(3);
+                }
                 return ExitCode::FAILURE;
             }
         }

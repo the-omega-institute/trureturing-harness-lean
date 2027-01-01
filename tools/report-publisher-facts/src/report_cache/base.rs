@@ -94,6 +94,23 @@ fn resolve<E>(hit: bool, release: impl FnOnce() -> Result<(), E>) -> Result<(), 
     release()
 }
 
+// Release and tag reads consume HTTP bodies. Protected tips and rolling
+// markers retain the recoverable command-line metadata contract.
+#[cfg_attr(verus_keep_ghost, verus_spec(framed => ensures
+    framed == (worker && (release || tag)),
+))]
+fn worker_catalog(worker: bool, release: bool, tag: bool) -> bool {
+    worker && (release || tag)
+}
+
+// Both cache extraction and Release verification consume the worker budget.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == !(worker && expired),
+))]
+fn verified_in_budget(worker: bool, expired: bool) -> bool {
+    !worker || !expired
+}
+
 enum ProbeError<E> {
     Read(E),
     Conflict,
@@ -534,11 +551,18 @@ mod native {
         }
 
         fn api(&self, path: &str) -> std::result::Result<Value, Failure> {
-            self.read_metadata(
-                path,
-                path.starts_with("releases/tags/"),
-                super::super::transport::Endpoint::Api,
-            )
+            use super::super::transport::Endpoint;
+            let release = path.starts_with("releases/tags/");
+            let endpoint = if super::worker_catalog(
+                self.http.worker_reads(),
+                release,
+                path.starts_with("git/ref/tags/"),
+            ) {
+                Endpoint::WorkerCatalog
+            } else {
+                Endpoint::Api
+            };
+            self.read_metadata(path, release, endpoint)
         }
 
         pub(crate) fn report_listing_page(
@@ -844,14 +868,22 @@ mod native {
     }
 
     impl Reader {
+        fn verified_read(&self) -> Result<()> {
+            if !super::verified_in_budget(self.http.worker_reads(), Instant::now() >= self.deadline)
+            {
+                return Err(Failure::unavailable("Release operation deadline exhausted").into());
+            }
+            Ok(())
+        }
+
         fn index_file(&self, tag: &str, compiler: bool, meta: Entry) -> Result<Value> {
             let source = version_source(tag, !compiler, false)?;
             let key = format!("lean-module-index-{}", &tag[PREFIX.len()..]);
             let mut file = tempfile::tempfile()?;
             let size = meta.size;
-            super::resolve(self.cached(&key, &meta.sha, size, &file)?, || {
-                self.fetch(tag, "index.json", meta, &file)
-            })?;
+            let hit = self.cached(&key, &meta.sha, size, &file)?;
+            super::resolve(hit, || self.fetch(tag, "index.json", meta, &file))?;
+            self.verified_read()?;
             if file.metadata()?.len() != size {
                 return Err("incomplete module index".into());
             }
@@ -874,10 +906,7 @@ mod native {
     use crate::publication_policy::{commit_id, verified_index};
 
     impl Reader {
-        pub(crate) fn for_inheritance(
-            slot: &mut Option<Self>,
-            deadline: Instant,
-        ) -> Result<&mut Self> {
+        pub(crate) fn for_worker(slot: &mut Option<Self>, deadline: Instant) -> Result<&mut Self> {
             let reader = Self::for_wave(slot, deadline)?;
             reader.http.preserve_resets();
             Ok(reader)
@@ -1167,13 +1196,50 @@ mod native {
                     return Err("versioned shard metadata differs from index".into());
                 }
                 self.fetch(version, asset, meta, dest)
-            })
+            })?;
+            self.verified_read()
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn a_truncated_catalog_cannot_be_replaced_by_a_later_success() {
+            use std::io::{self, ErrorKind};
+            use ureq::{http::Response, Body};
+            struct Truncated;
+            impl Read for Truncated {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(ErrorKind::UnexpectedEof.into())
+                }
+            }
+            let mut calls = 0;
+            let failure = metadata(
+                true,
+                || {
+                    calls += 1;
+                    if calls > 1 {
+                        return Ok(json!({"id": 71}));
+                    }
+                    let reply = Response::new(Body::builder().reader(Truncated));
+                    super::super::super::transport::inherited_catalog(reply)
+                },
+                || Duration::from_secs(60),
+                |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(calls, 1);
+            assert!(failure.catalog_framing);
+        }
+
+        #[test]
+        fn worker_index_and_shard_verification_must_finish_before_their_deadline() {
+            assert!(!super::super::verified_in_budget(true, true));
+            assert!(super::super::verified_in_budget(true, false));
+            assert!(super::super::verified_in_budget(false, true));
+        }
+
         #[test]
         fn owner_tag_must_resolve_to_the_exact_commit() {
             let matches = |reference: &str, kind: &str, sha: &str| {

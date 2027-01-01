@@ -1,15 +1,22 @@
 #![cfg(not(verus_keep_ghost))]
 //! Drive the pinned ureq body decoder and Release resumption without a socket.
-use super::{asset_transport::PreserveReset, release::Asset, transport::REPORT_RELEASE_REPO};
+use super::{
+    asset_transport::PreserveReset,
+    release::Asset,
+    transport::{Endpoint, Failure, Http, REPORT_RELEASE_REPO},
+};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     io::{self, ErrorKind},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use ureq::{
+    config::Config,
+    http::Uri,
     unversioned::{
-        resolver::DefaultResolver,
+        resolver::{ResolvedSocketAddrs, Resolver},
         transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport},
     },
     Agent, Error,
@@ -20,13 +27,29 @@ enum Ending {
     Eof,
     Disconnect(ErrorKind),
     InvalidChunkSize,
+    TruncatedChunk,
+    PartialSize,
+    PartialTrailer,
+    MissingTerminator,
+    CleanShort,
+    Complete,
+    AtReadLimit,
     BadStatusLine,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FakeConnector {
-    started: AtomicBool,
-    ending: Ending,
+    replies: Arc<Mutex<VecDeque<FakeTransport>>>,
+}
+
+// The authenticated fallback must keep its real HTTPS origin. Resolve it
+// locally without consulting DNS, then consume only scripted responses.
+impl Resolver for FakeConnector {
+    fn resolve(&self, _: &Uri, _: &Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, Error> {
+        let mut addrs = self.empty();
+        addrs.push(([127, 0, 0, 1], 443).into());
+        Ok(addrs)
+    }
 }
 
 impl Connector for FakeConnector {
@@ -34,29 +57,20 @@ impl Connector for FakeConnector {
 
     fn connect(
         &self,
-        _: &ConnectionDetails<'_>,
+        details: &ConnectionDetails<'_>,
         _: Option<()>,
     ) -> Result<Option<Self::Out>, Error> {
-        // Only the first response supplies bytes. Each retry starts at the same offset.
-        let resumed = self.started.swap(true, Ordering::Relaxed);
-        let (status, length, prefix) = if resumed {
-            ("206 Partial Content\r\nContent-Range: bytes 3-5/6", 3, "")
-        } else {
-            ("200 OK", 6, "123")
-        };
-        let reply = match self.ending {
-            Ending::BadStatusLine => "HTTP/1.1200 OK\r\nContent-Length: 2\r\n\r\n{}".to_owned(),
-            Ending::InvalidChunkSize => {
-                let chunk = if resumed { "" } else { "3\r\n123\r\n" };
-                format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}")
-            }
-            _ => format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{prefix}"),
-        };
-        Ok(Some(Box::new(FakeTransport {
-            buffers: LazyBuffers::new(4096, 4096),
-            reply: Some(reply),
-            ending: self.ending,
-        })))
+        let mut stream = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected HTTP retry");
+        if details.uri.path() == "/progress" {
+            assert!(details.config.timeouts().global.unwrap() > Duration::from_secs(120));
+        }
+        stream.tls = details.needs_tls();
+        Ok(Some(Box::new(stream)))
     }
 }
 
@@ -65,6 +79,54 @@ struct FakeTransport {
     buffers: LazyBuffers,
     reply: Option<String>,
     ending: Ending,
+    tls: bool,
+}
+
+const PARTIAL: &str = "206 Partial Content\r\nContent-Range: bytes 3-5/6";
+
+fn response(status: &str, prefix: &str, ending: Ending) -> FakeTransport {
+    let reply = match ending {
+        Ending::Complete => format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{prefix}",
+            prefix.len()
+        ),
+        Ending::AtReadLimit => format!(
+            "HTTP/1.1 {status}\r\nContent-Length: 8193\r\n\r\n{}",
+            "x".repeat(8192)
+        ),
+        Ending::PartialTrailer => format!(
+            "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{prefix}\r\n0\r\nX-Test: v",prefix.len()),
+        Ending::PartialSize => {
+            format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n3\r")
+        }
+        Ending::BadStatusLine => "HTTP/1.1200 OK\r\nContent-Length: 2\r\n\r\n{}".to_owned(),
+        Ending::InvalidChunkSize
+        | Ending::TruncatedChunk
+        | Ending::MissingTerminator
+        | Ending::CleanShort => {
+            let chunk = match ending {
+                Ending::TruncatedChunk => format!("6\r\n{prefix}"),
+                _ if prefix.is_empty() => String::new(),
+                _ => format!("{:x}\r\n{prefix}\r\n", prefix.len()),
+            };
+            let last = if matches!(ending, Ending::CleanShort) {
+                "0\r\n\r\n"
+            } else {
+                ""
+            };
+            format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}{last}")
+        }
+        Ending::Eof | Ending::Disconnect(_) => {
+            let length = if status == PARTIAL { 3 } else { 6 };
+            format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\n\r\n{prefix}")
+        }
+    };
+    FakeTransport {
+        buffers: LazyBuffers::new(32 * 1024, 4096),
+        reply: Some(reply),
+        ending,
+        tls: false,
+    }
 }
 
 impl Transport for FakeTransport {
@@ -76,13 +138,22 @@ impl Transport for FakeTransport {
         Ok(())
     }
 
-    fn await_input(&mut self, _: NextTimeout) -> Result<bool, Error> {
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        assert!(*timeout.after <= Duration::from_secs(120));
         // Deliver the fault on a separate read so ureq has already exposed the prefix.
         let reply = self.reply.take();
         let data = match reply.as_deref() {
             Some(response) => response.as_bytes(),
             None => match self.ending {
-                Ending::Eof | Ending::BadStatusLine => return Ok(false),
+                Ending::Eof
+                | Ending::BadStatusLine
+                | Ending::TruncatedChunk
+                | Ending::MissingTerminator
+                | Ending::CleanShort
+                | Ending::PartialSize
+                | Ending::PartialTrailer
+                | Ending::Complete => return Ok(false),
+                Ending::AtReadLimit => panic!("read past the 8192-byte error body limit"),
                 Ending::Disconnect(kind) => return Err(Error::Io(io::Error::from(kind))),
                 Ending::InvalidChunkSize => b"Z\r\n",
             },
@@ -95,23 +166,30 @@ impl Transport for FakeTransport {
     fn is_open(&mut self) -> bool {
         self.reply.is_some()
     }
+
+    fn is_tls(&self) -> bool {
+        self.tls
+    }
 }
 
-fn response_agent(ending: Ending) -> Agent {
+fn response_agent(replies: impl IntoIterator<Item = FakeTransport>) -> Agent {
     let connector = FakeConnector {
-        started: AtomicBool::new(false),
-        ending,
+        replies: Arc::new(Mutex::new(replies.into_iter().collect())),
     };
     Agent::with_parts(
-        Agent::config_builder().proxy(None).build(),
-        connector.chain(PreserveReset),
-        DefaultResolver::default(),
+        Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build(),
+        connector.clone().chain(PreserveReset),
+        connector,
     )
 }
 
 #[test]
 fn malformed_catalog_status_fails_before_body_decoding() {
-    let error = response_agent(Ending::BadStatusLine)
+    let error = response_agent([response("200 OK", "", Ending::BadStatusLine)])
         .get("http://127.0.0.1/")
         .call()
         .unwrap_err();
@@ -128,13 +206,15 @@ fn inherited_catalog_rejects_invalid_framing_but_allows_socket_fallback() {
         Ending::Disconnect(ErrorKind::ConnectionAborted),
         Ending::InvalidChunkSize,
     ] {
-        let reply = response_agent(ending)
+        let reply = response_agent([response("200 OK", "123", ending)])
             .get("http://127.0.0.1/")
             .call()
             .unwrap();
         let error = super::transport::inherited_catalog(reply).unwrap_err();
         let disconnected = matches!(ending, Ending::Disconnect(_));
         assert_eq!(error.corrupt, !disconnected, "{ending:?}: {error:?}");
+        assert_eq!(error.catalog_framing, !disconnected, "{ending:?}");
+        assert_eq!(error.retry_catalog(0), None, "{ending:?}");
         assert_eq!(
             error.transfer_unavailable, disconnected,
             "{ending:?}: {error:?}"
@@ -143,50 +223,422 @@ fn inherited_catalog_rejects_invalid_framing_but_allows_socket_fallback() {
     }
 }
 
+const RELEASE: &str = "releases/tags/lean-modules-older-report";
+
+fn catalog_failure(path: &str, endpoint: Endpoint, status: u16, ending: Ending) -> Failure {
+    let http = Http::test_reader(response_agent([response(
+        &format!("{status} Test"),
+        "123",
+        ending,
+    )]));
+    http.catalog(
+        &format!("http://127.0.0.1/{path}"),
+        "Bearer offline-fixture",
+        endpoint,
+    )
+    .unwrap_err()
+}
+
 #[test]
-fn release_retries_preserve_socket_failures_and_reject_incomplete_framing() {
-    let digest = format!("{:x}", Sha256::digest(b"123456"));
-    let asset = Asset {
+fn worker_catalog_reads_framing_before_treating_errors_as_misses_or_retries() {
+    for status in [302, 404, 503, 403] {
+        for ending in [Ending::InvalidChunkSize, Ending::TruncatedChunk] {
+            let e = catalog_failure(RELEASE, Endpoint::WorkerCatalog, status, ending);
+            assert!(e.catalog_framing, "{status} {ending:?}: {e:?}");
+            assert_ne!(e.status, Some(404), "{status} {ending:?}: {e:?}");
+            assert_eq!(e.retry_catalog(0), None, "{status} {ending:?}: {e:?}");
+        }
+    }
+}
+
+#[test]
+fn worker_catalog_keeps_not_found_within_the_error_body_budget() {
+    // The last response promises one more byte than the diagnostic reader may consume.
+    for ending in [Ending::Complete, Ending::Eof, Ending::AtReadLimit] {
+        let e = catalog_failure(RELEASE, Endpoint::WorkerCatalog, 404, ending);
+        assert_eq!(e.status, Some(404), "{ending:?}: {e:?}");
+        assert!(!e.catalog_framing, "{ending:?}: {e:?}");
+        assert_eq!(e.retry_catalog(0), None, "{ending:?}: {e:?}");
+    }
+}
+
+#[test]
+fn only_worker_release_metadata_requires_complete_response_framing() {
+    for ending in [
+        Ending::InvalidChunkSize,
+        Ending::TruncatedChunk,
+        Ending::Eof,
+    ] {
+        for path in [
+            "branches/dev",
+            "git/ref/heads/lean-modules-published-report",
+        ] {
+            let e = catalog_failure(path, Endpoint::Api, 200, ending);
+            assert!(!e.catalog_framing, "{path} {ending:?}: {e:?}");
+        }
+        let e = catalog_failure(RELEASE, Endpoint::WorkerCatalog, 200, ending);
+        assert!(e.catalog_framing, "{ending:?}: {e:?}");
+        assert_eq!(e.retry_catalog(0), None, "{ending:?}: {e:?}");
+    }
+}
+
+fn asset<'a>(name: &'a str, digest: &'a str) -> Asset<'a> {
+    Asset {
         repo: REPORT_RELEASE_REPO,
         id: 123,
         version: "lean-modules-older-report",
-        name: "old.tar.gz-report",
+        name,
         size: 6,
-        sha: &digest,
-    };
-    for (ending, corrupt) in [
-        (Ending::Eof, true),
-        (Ending::Disconnect(ErrorKind::ConnectionReset), false),
-        (Ending::Disconnect(ErrorKind::ConnectionAborted), false),
-        (Ending::InvalidChunkSize, true),
+        sha: digest,
+    }
+}
+
+fn exhausted_transfer(name: &str, ending: Ending, committed: u64) -> Failure {
+    let digest = format!("{:x}", Sha256::digest(b"123456"));
+    // All retries must resume exactly at the last committed byte.
+    let replies = (0..5).map(|attempt| {
+        if attempt == 0 || committed == 0 {
+            response("200 OK", "123", ending)
+        } else {
+            response(PARTIAL, "", ending)
+        }
+    });
+    let http = Http::test_reader(response_agent(replies));
+    let dest = tempfile::tempfile().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut calls = 0;
+    let mut waits = 0;
+    let error = asset(name, &digest)
+        .transfer(
+            &dest,
+            deadline,
+            |request| {
+                let range = (calls > 0 && committed > 0).then_some("bytes=3-5");
+                assert_eq!(request.range.as_deref(), range, "{ending:?}");
+                calls += 1;
+                http.asset_request(request, deadline, "Bearer offline-fixture")
+            },
+            |_| {
+                assert_eq!(dest.metadata().unwrap().len(), committed, "{ending:?}");
+                waits += 1;
+            },
+        )
+        .unwrap_err();
+    assert_eq!((calls, waits), (5, 4), "{ending:?}: {error:?}");
+    assert_eq!(dest.metadata().unwrap().len(), 0, "{ending:?}");
+    error
+}
+
+#[test]
+fn release_retries_preserve_socket_failures_and_reject_incomplete_framing() {
+    for (ending, committed, corrupt) in [
+        (Ending::Eof, 3, true),
+        (Ending::Disconnect(ErrorKind::ConnectionReset), 3, false),
+        (Ending::Disconnect(ErrorKind::ConnectionAborted), 3, false),
+        (Ending::InvalidChunkSize, 3, true),
     ] {
-        let agent = response_agent(ending);
-        let dest = tempfile::tempfile().unwrap();
-        let mut calls = 0;
-        let mut waits = 0;
-        let error = asset
-            .transfer(
-                &dest,
-                Instant::now() + Duration::from_secs(60),
-                |request| {
-                    let range = (calls > 0).then_some("bytes=3-5");
-                    assert_eq!(request.range.as_deref(), range, "{ending:?}");
-                    calls += 1;
-                    let mut get = agent.get("http://127.0.0.1/");
-                    if let Some(value) = range {
-                        get = get.header("Range", value);
-                    }
-                    Ok(get.call().unwrap())
-                },
-                |_| {
-                    assert_eq!(dest.metadata().unwrap().len(), 3, "{ending:?}");
-                    waits += 1;
-                },
-            )
-            .unwrap_err();
-        assert_eq!((calls, waits), (5, 4), "{ending:?}: {error:?}");
+        let error = exhausted_transfer("old.tar.gz-report", ending, committed);
         assert!(error.interrupted, "{ending:?}: {error:?}");
         assert_eq!(error.corrupt, corrupt, "{ending:?}: {error:?}");
-        assert_eq!(dest.metadata().unwrap().len(), 0, "{ending:?}");
     }
+}
+
+#[test]
+fn index_retries_distinguish_chunk_errors_from_short_reads() {
+    for (ending, committed, hard) in [
+        (Ending::InvalidChunkSize, 0, true),
+        (Ending::TruncatedChunk, 0, true),
+        (Ending::Eof, 3, false),
+        (Ending::CleanShort, 3, false),
+        (Ending::Disconnect(ErrorKind::ConnectionReset), 0, false),
+        (Ending::Disconnect(ErrorKind::ConnectionAborted), 0, false),
+    ] {
+        let e = exhausted_transfer("index.json", ending, committed);
+        assert_eq!(e.catalog_framing, hard, "{ending:?}: {e:?}");
+    }
+}
+
+fn recover_index(replies: impl IntoIterator<Item = FakeTransport>, expected_api: &[bool]) {
+    use std::os::unix::fs::FileExt;
+    let http = Http::test_reader(response_agent(replies));
+    let digest = format!("{:x}", Sha256::digest(b"123456"));
+    let dest = tempfile::tempfile().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut requests = Vec::new();
+    let mut waits = 0;
+    asset("index.json", &digest)
+        .transfer(
+            &dest,
+            deadline,
+            |request| {
+                assert_eq!(request.range, None);
+                requests.push(request.api);
+                let reply = http.asset_request(request, deadline, "Bearer offline-fixture");
+                if let Err(e) = &reply {
+                    if requests.len() == 1 {
+                        assert_eq!(e.status, Some(404));
+                    } else {
+                        assert!(e.interrupted, "{e:?}");
+                    }
+                }
+                reply
+            },
+            |_| {
+                assert_eq!(dest.metadata().unwrap().len(), 0);
+                waits += 1;
+            },
+        )
+        .unwrap();
+    assert_eq!(requests.as_slice(), expected_api);
+    assert_eq!(waits, 1);
+    assert_eq!(dest.metadata().unwrap().len(), 6);
+    let mut payload = [0; 6];
+    dest.read_exact_at(&mut payload, 0).unwrap();
+    assert_eq!(&payload, b"123456");
+}
+
+#[test]
+fn full_index_payload_requires_a_valid_final_chunk_before_commit() {
+    // Even a matching SHA-256 and all six data bytes cannot commit an
+    // unterminated chunked response. The retry must not send bytes=6-5.
+    for ending in [Ending::InvalidChunkSize, Ending::MissingTerminator] {
+        recover_index(
+            [
+                response("200 OK", "123456", ending),
+                response("200 OK", "123456", Ending::Complete),
+            ],
+            &[false, false],
+        );
+    }
+}
+
+#[test]
+fn authenticated_asset_retries_a_broken_error_body_while_metadata_fails_immediately() {
+    for ending in [Ending::InvalidChunkSize, Ending::TruncatedChunk] {
+        let failure = catalog_failure(RELEASE, Endpoint::WorkerCatalog, 404, ending);
+        assert!(
+            failure.catalog_framing && !failure.interrupted,
+            "{failure:?}"
+        );
+        assert_eq!(failure.retry_catalog(0), None);
+        recover_index(
+            [
+                // A public miss sends this request to the authenticated asset API.
+                response("404 Not Found", "", Ending::Complete),
+                response("503 Service Unavailable", "123", ending),
+                response("200 OK", "123456", Ending::Complete),
+            ],
+            &[false, true, false],
+        );
+    }
+}
+
+#[test]
+fn worker_catalog_stops_at_the_last_diagnostic_byte() {
+    for size in [8191, 8192] {
+        let mut reply = response("404 Not Found", "", Ending::AtReadLimit);
+        reply.reply = Some(format!(
+            "HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n{size:x}\r\n{}XX\r\n",
+            "x".repeat(size)
+        ));
+        let http = Http::test_reader(response_agent([reply]));
+        let error = http
+            .catalog(
+                &format!("http://127.0.0.1/{RELEASE}"),
+                "Bearer offline-fixture",
+                Endpoint::WorkerCatalog,
+            )
+            .unwrap_err();
+        assert_eq!(error.catalog_framing, size < 8192, "{size}: {error:?}");
+        assert_eq!(error.status == Some(404), size == 8192);
+    }
+}
+
+#[test]
+fn authenticated_error_socket_retries_without_a_partial_commit() {
+    for kind in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::TimedOut,
+    ] {
+        recover_index(
+            [
+                response("404 Not Found", "", Ending::Complete),
+                response("503 Service Unavailable", "123", Ending::Disconnect(kind)),
+                response("200 OK", "123456", Ending::Complete),
+            ],
+            &[false, true, false],
+        );
+    }
+}
+
+#[test]
+fn bounded_diagnostic_allows_a_long_trailer_after_a_short_message() {
+    let mut reply = response("404 Not Found", "", Ending::AtReadLimit);
+    reply.reply = Some(format!(
+        "HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n1fff\r\n{}\r\n0\r\nDigest: {}\r\n\r\n",
+        "x".repeat(8191), "a".repeat(9216)
+    ));
+    let http = Http::test_reader(response_agent([reply]));
+    let e = http
+        .catalog(
+            &format!("http://127.0.0.1/{RELEASE}"),
+            "Bearer offline-fixture",
+            Endpoint::WorkerCatalog,
+        )
+        .unwrap_err();
+    assert_eq!(e.status, Some(404), "{e:?}");
+}
+
+#[test]
+fn header_probe_resumes_at_streamed_prefix_after_chunk_loss() {
+    let first = "206 Partial Content\r\nContent-Range: bytes 0-74/128";
+    let rest = "206 Partial Content\r\nContent-Range: bytes 37-74/128";
+    let http = Http::test_reader(response_agent([
+        response(first, &"a".repeat(37), Ending::MissingTerminator),
+        response(rest, &"b".repeat(38), Ending::Complete),
+    ]));
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut ranges = Vec::new();
+    let header = Asset {
+        size: 128,
+        ..asset("prior.tar.gz-report", &"a".repeat(64))
+    }
+    .header(
+        deadline,
+        |req| {
+            ranges.push(req.range.clone().unwrap());
+            http.asset_request(req, deadline, "Bearer offline-fixture")
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(ranges, ["bytes=0-74", "bytes=37-74"]);
+    assert_eq!(&header[..37], &[b'a'; 37]);
+    assert_eq!(&header[37..], &[b'b'; 38]);
+}
+
+#[test]
+fn ongoing_progress_outlives_one_idle_interval() {
+    let http = Http::test_reader(response_agent([response("200 OK", "{}", Ending::Complete)]));
+    assert!(http
+        .catalog(
+            "http://127.0.0.1/progress",
+            "Bearer offline-fixture",
+            Endpoint::WorkerCatalog
+        )
+        .is_ok());
+}
+
+#[test]
+fn incomplete_size_line_is_a_framing_failure() {
+    for status in [200, 404] {
+        let e = catalog_failure(
+            RELEASE,
+            Endpoint::WorkerCatalog,
+            status,
+            Ending::PartialSize,
+        );
+        assert!(e.catalog_framing, "{status}: {e:?}");
+    }
+}
+
+#[test]
+fn index_cannot_fall_back_after_repeated_incomplete_size_lines() {
+    let e = exhausted_transfer("index.json", Ending::PartialSize, 0);
+    assert!(e.catalog_framing, "{e:?}");
+}
+
+#[test]
+fn inherited_asset_resumes_streamed_prefix_after_socket_reset() {
+    let http = Http::test_reader(response_agent([
+        response(
+            "200 OK",
+            "123",
+            Ending::Disconnect(ErrorKind::ConnectionReset),
+        ),
+        response(PARTIAL, "456", Ending::Complete),
+    ]));
+    let digest = format!("{:x}", Sha256::digest(b"123456"));
+    let dest = tempfile::tempfile().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut ranges = Vec::new();
+    asset("old.tar.gz-report", &digest)
+        .transfer(
+            &dest,
+            deadline,
+            |req| {
+                ranges.push(req.range.clone());
+                http.asset_request(req, deadline, "Bearer offline-fixture")
+            },
+            |_| assert_eq!(dest.metadata().unwrap().len(), 3),
+        )
+        .unwrap();
+    assert_eq!(ranges, [None, Some("bytes=3-5".to_owned())]);
+    assert_eq!(dest.metadata().unwrap().len(), 6);
+}
+
+#[test]
+fn a_truncated_trailer_after_the_zero_chunk_does_not_invalidate_the_body() {
+    recover_index(
+        [
+            response("200 OK", "123456", Ending::MissingTerminator),
+            response("200 OK", "123456", Ending::PartialTrailer),
+        ],
+        &[false, false],
+    );
+    let error = catalog_failure(
+        RELEASE,
+        Endpoint::WorkerCatalog,
+        404,
+        Ending::PartialTrailer,
+    );
+    assert_eq!(error.status, Some(404), "{error:?}");
+    let reply = response_agent([response("200 OK", "123", Ending::PartialTrailer)])
+        .get("http://127.0.0.1/")
+        .call()
+        .unwrap();
+    assert_eq!(super::transport::inherited_catalog(reply).unwrap(), 123);
+}
+
+#[test]
+fn inherited_shard_checks_the_last_chunk_before_committing_its_final_bytes() {
+    let http = Http::test_reader(response_agent([
+        response("200 OK", "123456", Ending::MissingTerminator),
+        response("200 OK", "123456", Ending::PartialTrailer),
+    ]));
+    let digest = format!("{:x}", Sha256::digest(b"123456"));
+    let dest = tempfile::tempfile().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut calls = 0;
+    asset("old.tar.gz-report", &digest)
+        .transfer(
+            &dest,
+            deadline,
+            |req| {
+                calls += 1;
+                assert_eq!(req.range, None);
+                http.asset_request(req, deadline, "Bearer offline-fixture")
+            },
+            |_| assert_eq!(dest.metadata().unwrap().len(), 0),
+        )
+        .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(dest.metadata().unwrap().len(), 6);
+}
+
+#[test]
+fn full_trailer_buffer_cannot_turn_a_framing_error_into_a_miss() {
+    let mut reply = response("404 Not Found", "x", Ending::PartialTrailer);
+    reply.buffers = LazyBuffers::new(128 * 1024, 4096);
+    reply.reply.as_mut().unwrap().push_str(&"x".repeat(65537));
+    let http = Http::test_reader(response_agent([reply]));
+    let error = http
+        .catalog(
+            &format!("http://127.0.0.1/{RELEASE}"),
+            "Bearer offline-fixture",
+            Endpoint::WorkerCatalog,
+        )
+        .unwrap_err();
+    assert!(error.catalog_framing, "{error:?}");
 }

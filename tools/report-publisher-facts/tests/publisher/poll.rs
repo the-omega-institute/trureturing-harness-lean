@@ -13,6 +13,7 @@ use std::{
 
 pub(super) const MOCK: &str = "REPORT_POLL_TEST_FIXTURE";
 const BLOCK_STEP: &str = "REPORT_POLL_TEST_BLOCK_STEP";
+const STOP_POLLER: &str = "REPORT_POLL_TEST_STOP_POLLER";
 const REPO: &str = "the-omega-institute/trureturing";
 const WORKFLOW: &str = "report-release-publish.yml";
 const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -42,6 +43,16 @@ pub(super) fn mock(tool: &str, args: &[String]) {
     };
     if env::var(BLOCK_STEP).is_ok_and(|step| step.parse::<usize>() == Ok(index)) {
         assert_eq!(&call, expected);
+        if env::var_os(STOP_POLLER).is_some() {
+            // The poller owns this compiler request in a separate process group.
+            // Stop it before announcing readiness for coordinator cancellation.
+            use rustix::process::{getppid, kill_process, test_kill_process_group, Signal};
+            assert_eq!(tool, "compiler-publication");
+            let poller = getppid().expect("missing poller");
+            assert!(poller.as_raw_nonzero().get() > 1);
+            test_kill_process_group(poller).expect("poller must lead its own group");
+            kill_process(poller, Signal::STOP).unwrap();
+        }
         super::session::block_request(&dir);
     }
     io::stdout().write_all(stdout.as_bytes()).unwrap();
@@ -96,6 +107,26 @@ fn exercise(
     steps: &[Step],
     interrupt_at: Option<usize>,
 ) -> Output {
+    exercise_command(
+        bin,
+        install,
+        "report-poll-workers",
+        input,
+        overrides,
+        steps,
+        interrupt_at,
+    )
+}
+
+fn exercise_command(
+    bin: &Path,
+    install: &Path,
+    verb: &str,
+    input: &str,
+    overrides: &[(&str, &str)],
+    steps: &[Step],
+    interrupt_at: Option<usize>,
+) -> Output {
     let temp = tempfile::tempdir_in(bin).unwrap();
     let dir = temp.path();
     let calls = dir.join("calls");
@@ -105,10 +136,13 @@ fn exercise(
     fs::write(&job_output, "previous=value\n").unwrap();
     let mut command = Command::new(install.join(NAME));
     command
-        .arg("report-poll-workers")
+        .arg(verb)
         .current_dir(dir)
         .env_clear()
         .env("PATH", bin)
+        .env("GITHUB_WORKSPACE", dir)
+        .env("RUNNER_TEMP", dir)
+        .env("LEAN_REPORT_WORKERS", "65")
         .env(MOCK, dir)
         .env("GH_TOKEN", "fixture-token")
         .env("GITHUB_REPOSITORY", REPO)
@@ -120,6 +154,8 @@ fn exercise(
             format!("{REPO}/.github/workflows/{WORKFLOW}@refs/heads/dev"),
         )
         .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+        .env("GITHUB_RUN_ID", "123")
+        .env("GITHUB_RUN_ATTEMPT", "1")
         .env("GITHUB_OUTPUT", &job_output)
         .env("SOURCE", SOURCE)
         .env(
@@ -130,6 +166,9 @@ fn exercise(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (name, _) in overrides.iter().filter(|(_, value)| value.is_empty()) {
+        command.env_remove(name);
+    }
     let check_calls = |expected: &[Step], output: &Output| {
         let observed: Vec<Value> = fs::read_to_string(&calls)
             .unwrap()
@@ -150,7 +189,14 @@ fn exercise(
             .unwrap()
             .write_all(input.as_bytes())
             .unwrap();
-        let output = super::session::cancel_request(child, dir, rustix::process::Signal::TERM);
+        let signal = if verb == "report-coordinate" && index == 0 {
+            rustix::process::Signal::INT
+        } else {
+            rustix::process::Signal::TERM
+        };
+        let code =
+            (verb == "report-coordinate" && signal == rustix::process::Signal::TERM).then_some(143);
+        let output = super::session::cancel_with_status(child, dir, signal, code);
         check_calls(&steps[..=index], &output);
         fs::write(&calls, "").unwrap();
     }
@@ -209,6 +255,61 @@ pub(super) fn check(root: &Path, install: &Path) {
     let run = |input: &Value, steps: &[Step]| {
         exercise(&bin, install, &input.to_string(), &[], steps, None)
     };
+
+    // Drain before observing publication. A cancelled read must release
+    // the compiler child and both open readers before the next owner.
+    let mut steps: Vec<_> = ["waiting", "pending", "queued", "in_progress"]
+        .iter()
+        .map(|state| listing(&format!("status={state}"), json!([{"workflow_runs":[]}])))
+        .collect();
+    steps.push(compiler(json!(true)));
+    for (index, overrides) in [(0, &[][..]), (4, &[][..]), (4, &[(STOP_POLLER, "1")][..])] {
+        let finished = exercise_command(
+            &bin,
+            install,
+            "report-coordinate",
+            "",
+            overrides,
+            &steps,
+            Some(index),
+        );
+        assert!(finished.status.success(), "{finished:?}");
+        assert_eq!(
+            finished.stdout,
+            b"Pinned compiler index published. Ready to complete and publish the report index.\n"
+        );
+    }
+    for bad in [
+        [("LEAN_REPORT_WORKERS", "0")],
+        [("GITHUB_RUN_ID", "")],
+        [("GITHUB_RUN_ATTEMPT", "")],
+        [("GITHUB_REF_PROTECTED", "false")],
+        [("SOURCE", "wrong")],
+    ] {
+        assert!(
+            !exercise_command(&bin, install, "report-coordinate", "", &bad, &[], None)
+                .status
+                .success()
+        );
+    }
+
+    // A failed discovery session has already reaped its own child. Closing
+    // the remaining readers must preserve its exit status and avoid a repoll.
+    steps.pop();
+    steps.push(compiler(json!(false)));
+    steps.push((
+        json!([
+            "compiler-publication",
+            ["follow-compiler-plan", SOURCE],
+            r#"{"preferred_run":null,"session":null}"#
+        ]),
+        1,
+        String::new(),
+        "HTTP 403: denied",
+    ));
+    let failure = exercise_command(&bin, install, "report-coordinate", "", &[], &steps, None);
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("HTTP 403: denied"));
+    reject(failure);
 
     let mut foreign = worker(81, PENDING);
     foreign["actor"]["login"] = json!("other-bot");

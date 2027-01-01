@@ -1,7 +1,8 @@
 //! Choose a complete physical compiler output or the cached address for each Report dependency.
 use crate::publication_policy::equal_bytes;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (expected@ == actual@ && complete && members>0)
@@ -48,12 +49,112 @@ pub(crate) fn contributes(prior: usize, remaining: usize) -> bool {
     remaining < prior
 }
 
+// Insertion fixes a node's place even if its own dependency list comes later.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires obeys_cmp::<K>(),
+    ensures seen@ == old(seen)@.insert(key),
+        order@ == if old(seen)@.contains(key) { old(order)@ } else { old(order)@.push(key) },
+))]
+fn encounter<K: Ord + Copy>(seen: &mut BTreeSet<K>, order: &mut Vec<K>, key: K) {
+    if seen.insert(key) {
+        order.push(key);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn ready_prefix<K>(order: Seq<K>, counts: Map<K, usize>, end: nat) -> Seq<K>
+        recommends end <= order.len()
+        decreases end,
+    {
+        if end == 0 {
+            Seq::empty()
+        } else {
+            let before = ready_prefix(order, counts, (end - 1) as nat);
+            let key = order[end as int - 1];
+            if counts.contains_key(key) && counts[key] == 0 { before.push(key) } else { before }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(queue =>
+    requires obeys_cmp::<K>(),
+    ensures queue@ == ready_prefix(order@, counts@, order@.len()),
+))]
+fn initial_queue<K: Ord + Copy>(order: &[K], counts: &BTreeMap<K, usize>) -> VecDeque<K> {
+    let mut queue = VecDeque::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant obeys_cmp::<K>(), i <= order.len(),
+            queue@ == ready_prefix(order@, counts@, i as nat),
+        decreases order.len() - i,
+    ))]
+    while i < order.len() {
+        let key = order[i];
+        if let Some(count) = counts.get(&key) {
+            if *count == 0 {
+                queue.push_back(key);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(queue@ == ready_prefix(order@, counts@, (i + 1) as nat)) by {
+                reveal_with_fuel(ready_prefix, 2);
+            }
+        }
+        i += 1;
+    }
+    queue
+}
+
+// Append after every already-ready node, exactly on the last incoming edge.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (*old(count) > 0),
+        *count == if ok { *old(count) - 1 } else { 0 },
+        queue@ == if *old(count) == 1 { old(queue)@.push(child) } else { old(queue)@ },
+))]
+fn release<K>(queue: &mut VecDeque<K>, child: K, count: &mut usize) -> bool {
+    if *count == 0 {
+        return false;
+    }
+    *count -= 1;
+    if *count == 0 {
+        queue.push_back(child);
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result is Err <==> (old(queue)@.len() == 0 && *old(visited) != total)
+        || (old(queue)@.len() > 0 && *old(visited) >= total),
+    match result {
+        Ok(Some(key)) => old(queue)@.len() > 0 && key == old(queue)@[0]
+            && queue@ == old(queue)@.drop_first() && *visited == *old(visited) + 1,
+        Ok(None) => old(queue)@.len() == 0 && *visited == *old(visited) == total,
+        Err(_) => *visited == *old(visited),
+    },
+))]
+fn visit<K>(
+    queue: &mut VecDeque<K>,
+    visited: &mut usize,
+    total: usize,
+) -> Result<Option<K>, &'static str> {
+    match queue.pop_front() {
+        Some(key) if *visited < total => {
+            *visited += 1;
+            Ok(Some(key))
+        }
+        None if *visited == total => Ok(None),
+        _ => Err("compiler dependency cycle"),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::observer_io::fingerprint;
-    use serde_json::{Map, Value, json};
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use serde_json::json;
+    use serde_json::{Map, Value};
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     pub(crate) type Rows = Map<String, Value>;
     pub(crate) type Selected = BTreeMap<String, (String, String)>;
@@ -114,12 +215,27 @@ pub(crate) mod runtime {
         }
     }
     pub fn select(plan: &Value, cache: &Inventory, physical: &Physical) -> Result<Selected> {
+        select_in_order(plan, cache, physical, |_| {})
+    }
+
+    fn select_in_order(
+        plan: &Value,
+        cache: &Inventory,
+        physical: &Physical,
+        mut emit: impl FnMut(&str),
+    ) -> Result<Selected> {
         let units = units(plan)?;
         let mut remaining = BTreeMap::new();
         let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let mut queue = VecDeque::new();
+        // TopologicalSorter encounters each node immediately before its
+        // prerequisites. A later root may already have appeared as a dependency.
+        let mut seen = BTreeSet::new();
+        let mut order = Vec::new();
         for (key, unit) in units {
             let deps = strings(&unit["deps"])?;
+            for name in std::iter::once(key.as_str()).chain(deps.iter().copied()) {
+                encounter(&mut seen, &mut order, name);
+            }
             let mut unique = BTreeSet::new();
             for dep in &deps {
                 if !units.contains_key(*dep) || !unique.insert(*dep) {
@@ -127,15 +243,12 @@ pub(crate) mod runtime {
                 }
                 reverse.entry(*dep).or_default().push(key);
             }
-            if deps.is_empty() {
-                queue.push_back(key.as_str());
-            }
             remaining.insert(key.as_str(), deps.len());
         }
+        let mut queue = initial_queue(&order, &remaining);
         let mut selected = Selected::new();
         let mut visited = 0;
-        while let Some(key) = queue.pop_front() {
-            visited += 1;
+        while let Some(key) = visit(&mut queue, &mut visited, units.len())? {
             let unit = &units[key];
             let mut deps = strings(&unit["deps"])?;
             deps.sort_unstable();
@@ -158,26 +271,28 @@ pub(crate) mod runtime {
                 if let Some(sha) =
                     prefer_physical(physical.select(key, &id, &members), cache.get(&id))
                 {
+                    emit(key);
                     selected.insert(key.to_owned(), (id, sha.clone()));
                 }
             }
             for child in reverse.get(key).into_iter().flatten() {
                 let count = remaining.get_mut(child).ok_or("unknown dependent")?;
-                *count -= 1;
-                if *count == 0 {
-                    queue.push_back(child);
+                if !release(&mut queue, *child, count) {
+                    return Err("invalid compiler dependency".into());
                 }
             }
-        }
-        if visited != units.len() {
-            return Err("compiler dependency cycle".into());
         }
         Ok(selected)
     }
 
     // The report reader already observed both inventories. Do not poll again or
     // apply the compiler inventory's address checks ahead of checked_receipts.
-    fn observed_selection(plan: &Value, entries: &Rows, parts: &mut [Value]) -> Option<Selected> {
+    pub(crate) fn observed_selection(
+        plan: &Value,
+        entries: &Rows,
+        parts: &[Value],
+        emit: impl FnMut(&str),
+    ) -> Option<Selected> {
         for unit in units(plan).ok()?.values() {
             if strings(&unit["members"]).ok()?.is_empty() {
                 return None;
@@ -188,7 +303,7 @@ pub(crate) mod runtime {
             cache.insert(id.clone(), entry["sha256"].as_str()?.to_owned());
         }
         let mut physical = Physical::default();
-        for (index, part) in parts.iter_mut().enumerate() {
+        for part in parts {
             part["asset"].as_str()?;
             part["version"].as_str()?;
             let members = strings(&part["members"]).ok()?;
@@ -205,10 +320,9 @@ pub(crate) mod runtime {
                     members.iter().copied().map(str::to_owned),
                 );
             }
-            part["index"] = json!(index);
         }
         // Cycles, missing vertices and duplicate edges need graphlib's semantics.
-        select(plan, &cache, &physical).ok()
+        select_in_order(plan, &cache, &physical, emit).ok()
     }
 
     pub(crate) fn observed(units: Value, entries: Value, physical: Value) -> Result<Option<Value>> {
@@ -216,9 +330,12 @@ pub(crate) mod runtime {
         let (Some(entries), Value::Array(mut parts)) = (entries.as_object(), physical) else {
             return Ok(None);
         };
-        let Some(selected) = observed_selection(&plan, entries, &mut parts) else {
+        let Some(selected) = observed_selection(&plan, entries, &parts, |_| {}) else {
             return Ok(None);
         };
+        for (index, part) in parts.iter_mut().enumerate() {
+            part["index"] = json!(index);
+        }
         let sizes = Value::Array(
             entries
                 .iter()
@@ -331,6 +448,24 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn report_order_encounters_prerequisites_before_unrelated_roots() {
+            let plan = json!({"compiler_dag":{"units":{
+                "a":{"members":["A"],"deps":["z","b"]},
+                "b":{"members":["B"],"deps":[]},
+                "c":{"members":["C"],"deps":[]},
+                "z":{"members":["Z"],"deps":[]}
+            }}});
+            let entries = json!({"a":{"sha256":"a"},"b":{"sha256":"b"},
+                "c":{"sha256":"c"},"z":{"sha256":"z"}});
+            let mut order = Vec::new();
+            observed_selection(&plan, entries.as_object().unwrap(), &[], |key| {
+                order.push(key.to_owned())
+            })
+            .unwrap();
+            assert_eq!(order, ["z", "b", "c", "a"]);
+        }
 
         #[test]
         fn observed_complete_cover_binds_the_child_before_cache_fallback() {

@@ -63,12 +63,14 @@ fn valid_index(index: usize, count: usize) -> bool {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
-    use crate::receipt_selection::runtime::{Inventory, Rows, field, strings, units};
-    pub(crate) use crate::receipt_selection::runtime::{
-        Physical, Selected, complete_rows, select, unit_row,
-    };
-    use crate::staged_compiler::runtime::fingerprint;
-    use serde_json::{Map, Value, json};
+    use crate::observer_io::fingerprint;
+    use crate::receipt_selection::runtime::{Inventory, Rows};
+    pub(crate) use crate::receipt_selection::runtime::{Physical, Selected};
+
+    pub(crate) use crate::receipt_selection::runtime::{complete_rows, select, unit_row};
+    use crate::receipt_selection::runtime::{field, strings, units};
+    use serde_json::json;
+    use serde_json::{Map, Value};
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Read;
 
@@ -187,7 +189,7 @@ pub(crate) mod runtime {
     }
 
     pub(crate) fn physical_row(plan: &Value, group: &str, names: &Value) -> Result<Value> {
-        if !crate::shard_plan::runtime::valid_name(group) {
+        if !crate::publication_bytes::valid_name(group) {
             return Err("invalid physical group name".into());
         }
         let members = strings(names)?;
@@ -544,7 +546,9 @@ pub(crate) mod runtime {
     }
 
     fn restore_scope<'a>(encoded: &str, names: &[&'a str]) -> Result<Vec<&'a str>> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
+        use base64::engine::general_purpose::STANDARD;
+
+        use base64::Engine;
         let limit = names.len().div_ceil(8);
         let compressed = STANDARD.decode(encoded)?;
         let mut bytes = Vec::new();

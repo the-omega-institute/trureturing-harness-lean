@@ -97,10 +97,10 @@ fn resolve<E>(hit: bool, release: impl FnOnce() -> Result<(), E>) -> Result<(), 
 // Release and tag reads consume HTTP bodies. Protected tips and rolling
 // markers retain the recoverable command-line metadata contract.
 #[cfg_attr(verus_keep_ghost, verus_spec(framed => ensures
-    framed == (worker && (release || tag)),
+    framed == (worker && (release || tag || (compiler && volumes))),
 ))]
-fn worker_catalog(worker: bool, release: bool, tag: bool) -> bool {
-    worker && (release || tag)
+fn worker_catalog(worker: bool, release: bool, tag: bool, compiler: bool, volumes: bool) -> bool {
+    worker && (release || tag || (compiler && volumes))
 }
 
 // Both cache extraction and Release verification consume the worker budget.
@@ -202,7 +202,7 @@ pub(crate) use native::{version_source, Catalog};
 mod native {
     use super::super::{
         owner_release::OwnerStore,
-        release::Asset,
+        release::{Asset, CompilerTransport},
         sdk::{self, Compression},
         transport::{Failure, Http, Remote, REPORT_RELEASE_REPO},
     };
@@ -217,7 +217,7 @@ mod native {
         env, fs,
         io::{Read, Seek},
         process::Command,
-        rc::Rc,
+        sync::Arc,
         thread,
         time::{Duration, Instant},
     };
@@ -299,7 +299,7 @@ mod native {
         })
     }
 
-    pub(crate) type Catalog = Rc<HashMap<String, Value>>;
+    pub(crate) type Catalog = Arc<HashMap<String, Value>>;
 
     pub(crate) trait Checkpoints {
         fn volumes(&self, version: &str) -> Result<Value>;
@@ -333,6 +333,14 @@ mod native {
         row: &'a Value,
         fingerprint: &str,
     ) -> Result<Option<&'a str>> {
+        checkpoint_with(row, fingerprint, |sha| remote.header(tag, name, row, sha))
+    }
+
+    fn checkpoint_with<'a>(
+        row: &'a Value,
+        fingerprint: &str,
+        read: impl FnOnce(&str) -> Result<[u8; 75]>,
+    ) -> Result<Option<&'a str>> {
         let raw = row["digest"].as_str().unwrap_or_default();
         let sha = raw.strip_prefix("sha256:").unwrap_or(raw);
         let size = row["size"].as_u64().unwrap_or_default();
@@ -347,9 +355,7 @@ mod native {
         let matches = match row["label"].as_str().filter(|l| !l.is_empty()) {
             Some(label) => label == fingerprint,
             None if size < 75 => false,
-            None => {
-                policy::report_header(&remote.header(tag, name, row, sha)?, fingerprint.as_bytes())
-            }
+            None => policy::report_header(&read(sha)?, fingerprint.as_bytes()),
         };
         Ok(matches.then_some(sha))
     }
@@ -397,6 +403,7 @@ mod native {
 
     pub(crate) struct Reader {
         http: Http,
+        compiler: Option<CompilerTransport>,
         repo: String,
         credential: String,
         deadline: Instant,
@@ -408,27 +415,43 @@ mod native {
         legacy: Option<((u64, u64, String), Value)>,
     }
 
-    fn decode_catalog(mut page: Value, tag: &str, compiler: bool) -> Result<(Catalog, bool)> {
+    fn release_rows(mut page: Value, tag: &str, compiler: bool) -> Result<(Vec<Value>, bool)> {
         let regular = page["prerelease"] == false;
         if page["tag_name"] != tag || page["draft"] != false || (compiler && !regular) {
             return Err("unexpected module Release".into());
         }
+        let Value::Array(rows) = page["assets"].take() else {
+            return Err("missing Release assets".into());
+        };
+        Ok((rows, regular))
+    }
+
+    fn decode_catalog(page: Value, tag: &str, compiler: bool) -> Result<(Catalog, bool)> {
+        let (rows, regular) = release_rows(page, tag, compiler)?;
         let mut assets = HashMap::new();
-        for row in page["assets"]
-            .as_array_mut()
-            .ok_or("missing Release assets")?
-        {
+        for row in rows {
             let name = row["name"].as_str().ok_or("invalid Release asset")?;
-            if assets.insert(name.to_owned(), row.take()).is_some() {
+            if assets.insert(name.to_owned(), row).is_some() {
                 return Err("duplicate Release asset".into());
             }
         }
-        Ok((Rc::new(assets), regular))
+        Ok((Arc::new(assets), regular))
     }
 
     fn listing_path(units: bool, page: u64) -> String {
         let prefix = crate::report_inventory::native::Domain::new(units).prefix;
         format!("actions/caches?ref=refs%2Fheads%2Fdev&key={prefix}&sort=created_at&direction=desc&per_page=100&page={page}")
+    }
+
+    fn tag_retry(path: &str, delay: Duration, error: &Failure) -> String {
+        let reason = error.status.map_or_else(
+            || "RemoteDisconnected".to_owned(),
+            |status| format!("HTTP {status}"),
+        );
+        format!(
+            "Retrying GET {path} in {}s after {reason}.",
+            delay.as_secs()
+        )
     }
 
     // The transport owns quota retries. Only Release tags and backfill
@@ -437,7 +460,7 @@ mod native {
         retry: bool,
         mut get: impl FnMut() -> std::result::Result<Value, Failure>,
         remaining: impl Fn() -> Duration,
-        mut wait: impl FnMut(Duration),
+        mut wait: impl FnMut(Duration, &Failure),
     ) -> std::result::Result<Value, Failure> {
         let mut attempt = 0;
         loop {
@@ -454,7 +477,7 @@ mod native {
             if delay >= remaining() {
                 return Err(error);
             }
-            wait(delay);
+            wait(delay, &error);
             attempt += 1;
         }
     }
@@ -502,6 +525,14 @@ mod native {
             Self::connect(deadline, false)
         }
 
+        pub(crate) fn for_physical(deadline: Instant) -> Result<Self> {
+            let mut reader = Self::connect(deadline, false)?;
+            reader.require_owner_repository()?;
+            reader.http.preserve_resets();
+            reader.compiler = Some(CompilerTransport::default());
+            Ok(reader)
+        }
+
         fn connect(deadline: Instant, probe_codec: bool) -> Result<Self> {
             let repo = match env::var("STRATALINT_CACHE_REPO") {
                 Ok(repo) => repo,
@@ -542,10 +573,27 @@ mod native {
             } else {
                 None
             };
-            Ok(Self {
-                http: Http::bounded(deadline),
+            Ok(Self::with_http(
+                Http::bounded(deadline),
                 repo,
-                credential: format!("Bearer {token}"),
+                format!("Bearer {token}"),
+                deadline,
+                codec,
+            ))
+        }
+
+        fn with_http(
+            http: Http,
+            repo: String,
+            credential: String,
+            deadline: Instant,
+            codec: Option<Compression>,
+        ) -> Self {
+            Self {
+                http,
+                compiler: None,
+                repo,
+                credential,
                 deadline,
                 codec,
                 catalogs: HashMap::new(),
@@ -553,7 +601,25 @@ mod native {
                 absent: HashSet::new(),
                 checked_layout: None,
                 legacy: None,
-            })
+            }
+        }
+
+        #[cfg(test)]
+        pub(in crate::report_cache) fn test_physical(http: Http) -> Self {
+            let mut reader = Self::with_http(
+                http,
+                REPORT_RELEASE_REPO.to_owned(),
+                "Bearer offline-fixture".to_owned(),
+                Instant::now() + Duration::from_secs(300),
+                None,
+            );
+            reader.compiler = Some(CompilerTransport::default());
+            reader
+        }
+
+        #[cfg(test)]
+        pub(in crate::report_cache) fn compiler_summary(&self) -> Option<String> {
+            self.compiler.as_ref()?.summary()
         }
 
         fn api(&self, path: &str) -> std::result::Result<Value, Failure> {
@@ -563,6 +629,8 @@ mod native {
                 self.http.worker_reads(),
                 release,
                 path.starts_with("git/ref/tags/"),
+                self.compiler.is_some(),
+                path.starts_with("git/matching-refs/tags/"),
             ) {
                 Endpoint::WorkerCatalog
             } else {
@@ -593,11 +661,18 @@ mod native {
             let url = format!("https://api.github.com/repos/{}/{path}", self.repo);
             metadata(
                 retry,
-                || self.http.catalog(&url, &self.credential, endpoint),
+                || {
+                    if let Some(compiler) = &self.compiler {
+                        compiler.api_get();
+                    }
+                    self.http.catalog(&url, &self.credential, endpoint)
+                },
                 || self.http.remaining(),
-                |delay| {
+                |delay, error| {
                     if endpoint == super::super::transport::Endpoint::Listing {
                         eprintln!("Retrying Report backfill GET {path} in {}s after a transient read failure.", delay.as_secs());
+                    } else if self.compiler.is_some() {
+                        println!("{}", tag_retry(path, delay, error));
                     }
                     thread::sleep(delay);
                 },
@@ -606,7 +681,7 @@ mod native {
 
         fn catalog(&mut self, tag: &str, compiler: bool) -> Result<Catalog> {
             if let Some(saved) = self.catalogs.get(tag) {
-                return Ok(Rc::clone(saved));
+                return Ok(Arc::clone(saved));
             }
             let page = self.api(&format!("releases/tags/{tag}"))?;
             self.store_catalog(page, tag, compiler)
@@ -622,7 +697,7 @@ mod native {
             // Its next miss must consult GitHub again, even in this lane.
             if regular {
                 self.absent.remove(tag);
-                self.catalogs.insert(tag.into(), Rc::clone(&assets));
+                self.catalogs.insert(tag.into(), Arc::clone(&assets));
             }
             Ok(assets)
         }
@@ -674,6 +749,7 @@ mod native {
         fn fetch(&self, version: &str, name: &str, entry: Entry, dest: &fs::File) -> Result<()> {
             let a = Asset {
                 repo: &self.repo,
+                compiler: self.compiler.as_ref(),
                 id: entry.id,
                 version,
                 name,
@@ -705,7 +781,7 @@ mod native {
             if !regular {
                 return Err("unexpected module Release".into());
             }
-            self.catalogs.insert(tag.into(), Rc::clone(&assets));
+            self.catalogs.insert(tag.into(), Arc::clone(&assets));
             self.release_ids.insert(tag.into(), id);
             Ok((id, assets))
         }
@@ -717,7 +793,7 @@ mod native {
             if !refresh {
                 if let (Some(id), Some(rows)) = (self.release_ids.get(tag), self.catalogs.get(tag))
                 {
-                    return Ok(Some((*id, Rc::clone(rows))));
+                    return Ok(Some((*id, Arc::clone(rows))));
                 }
                 if self.absent.contains(tag) {
                     return Ok(None);
@@ -752,7 +828,7 @@ mod native {
             if response["name"] == name && response["state"] == "uploaded" {
                 if let Some((tag, _)) = self.release_ids.iter().find(|(_, id)| **id == release) {
                     if let Some(rows) = self.catalogs.get_mut(tag) {
-                        Rc::make_mut(rows).insert(name.to_owned(), response.clone());
+                        Arc::make_mut(rows).insert(name.to_owned(), response.clone());
                     }
                 }
             }
@@ -861,6 +937,7 @@ mod native {
         fn header(&self, tag: &str, name: &str, row: &Value, sha: &str) -> Result<[u8; 75]> {
             let asset = Asset {
                 repo: &self.repo,
+                compiler: None,
                 id: row["id"].as_u64().ok_or("missing Release asset id")?,
                 version: tag,
                 name,
@@ -874,6 +951,85 @@ mod native {
     }
 
     impl Reader {
+        // Physical observations use the original Release order as their
+        // index space. Refresh even a regular tag on every pass.
+        pub(crate) fn compiler_assets(&self, tag: &str) -> Result<Vec<Value>> {
+            match self.api(&format!("releases/tags/{tag}")) {
+                Ok(page) => Ok(release_rows(page, tag, false)?.0),
+                Err(e) if e.status == Some(404) => Ok(Vec::new()),
+                Err(e) => Err(e.into()),
+            }
+        }
+
+        // Share the HTTP client across concurrent reads, never the mutable
+        // catalog tables. Each worker borrows the same absolute deadline.
+        pub(in crate::report_cache) fn origin_reader(
+            &self,
+        ) -> impl Fn(&str, &Value, &str) -> std::result::Result<Value, Failure> + Sync + '_
+        {
+            let (http, repo, credential, deadline, compiler) = (
+                &self.http,
+                self.repo.as_str(),
+                self.credential.as_str(),
+                self.deadline,
+                self.compiler.as_ref(),
+            );
+            move |version, row, sha| {
+                let asset = Asset {
+                    repo,
+                    compiler,
+                    id: row["id"].as_u64().unwrap_or_default(),
+                    version,
+                    name: row["name"].as_str().unwrap_or_default(),
+                    size: row["size"].as_u64().unwrap_or_default(),
+                    sha,
+                };
+                asset.origin(
+                    deadline,
+                    |request| http.asset_request(request, deadline, credential),
+                    thread::sleep,
+                )
+            }
+        }
+
+        pub(crate) fn compiler_split(&self, tag: &str, name: &str, row: &Value) -> Result<Value> {
+            let meta = wave_entry(row)?;
+            let mut file = tempfile::tempfile()?;
+            self.fetch(tag, name, meta, &file)?;
+            file.rewind()?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            unique_json::decode(&bytes)
+        }
+
+        pub(crate) fn compiler_partial<'a>(
+            &self,
+            tag: &str,
+            name: &str,
+            row: &'a Value,
+            fingerprint: &str,
+        ) -> Result<Option<&'a str>> {
+            checkpoint_with(row, fingerprint, |sha| {
+                let asset = Asset {
+                    repo: &self.repo,
+                    compiler: self.compiler.as_ref(),
+                    id: row["id"].as_u64().ok_or("missing Release asset id")?,
+                    version: tag,
+                    name,
+                    size: row["size"].as_u64().ok_or("missing Release asset size")?,
+                    sha,
+                };
+                Ok(asset.compiler_header(
+                    self.deadline,
+                    |req| {
+                        self.http
+                            .asset_request(req, self.deadline, &self.credential)
+                    },
+                    thread::sleep,
+                )?)
+            })
+        }
+
         fn verified_read(&self) -> Result<()> {
             if !super::verified_in_budget(self.http.worker_reads(), Instant::now() >= self.deadline)
             {
@@ -1281,7 +1437,7 @@ mod native {
                     super::super::super::transport::inherited_catalog(reply)
                 },
                 || Duration::from_secs(60),
-                |_| {},
+                |_, _| {},
             )
             .unwrap_err();
             assert_eq!(calls, 1);
@@ -1361,7 +1517,7 @@ mod native {
                     backfill,
                     || Err(errors.next().expect("retry limit exceeded")),
                     || Duration::from_secs(8),
-                    |delay| waits.push(delay.as_secs()),
+                    |delay, _| waits.push(delay.as_secs()),
                 )
                 .unwrap_err();
                 if backfill {
@@ -1372,6 +1528,31 @@ mod native {
                     assert!(error.interrupted);
                 }
             }
+        }
+
+        #[test]
+        fn physical_metadata_retries_log_the_transient_status_or_disconnect() {
+            let path = "releases/tags/lean-modules-pinned";
+            let mut replies = [
+                Err(Failure::http(503)),
+                Err(Failure::interrupted()),
+                Err(Failure::http(502)),
+                Ok(json!([])),
+            ]
+            .into_iter();
+            let mut lines = Vec::new();
+            metadata(
+                true,
+                || replies.next().expect("unexpected metadata retry"),
+                || Duration::from_secs(10),
+                |delay, error| lines.push(tag_retry(path, delay, error)),
+            )
+            .unwrap();
+            assert_eq!(lines, [
+                "Retrying GET releases/tags/lean-modules-pinned in 1s after HTTP 503.",
+                "Retrying GET releases/tags/lean-modules-pinned in 2s after RemoteDisconnected.",
+                "Retrying GET releases/tags/lean-modules-pinned in 4s after HTTP 502.",
+            ]);
         }
 
         #[test]
@@ -1389,7 +1570,7 @@ mod native {
                     }
                 },
                 || Duration::from_secs(2),
-                |delay| waits.push(delay.as_secs()),
+                |delay, _| waits.push(delay.as_secs()),
             )
             .unwrap();
             assert_eq!(reply, "complete");
@@ -1407,7 +1588,7 @@ mod native {
                     retry,
                     || Err(Failure::http(status)),
                     || Duration::from_secs(budget),
-                    |_| panic!("unexpected retry"),
+                    |_, _| panic!("unexpected retry"),
                 )
                 .unwrap_err();
                 assert_eq!(error.status, Some(status));
@@ -1442,7 +1623,7 @@ mod native {
                 };
                 Ok(page
                     .as_ref()
-                    .map(|row| Rc::new(HashMap::from([("B-report".to_owned(), row.clone())]))))
+                    .map(|row| Arc::new(HashMap::from([("B-report".to_owned(), row.clone())]))))
             }
 
             fn header(&self, _: &str, name: &str, row: &Value, _: &str) -> Result<[u8; 75]> {

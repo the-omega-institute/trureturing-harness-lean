@@ -249,6 +249,7 @@ mod cases {
             "report-ensure-owners",
             "report-cache-listing",
             "report-poll-workers",
+            "report-coordinate",
             "report-compiler-session",
             "report-plan-job",
             "report-plan-source",
@@ -498,6 +499,7 @@ mod cases {
             vec!["report-inherit", "extra"],
             vec!["report-worker-baseline", "extra"],
             vec!["report-final-operand", "extra"],
+            vec!["report-coordinate", "extra"],
             vec!["report-worker-parent", "extra"],
         ] {
             let bad = Command::new(install.join(NAME))
@@ -656,7 +658,7 @@ mod cases {
             (
                 "coordinate",
                 format!("report-unit-row report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers report-owner-lanes report-ensure-owners report-cache-listing {facts} report-dispatch \
-                         report-workers report-assignment-name report-dispatch-batch report-poll-workers report-compiler-session \
+                         report-workers report-assignment-name report-dispatch-batch report-poll-workers report-coordinate report-compiler-session \
                          report-phase report-plan-job report-plan-source report-session report-writer report-plan-artifact \
                          report-prepare-wave report-wave-evidence report-merge-catalog report-select-units"),
                 "report-paired-shard",

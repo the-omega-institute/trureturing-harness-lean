@@ -245,7 +245,7 @@ fn reconcile_delay(poll: u8) -> Option<u64> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::{dispatch, drain, observe, read_report, since};
+pub(crate) use runtime::{dispatch, drain, observe, quota_command, read_report, signed, since};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -484,7 +484,7 @@ mod runtime {
         }
     }
 
-    fn signed(value: &Value, reset: bool) -> Option<i64> {
+    pub(crate) fn signed(value: &Value, reset: bool) -> Option<i64> {
         if let Some(number) = value.as_i64() {
             return Some(number);
         }
@@ -500,10 +500,17 @@ mod runtime {
             .then_some(number as i64)
     }
 
-    fn quota() -> Result<Value> {
+    pub(crate) fn quota_command() -> Command {
         let mut command = Command::new("gh");
         command.args(["api", "rate_limit", "--jq", ".resources.core"]);
-        let output = output_until(&mut command, Instant::now() + Duration::from_secs(30))?;
+        command
+    }
+
+    fn quota() -> Result<Value> {
+        let output = output_until(
+            &mut quota_command(),
+            Instant::now() + Duration::from_secs(30),
+        )?;
         if !output.status.success() {
             return Err("GitHub core quota request failed".into());
         }

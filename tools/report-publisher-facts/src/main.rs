@@ -36,6 +36,7 @@ mod deployment;
 mod discovery;
 mod dispatch;
 mod dispatch_read;
+mod final_operand;
 mod final_report;
 #[path = "../../compiled-judge-runtime/src/frontier.rs"]
 mod frontier;
@@ -108,6 +109,15 @@ mod unique_json;
 mod units;
 mod wave;
 mod wave_inputs;
+mod worker_install;
+
+// The original Report distribution has no program digest in its provenance.
+#[cfg(not(verus_keep_ghost))]
+const LEGACY_LAUNCHERS: [&str; 3] = [
+    "741e2ad8fd3d34b0583bec86803bce54f0092ebc0e0d457f01f0a93d7c042d6a",
+    "4ada3a5278b35ab0ba02296376f0b6c177696024efe4d6b05219063215fb91d5",
+    "f0f93cc0be2f15507a3ed21254e4e82ae68b15467fcf305a711d05615f56aa7c",
+];
 
 #[cfg(not(verus_keep_ghost))]
 fn compiler_availability() -> Result<(), Box<dyn std::error::Error>> {
@@ -158,6 +168,7 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::restore_units),
         ),
         (b"report-restore-base", Entry::Run(final_report::run)),
+        (b"report-final-operand", Entry::Run(final_operand::run)),
         (b"report-final-lane", Entry::Run(final_report::publish)),
         (b"report-save-units", Entry::Run(report_cache::save_units)),
         (b"report-publish-catalog", Entry::Run(report_cache::publish)),

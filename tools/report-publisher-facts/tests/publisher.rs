@@ -9,6 +9,8 @@ mod checkout;
 mod deployment;
 #[path = "publisher/dispatch.rs"]
 mod dispatch;
+#[path = "publisher/final_operand.rs"]
+mod final_operand;
 #[path = "publisher/handoff.rs"]
 mod handoff;
 #[path = "publisher/inheritance.rs"]
@@ -201,6 +203,7 @@ mod cases {
             "report-resolve-catalog",
             "report-restore-units",
             "report-restore-base",
+            "report-final-operand",
             "report-final-lane",
             "report-save-units",
             "report-publish-catalog",
@@ -494,6 +497,7 @@ mod cases {
             vec!["report-verify-worker", "extra"],
             vec!["report-inherit", "extra"],
             vec!["report-worker-baseline", "extra"],
+            vec!["report-final-operand", "extra"],
             vec!["report-worker-parent", "extra"],
         ] {
             let bad = Command::new(install.join(NAME))
@@ -2308,6 +2312,7 @@ mod cases {
         super::warm::installed(&install);
         super::worker_baseline::installed(&install);
         super::worker_parent::check(&install);
+        super::final_operand::check(&install);
         super::owner_layout::installed(&install);
         super::poll::check(root, &install);
         inherited_facts(&install);

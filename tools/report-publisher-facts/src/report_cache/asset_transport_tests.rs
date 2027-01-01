@@ -628,17 +628,36 @@ fn inherited_shard_checks_the_last_chunk_before_committing_its_final_bytes() {
 }
 
 #[test]
-fn full_trailer_buffer_cannot_turn_a_framing_error_into_a_miss() {
-    let mut reply = response("404 Not Found", "x", Ending::PartialTrailer);
-    reply.buffers = LazyBuffers::new(128 * 1024, 4096);
-    reply.reply.as_mut().unwrap().push_str(&"x".repeat(65537));
-    let http = Http::test_reader(response_agent([reply]));
-    let error = http
-        .catalog(
-            &format!("http://127.0.0.1/{RELEASE}"),
-            "Bearer offline-fixture",
-            Endpoint::WorkerCatalog,
-        )
-        .unwrap_err();
-    assert!(error.catalog_framing, "{error:?}");
+fn trailer_limits_match_for_tls_and_normal_eof() {
+    for body in [1, 8191] {
+        for line in [65535, 65536, 65537, 131072] {
+            let endings: &[&str] = if body == 8191 {
+                &["", "\n", "\r\n"]
+            } else {
+                &["", "\n"]
+            };
+            for suffix in endings {
+                for end in [Ending::Eof, Ending::Disconnect(ErrorKind::UnexpectedEof)] {
+                    let mut reply = response("404 Not Found", "", end);
+                    reply.buffers = LazyBuffers::new(256 * 1024, 4096);
+                    let trailer = "y".repeat(line - 3 - suffix.len());
+                    reply.reply = Some(format!(
+                        "HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n{body:x}\r\n{}\r\n0\r\nX: {trailer}{suffix}",
+                        "x".repeat(body),
+                    ));
+                    let http = Http::test_reader(response_agent([reply]));
+                    let error = http
+                        .catalog(
+                            &format!("http://127.0.0.1/{RELEASE}"),
+                            "Bearer offline-fixture",
+                            Endpoint::WorkerCatalog,
+                        )
+                        .unwrap_err();
+                    let case = format!("{body}/{line}/{suffix:?}/{end:?}: {error:?}");
+                    assert_eq!(error.catalog_framing, line > 65536, "{case}");
+                    assert_eq!(error.status == Some(404), line <= 65536, "{case}");
+                }
+            }
+        }
+    }
 }

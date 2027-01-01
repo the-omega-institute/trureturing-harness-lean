@@ -44,6 +44,9 @@ impl Connector<Box<dyn Transport>> for PreserveReset {
 #[derive(Debug)]
 pub(super) struct Stream(Box<dyn Transport>, Option<LazyBuffers>);
 
+// The worker counts the terminating CRLF toward the trailer line limit.
+const LINE_LIMIT: usize = 65_536;
+
 thread_local! {
     static LAST_BYTE: Cell<bool> = const { Cell::new(false) };
 }
@@ -69,7 +72,9 @@ pub(super) fn diagnostic(mut reader: impl Read, dest: &mut Vec<u8>) -> io::Resul
 impl Transport for Stream {
     fn buffers(&mut self) -> &mut dyn Buffers {
         if LAST_BYTE.get() {
-            return self.1.get_or_insert_with(|| LazyBuffers::new(65536, 1));
+            return self
+                .1
+                .get_or_insert_with(|| LazyBuffers::new(LINE_LIMIT, 1));
         }
         self.0.buffers()
     }
@@ -80,7 +85,14 @@ impl Transport for Stream {
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         // A read with no space cannot distinguish a full buffer from EOF.
-        if self.buffers().input_append_buf().is_empty() {
+        let buffer = self.buffers();
+        if (!LAST_BYTE.get() && buffer.input_append_buf().is_empty())
+            || (buffer.input().len() > LINE_LIMIT
+                && buffer
+                    .input()
+                    .split_inclusive(|byte| *byte == b'\n')
+                    .any(|line| line.len() > LINE_LIMIT))
+        {
             return Err(Error::BodyStalled);
         }
         let progress = self.fill(timeout)?;
@@ -88,10 +100,6 @@ impl Transport for Stream {
         // into BodyStalled. Report EOF to ureq so its chunk decoder can
         // accept a trailer only after it consumed the terminal zero chunk.
         if !progress && !self.buffers().input().is_empty() {
-            // Preserve the worker's line limit at an unterminated trailer.
-            if self.buffers().input().len() > 65_536 {
-                return Err(Error::BodyStalled);
-            }
             return Err(Error::Io(io::ErrorKind::UnexpectedEof.into()));
         }
         Ok(progress)
@@ -116,14 +124,17 @@ impl Stream {
             if input.input().is_empty() {
                 return Ok(false);
             }
-            let window = self.1.get_or_insert_with(|| LazyBuffers::new(65536, 1));
+            let window = self
+                .1
+                .get_or_insert_with(|| LazyBuffers::new(LINE_LIMIT, 1));
             // ureq limits chunk size lines to 20 bytes. If the decoder
             // still needs a longer line it is processing a trailer.
             let step = if window.input().len() > 24 { 4096 } else { 1 };
             let slot = window.input_append_buf();
             let n = input.input().len().min(step).min(slot.len());
             if n == 0 {
-                return Err(Error::Io(io::Error::from(io::ErrorKind::InvalidData)));
+                // The inner buffer has another byte, so this is an overrun, not EOF.
+                return Err(Error::BodyStalled);
             }
             slot[..n].copy_from_slice(&input.input()[..n]);
             input.input_consume(n);

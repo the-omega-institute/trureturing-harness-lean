@@ -95,7 +95,7 @@ mod refresh {
         path.is_absolute() && path.is_file() && access(path, Access::EXEC_OK).is_ok()
     }
 
-    // These two HTTP release profiles use a full numeric version and an
+    // The HTTP release profiles use a full numeric version and an
     // optional release suffix. Do not let mise expand an alias or range.
     fn release_version(version: &str) -> bool {
         let core = match version.split_once(['-', '+']) {
@@ -127,6 +127,11 @@ mod refresh {
             tool
         };
         let spec = pin(profile, tool, &format!("missing frozen {label} version"))?;
+        let dir = installation_root(profile, tool, &spec)?;
+        Ok((spec, dir))
+    }
+
+    fn installation_root(profile: &Path, tool: &str, spec: &str) -> io::Result<PathBuf> {
         let version = spec.split_once('@').map_or("", |(_, version)| version);
         // The first seven published preparers all accept --targets but
         // would launch dotnet instead of handing off to the supervisor.
@@ -144,9 +149,9 @@ mod refresh {
             .args(["--quiet", "-C"])
             .arg(profile)
             .arg("exec")
-            .arg(&spec)
+            .arg(spec)
             .args(["--", "mise", "--quiet", "where"])
-            .arg(&spec)
+            .arg(spec)
             .output()?;
         let output = std::str::from_utf8(&result.stdout).map_err(io::Error::other)?;
         let path = output.strip_suffix('\n').unwrap_or(output);
@@ -162,12 +167,18 @@ mod refresh {
                 "unexpected frozen {tool} version"
             )));
         }
-        Ok((spec, dir))
+        Ok(dir)
     }
 
     fn installed(root: &Path, member: &str) -> io::Result<PathBuf> {
         let path = root.join(member);
-        if !executable(&path) || path.canonicalize()? != path {
+        if !path.canonicalize().is_ok_and(|resolved| {
+            crate::policy::installed_member(
+                executable(&path),
+                path.as_os_str().as_encoded_bytes(),
+                resolved.as_os_str().as_encoded_bytes(),
+            )
+        }) {
             return Err(io::Error::other(format!(
                 "missing or redirected frozen executable {member}"
             )));
@@ -430,6 +441,7 @@ mod refresh {
             let profile = root.join("Meta/research-deposit-ledger");
             let writer = pin(&profile, LEDGER, "missing frozen annotation writer version")?;
             let preparation = FrozenPrepare::resolve(&root)?;
+            let writer_dir = installation_root(&profile, LEDGER, &writer)?;
             let driver = env::current_exe()?.canonicalize()?;
             let temporary = tempfile::Builder::new()
                 .prefix("frozen-refresh-")
@@ -438,6 +450,8 @@ mod refresh {
             let report = directory.join("report.json");
             let mut start = 0;
             while start < end {
+                // Refuse an incomplete install before doing any work for this batch.
+                installed(&writer_dir, LEDGER)?;
                 let batch = &paths[start..end];
                 let targets = batch
                     .iter()
@@ -464,19 +478,12 @@ mod refresh {
                     }
                     return Err(error);
                 }
-                // Run the profile's writer from the consumer checkout. Its
-                // measurement callback must re-enter this exact driver.
-                let mut align = Command::new("mise");
+                // Preparation can outlive an installation change. Recheck the
+                // writer and never let PATH substitute another deposit release.
+                let mut align = FrozenPrepare::activate(&root, &profile, &writer);
                 align
-                    .env("MISE_ACTIVATE_AGGRESSIVE", "1")
                     .env("STRATALINT_FROZEN_REFRESH_MEASURER", &driver)
-                    .arg("-C")
-                    .arg(&profile)
-                    .arg("exec")
-                    .arg(&writer)
-                    .args(["--", "/usr/bin/env", "-C"])
-                    .arg(&root)
-                    .arg(LEDGER)
+                    .arg(installed(&writer_dir, LEDGER)?)
                     .args([
                         "ledger-align",
                         "--refresh-annotations",

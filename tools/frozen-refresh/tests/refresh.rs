@@ -47,6 +47,7 @@ fn trace(step: &str) {
 
 const RUNTIME: &str = "TRURETURING_FROZEN_RUNTIME";
 const SELECTOR: &str = "STRATALINT_LEAN_SCOPE_SELECTOR";
+const PUBLICATION: &str = "TRURETURING_COMPILER_PUBLICATION";
 // The synthetic 0.1.0-test.921 package supports both entry points.
 // Earlier releases such as #901 can prepare but cannot produce.
 const PREPARE: &str = "trureturing-report-prepare";
@@ -135,7 +136,23 @@ fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
 fn configured(cmd: &mut Command, root: &Path) {
     cmd.env(RUNTIME, root.join("B54 runtime"))
         .env(SELECTOR, root.join("wrong program"))
+        .env(
+            PUBLICATION,
+            root.join("bin/trureturing-compiler-publication"),
+        )
         .env("GIT_COMMON_DIR", "shared directory");
+}
+
+fn check_inspector(installs: &Path) {
+    let selector = installs
+        .join(REPORTER)
+        .join("0.1.0-alpha.19.pr.517")
+        .join(READER);
+    assert_eq!(env::var_os(SELECTOR).unwrap(), selector);
+    assert_eq!(
+        env::var_os(PUBLICATION).unwrap(),
+        selector.with_file_name("trureturing-compiler-publication")
+    );
 }
 
 fn prepare_args(root: &Path, args: &[String], targets: &str) {
@@ -158,13 +175,7 @@ fn prepare_args(root: &Path, args: &[String], targets: &str) {
         ]
     );
     assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
-    assert_eq!(
-        env::var_os(SELECTOR).unwrap(),
-        installs
-            .join(REPORTER)
-            .join("0.1.0-alpha.19.pr.517")
-            .join(READER)
-    );
+    check_inspector(&installs);
     assert_eq!(env::var_os(RUNTIME).unwrap(), root.join("B54 runtime"));
     assert_eq!(env::var("GIT_COMMON_DIR").unwrap(), "shared directory");
     assert!(env::var_os(PRODUCER).is_none());
@@ -219,13 +230,7 @@ fn worker_args(root: &Path, args: &[String], targets: &str) {
     if let Ok(previous) = fs::read_to_string("last report") {
         assert_eq!(Path::new(&previous), report);
     }
-    assert_eq!(
-        env::var_os(SELECTOR).unwrap(),
-        installs
-            .join(REPORTER)
-            .join("0.1.0-alpha.19.pr.517")
-            .join(READER)
-    );
+    check_inspector(&installs);
     assert_eq!(env::var_os(RUNTIME).unwrap(), root.join("B54 runtime"));
     assert_eq!(env::var("GIT_COMMON_DIR").unwrap(), "shared directory");
     match env::var("CASE").unwrap().as_str() {
@@ -279,18 +284,20 @@ fn selected_cases(root: &Path) {
     let packages = root.join("pinned packages");
     let preparer = packages.join(PREPARE).join("0.1.0-test.921").join(PREPARE);
     let inspector = packages.join(REPORTER).join("0.1.0-alpha.19.pr.517");
-    let frontend = inspector.join("tools/lean-inspector").join(REPORTER);
     let selector = inspector.join(READER);
+    let publication = selector.with_file_name("trureturing-compiler-publication");
     let runtime = root.join("B54 runtime");
-    // Same-name binaries on PATH exist even if the selected package does not.
+    // Only the two native Inspector commands are installed. Same-name
+    // programs on PATH must never satisfy a missing package member.
     for path in [
         root.join("bin").join(REPORTER),
         root.join("bin").join(PREPARE),
         root.join("bin/trureturing-scoped-report"),
+        root.join("bin/trureturing-compiler-publication"),
         runtime.clone(),
         packages.join(PREPARE).join("other").join(PREPARE),
         preparer.clone(),
-        frontend.clone(),
+        publication.clone(),
         selector.clone(),
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -310,6 +317,7 @@ fn selected_cases(root: &Path) {
                 && !diagnostic.contains("private")
                 && !diagnostic.contains("panicked")
         );
+        diagnostic
     };
     for invalid in [
         "",
@@ -336,15 +344,31 @@ fn selected_cases(root: &Path) {
     ] {
         reject("FAIL", case, n);
     }
-    for (path, n) in [(&preparer, 2), (&frontend, 4), (&selector, 4)] {
+    for (path, n, member) in [
+        (&preparer, 2, PREPARE),
+        (&selector, 4, "bin/trureturing-scoped-report"),
+        (&publication, 4, "bin/trureturing-compiler-publication"),
+    ] {
+        let check = || {
+            assert_eq!(
+                reject("FAIL", "", n).trim(),
+                format!("missing or redirected frozen executable {member}")
+            );
+        };
         let kept = path.with_extension("saved");
         fs::rename(path, &kept).unwrap();
-        reject("FAIL", "", n);
-        symlink(root.join("bin").join(REPORTER), path).unwrap();
-        reject("FAIL", "", n);
+        check();
+        if path == &selector {
+            let saved = publication.with_extension("saved");
+            fs::rename(&publication, &saved).unwrap();
+            check();
+            fs::rename(saved, &publication).unwrap();
+        }
+        symlink(root.join("bin").join(path.file_name().unwrap()), path).unwrap();
+        check();
         fs::remove_file(path).unwrap();
         fs::write(path, b"not executable").unwrap();
-        reject("FAIL", "", n);
+        check();
         fs::rename(kept, path).unwrap();
     }
 }
@@ -796,7 +820,11 @@ fn main() {
     }
     if matches!(
         tool,
-        PREPARE | REPORTER | "trureturing-scoped-report" | "B54 runtime"
+        PREPARE
+            | REPORTER
+            | "trureturing-scoped-report"
+            | "trureturing-compiler-publication"
+            | "B54 runtime"
     ) {
         trace(tool);
         process::exit(71);
@@ -835,10 +863,11 @@ fn main() {
     assert_eq!(result.stdout, b"FROZEN_REFRESH_OK selectors=0\n");
     assert!(result.stderr.is_empty());
     let one = [select(root, "D5/Selected")];
+    let before = fs::read(state(root, &one[0])).unwrap();
     selected_cases(root);
+    assert_eq!(fs::read(state(root, &one[0])).unwrap(), before);
     symlink(root.join("temp files"), root.join("temp alias")).unwrap();
     // A missing parent and unsupported requests fail before preparation.
-    let before = fs::read(state(root, &one[0])).unwrap();
     let result = invoke(root, &mut command(root), &["pin"], 1);
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains(RUNTIME));

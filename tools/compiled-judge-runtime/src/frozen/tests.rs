@@ -864,6 +864,43 @@ mod controls {
     }
 
     #[test]
+    fn mixed_read_accepts_an_aliased_output_parent_but_rejects_linked_products() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = fixture();
+        let root = tmp.path().canonicalize()?;
+        let request = root.join("request");
+        write(&request, br#"["D5.Mixed","D5.Only"]"#);
+        let parent = root.join("physical");
+        fs::create_dir(&parent)?;
+        symlink(&parent, root.join("alias"))?;
+        let output = root.join("alias/response");
+        let mock = Mock {
+            root: &root,
+            fault: "",
+            events: Default::default(),
+        };
+        transaction(&root, &request, &output, &mock)?;
+        let response = parent.join("response");
+        assert_eq!(load(&response)?[0]["strictEligible"], true);
+        assert_eq!(fs::read_dir(&parent)?.count(), 1);
+        fs::remove_file(response)?;
+
+        let product = root
+            .join(PKG)
+            .join(".lake/build/omega-strict/lib/lean/OmegaInit/X.olean");
+        let other = product.with_extension("other");
+        fs::rename(&product, &other)?;
+        symlink(&other, &product)?;
+        let err = transaction(&root, &request, &output, &mock).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "wrong source, crossed or shadowed artifact: OmegaInit.X"
+        );
+        assert_eq!(fs::read_dir(&parent)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn guarded_reader_and_writer_exclude_each_other_across_homes() -> Result<()> {
         use crate::workspace::native::shared_guard;
         use std::env;

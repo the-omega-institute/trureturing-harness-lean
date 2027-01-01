@@ -177,8 +177,7 @@ fn event(line: &str) {
     writeln!(log, "{line}").unwrap();
 }
 
-fn workspace(root: &Path) -> PathBuf {
-    let case = env::var("CASE").unwrap();
+fn workspace(root: &Path, case: &str) -> PathBuf {
     if case == "writer private next" {
         root.join(NEXT_PRIVATE_REG)
     } else if case.starts_with("writer private") {
@@ -186,6 +185,16 @@ fn workspace(root: &Path) -> PathBuf {
     } else {
         root.join(REG)
     }
+}
+
+fn selected_source(root: &Path, module: &str, case: &str) -> PathBuf {
+    if case == "writer private host source" && module == "Inspector" {
+        return source(root, module);
+    }
+    workspace(root, case)
+        .with_file_name("lean-inspector")
+        .join(module.replace('.', "/"))
+        .with_extension("lean")
 }
 
 fn response(root: &Path, request: Value, case: &str) -> Value {
@@ -197,7 +206,7 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
         "configuration-files" => {
             assert_eq!(query.len(), 1);
             event(op);
-            let dir = workspace(root);
+            let dir = workspace(root, case);
             json!([
                 [dir.join("lakefile.toml"), dir.join("lake-manifest.json")],
                 dir.join(".lake/package-overrides.json")
@@ -214,7 +223,7 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
             event(&format!("{op} {module}"));
             if op == "lookup" {
                 assert_eq!(query.len(), 2);
-                json!({"workspace":true, "target":true, "source":source(root,module),
+                json!({"workspace":true, "target":true, "source":selected_source(root,module,case),
                        "olean":olean(root,module)})
             } else {
                 let full = modern && module == "Inspector";
@@ -262,7 +271,9 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
                         let path = Path::new(p.as_str().unwrap());
                         assert!(
                             PROGRAMS.iter().any(|&(program, module)| if text {
-                                path == source(root, module)
+                                selected_source(root, module, case)
+                                    .canonicalize()
+                                    .is_ok_and(|p| path == p)
                             } else {
                                 path == olean(root, module)
                                     || (modern
@@ -360,7 +371,7 @@ fn shim(lean: bool) {
         println!("{}", prefix.display());
         return;
     }
-    let selected = workspace(&root);
+    let selected = workspace(&root, &case);
     assert_eq!(args, [selected.clone(), prefix]);
     for name in ["lakefile.toml", "lake-manifest.json"] {
         assert!(selected.join(name).is_file());
@@ -441,7 +452,7 @@ fn check_events(root: &Path, events: &[&str], rehashed: &[&str], case: &str) {
             expected.push(format!("{query} {module}"));
         }
         expected.push(format!("native-config {program}"));
-        for file in [source(root, module), olean(root, module)] {
+        for file in [selected_source(root, module, case), olean(root, module)] {
             expected.push(format!(
                 "hash {}",
                 file.strip_prefix(root).unwrap().display()
@@ -494,12 +505,7 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
         .env(SCOPE, "old")
         .env(UTILITY, "old");
     if case.starts_with("writer private") {
-        let selected = if case == "writer private next" {
-            NEXT_PRIVATE_REG
-        } else {
-            PRIVATE_REG
-        };
-        cmd.env("TRURETURING_REPORT_WORKSPACE", root.join(selected));
+        cmd.env("TRURETURING_REPORT_WORKSPACE", workspace(root, case));
     }
     let result = cmd.output().unwrap();
     let elapsed = start.elapsed();
@@ -536,6 +542,12 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
         );
         assert_eq!(snapshot(), before, "{case}");
         match case {
+            "writer private host source" | "writer private redirected" => {
+                assert!(
+                    error.contains("unexpected executable source for Inspector"),
+                    "{error}"
+                );
+            }
             "bootstrap mismatch" | "writer stale" => assert!(events.is_empty()),
             "prefix failure" => assert_eq!(events, ["prefix"]),
             "early EOF" => assert_eq!(events, ["prefix", "reader", "configuration-files"]),
@@ -802,13 +814,14 @@ fn inputs() {
 
 fn build_tool() {
     let args: Vec<_> = env::args().skip(1).collect();
-    if env::var("CASE").unwrap() == "writer invalid workspace" {
+    let case = env::var("CASE").unwrap();
+    if case == "writer invalid workspace" {
         event("unexpected external command");
         process::exit(37);
     }
     if args.first().is_some_and(|a| a == "-d") {
         let root = PathBuf::from(env::var_os("HOST").unwrap());
-        assert_eq!(Path::new(&args[1]), workspace(&root));
+        assert_eq!(Path::new(&args[1]), workspace(&root, &case));
     }
     if args.first().is_some_and(|a| a == "-d") && args[2] == "--log-level=error" {
         assert_eq!(args.last().unwrap(), "+A");
@@ -866,6 +879,15 @@ fn reject_workspace(root: &Path, workspace: &Path) {
 }
 
 fn private_workspace(root: &Path, reg: &str) {
+    for (_, module) in PROGRAMS {
+        let file = source(root, module);
+        let staged = root
+            .join(reg)
+            .parent()
+            .unwrap()
+            .join(file.strip_prefix(root.join("tools")).unwrap());
+        write(&staged, fs::read(file).unwrap());
+    }
     for name in ["lakefile.toml", "lake-manifest.json"] {
         write(
             &root.join(reg).join(name),
@@ -888,6 +910,15 @@ fn exercise_writer(root: &Path) {
     check(root, "writer recovery", Some(&[]));
     private_workspace(root, PRIVATE_REG);
     check(root, "writer private workspace", Some(&[]));
+    check(root, "writer private host source", None);
+    let local = selected_source(root, "Inspector", "writer private workspace");
+    fs::remove_file(&local).unwrap();
+    check(root, "writer private missing", None);
+    let host_source = source(root, "Inspector");
+    std::os::unix::fs::symlink(&host_source, &local).unwrap();
+    check(root, "writer private redirected", None);
+    fs::remove_file(&local).unwrap();
+    fs::copy(host_source, local).unwrap();
     check(root, "writer private reader exit", None);
     check(root, "writer private changed", None);
     fs::remove_file(root.join(PRIVATE_REG).join(".lake/package-overrides.json")).unwrap();

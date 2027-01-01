@@ -3,7 +3,7 @@
 
 #![cfg(not(verus_keep_ghost))]
 
-use crate::policy::{import_kind, ImportKind};
+use crate::policy::{import_kind, program_source_matches, ImportKind};
 use crate::receipt::{fold, input_hash, valid_hash, Result, Session};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -505,7 +505,11 @@ fn graph(s: &mut Session, roots: &[&str]) -> Result<(Graph, Vec<String>)> {
     Ok((graph, order))
 }
 
-pub(crate) fn verify(s: &mut Session, roots: &[&str]) -> Result<BTreeMap<String, Vec<String>>> {
+pub(crate) fn verify(
+    s: &mut Session,
+    view: &crate::scope::Workspace,
+    roots: &[&str],
+) -> Result<BTreeMap<String, Vec<String>>> {
     if roots.is_empty()
         || roots
             .iter()
@@ -517,15 +521,17 @@ pub(crate) fn verify(s: &mut Session, roots: &[&str]) -> Result<BTreeMap<String,
     prepare(s, &graph, &order)?;
 
     let mut result = BTreeMap::new();
+    let inspector = view.reg.with_file_name("lean-inspector");
     for &root in roots {
-        let expected = s
-            .root
-            .join("tools/lean-inspector")
-            .join(format!("{}.lean", root.replace('.', "/")));
-        if !expected
-            .canonicalize()
-            .is_ok_and(|path| path == graph[root].source)
-        {
+        let expected = inspector.join(format!("{}.lean", root.replace('.', "/")));
+        if !expected.canonicalize().is_ok_and(|path| {
+            program_source_matches(
+                view.private,
+                expected.as_os_str().as_encoded_bytes(),
+                path.as_os_str().as_encoded_bytes(),
+                graph[root].source.as_os_str().as_encoded_bytes(),
+            )
+        }) {
             return Err(format!("unexpected executable source for {root}").into());
         }
         result.insert(root.to_owned(), collect(&graph, root));

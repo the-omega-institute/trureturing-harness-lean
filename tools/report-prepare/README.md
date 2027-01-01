@@ -12,6 +12,8 @@ When the runtime variable is absent, the host must supply an absolute existing f
 
 ## Compile and record under the writer lock
 
+The three program sources come from the `lean-inspector` directory beside the selected `lean-inspector-reg` view. A private build must resolve each source to its physical staged file. An identical host copy cannot replace it. The receipt remains in the shared output directory and contains no private workspace path.
+
 The supervisor calls `trureturing-report-prepare compile-scope-with-writer --targets ROOTS` in the physical staged checkout. Keep the workspace and both locks until it exits. Supply absolute executable paths for the following variables.
 
 | Variable | Executable |

@@ -110,6 +110,19 @@ pub fn private_report_workspace(
     absolute && named && located && private && directories && physical
 }
 
+/// Lake must identify the expected source. Private stages contain physical
+/// copies, while the host installation may resolve through its existing links.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (resolved@ == reported@ && (!private || selected@ == resolved@))))]
+pub fn program_source_matches(
+    private: bool,
+    selected: &[u8],
+    resolved: &[u8],
+    reported: &[u8],
+) -> bool {
+    word(resolved, reported) && (!private || word(selected, resolved))
+}
+
 /// Both Lake requests require a strictly ordered workspace and a successful
 /// lookup for every independently supplied root.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures

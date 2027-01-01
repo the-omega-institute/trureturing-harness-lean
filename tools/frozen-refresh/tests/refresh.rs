@@ -54,6 +54,9 @@ const PREPARE: &str = "trureturing-report-prepare";
 const REPORTER: &str = "trureturing-lean-report";
 const READER: &str = "tools/lean-inspector/bin/trureturing-scoped-report";
 const LEDGER: &str = "trureturing-lean-deposit";
+const SLOT: &str = "trureturing-lean-slot";
+const SLOT_VERSION: &str = "0.1.0-alpha.1.pr.94";
+const SLOT_BINDINGS: [&str; 2] = ["slot pin", "slot root"];
 const BINDINGS: [&str; 5] = [
     "prepare pin",
     "prepare root",
@@ -70,13 +73,14 @@ fn writer(root: &Path) -> PathBuf {
 }
 
 fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
-    let call = BINDINGS[step];
+    let call = BINDINGS.into_iter().chain(SLOT_BINDINGS).nth(step).unwrap();
     let (profile, tool, version) = match call {
         "prepare pin" | "prepare root" => ("Meta/report-prepare", PREPARE, "0.1.0-test.921"),
         "report pin" | "report root" => {
             ("Meta/frozen-membership", REPORTER, "0.1.0-alpha.19.pr.517")
         }
         "writer root" => (PROFILE, LEDGER, VERSION),
+        "slot pin" | "slot root" => ("Meta/lean-report-slot", SLOT, SLOT_VERSION),
         _ => unreachable!(),
     };
     let profile = root.join(profile);
@@ -101,7 +105,7 @@ fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
             println!("0.1.0-alpha.{previous}");
             return;
         }
-        if failure == "moving version" {
+        if failure == "moving version" || (failure == "moving slot" && tool == SLOT) {
             println!("latest");
             return;
         }
@@ -126,7 +130,7 @@ fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
         assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
         let package = root.join("pinned packages").join(tool);
         match (failure, tool) {
-            ("wrong release", _) | ("wrong writer", LEDGER) => {
+            ("wrong release", _) | ("wrong writer", LEDGER) | ("wrong slot", SLOT) => {
                 println!("{}", package.join("other").display())
             }
             ("relative install", _) => println!("install"),
@@ -189,11 +193,20 @@ fn prepare_args(root: &Path, args: &[String], targets: &str) {
     assert!(env::var_os(PRODUCER).is_none());
 }
 
+fn holder(root: &Path) -> PathBuf {
+    root.join("pinned packages")
+        .join(SLOT)
+        .join(SLOT_VERSION)
+        .join(SLOT)
+}
+
 fn worker_args(root: &Path, args: &[String], targets: &str) {
     let installs = root.join("pinned packages");
     let prepare = installs.join(PREPARE).join("0.1.0-test.921").join(PREPARE);
     let profile = root.join("Meta/frozen-membership");
     let cwd = root.to_str().unwrap();
+    let slot = holder(root);
+    let slot_spec = format!("http:{SLOT}@{SLOT_VERSION}");
     let mut expected = vec![
         "-C",
         profile.to_str().unwrap(),
@@ -210,12 +223,12 @@ fn worker_args(root: &Path, args: &[String], targets: &str) {
             "-C",
             "Meta/lean-report-slot",
             "exec",
-            "http:trureturing-lean-slot",
+            &slot_spec,
             "--",
             "/usr/bin/env",
             "-C",
             cwd,
-            "trureturing-lean-slot",
+            slot.to_str().unwrap(),
             "run",
         ]);
     }
@@ -442,12 +455,7 @@ fn shim(tool: &str, args: &[String]) {
         }
     };
     trace(step);
-    let index = calls
-        .lines()
-        .filter(|line| *line != "native worker")
-        .count()
-        .checked_sub(1 + BINDINGS.len())
-        .expect("missing pin");
+    let index = calls.lines().filter(|line| STEPS.contains(line)).count();
     assert_eq!(step, STEPS[index % 3]);
     let batch = index / 3;
     let all = env::var("SOURCES").unwrap();
@@ -459,7 +467,14 @@ fn shim(tool: &str, args: &[String]) {
         .collect::<Vec<_>>()
         .join(" ");
     match step {
-        "prepare" => prepare_args(&root, args, &targets),
+        "prepare" => {
+            prepare_args(&root, args, &targets);
+            if failure == "redirect slot" {
+                let slot = holder(&root);
+                fs::rename(&slot, slot.with_extension("saved")).unwrap();
+                symlink(root.join("bin").join(SLOT), slot).unwrap();
+            }
+        }
         "report" => worker_args(&root, args, &targets),
         "align" => {
             // Only a caller's explicit setting may reach the ledger.
@@ -687,6 +702,9 @@ fn route_batches(
     let mut calls = vec!["pin"];
     configured(&mut cmd, root);
     calls.extend(BINDINGS);
+    if route != "plain" {
+        calls.extend(SLOT_BINDINGS);
+    }
     cmd.env("CASE", route)
         .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs")
         .env("TMPDIR", root.join("temp alias"));
@@ -781,6 +799,9 @@ fn supervised(root: &Path, source: &str, delegated: bool, code: i32) {
     }
     let mut calls = vec!["pin"];
     calls.extend(BINDINGS);
+    if !delegated {
+        calls.extend(SLOT_BINDINGS);
+    }
     calls.extend(["prepare", "report", "native worker"]);
     if code == 0 {
         calls.push("align");
@@ -808,6 +829,52 @@ fn supervised(root: &Path, source: &str, delegated: bool, code: i32) {
     for dir in ["runs", "slots"] {
         assert_eq!(fs::read_dir(pool.join(dir)).unwrap().count(), 0);
     }
+}
+
+// A configured slot is a separate installation. Neither a working command
+// on PATH nor the supervisor's no-profile route can stand in for its holder.
+fn slot_cases(root: &Path, source: &str) {
+    let slot = holder(root);
+    let saved = slot.with_extension("saved");
+    let alternate = root.join("bin").join(SLOT);
+    fs::create_dir_all(slot.parent().unwrap()).unwrap();
+    fs::copy(env::current_exe().unwrap(), &alternate).unwrap();
+    let other = root.join("pinned packages").join(SLOT).join("other");
+    fs::create_dir(&other).unwrap();
+    fs::copy(&alternate, other.join(SLOT)).unwrap();
+    let reject = |failure: &str, lookups: usize, prepared: bool| {
+        let mut cmd = command(root);
+        configured(&mut cmd, root);
+        cmd.env("CASE", "slot")
+            .env("FAIL", failure)
+            .env("SOURCES", source)
+            .env("LAKE_BIN", root.join("lake path"));
+        let mut calls = vec!["pin"];
+        calls.extend(BINDINGS);
+        calls.extend(&SLOT_BINDINGS[..lookups]);
+        if prepared {
+            calls.push("prepare");
+        }
+        let result = invoke(root, &mut cmd, &calls, 1);
+        let err = String::from_utf8(result.stderr).unwrap();
+        assert!(err.contains(SLOT) && !err.contains("panicked"), "{err}");
+        assert_eq!(result.stdout.is_empty(), !prepared);
+        assert_eq!(fs::read(state(root, source)).unwrap(), b"original");
+    };
+    reject("", 2, false);
+    symlink(&alternate, &slot).unwrap();
+    reject("", 2, false);
+    fs::remove_file(&slot).unwrap();
+    fs::write(&slot, "not executable").unwrap();
+    reject("", 2, false);
+    fs::copy(&alternate, &slot).unwrap();
+    reject("slot pin", 1, false);
+    reject("slot root", 2, false);
+    reject("moving slot", 1, false);
+    reject("wrong slot", 2, false);
+    reject("redirect slot", 2, true);
+    fs::remove_file(&slot).unwrap();
+    fs::rename(saved, slot).unwrap();
 }
 
 fn main() {
@@ -844,6 +911,7 @@ fn main() {
         tool,
         PREPARE
             | LEDGER
+            | SLOT
             | REPORTER
             | "trureturing-scoped-report"
             | "trureturing-compiler-publication"
@@ -940,6 +1008,7 @@ fn main() {
     write(&state(root, &one[0]), "original");
     let slot = root.join("Meta/lean-report-slot/mise.toml");
     write(&slot, "configured");
+    slot_cases(root, &one[0]);
     for code in [19, 0] {
         supervised(root, &one[0], false, code);
     }

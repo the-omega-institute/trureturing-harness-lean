@@ -243,7 +243,7 @@ mod native {
         let owner = which(&config, pin, tool, "trureturing-reg-workspace")?;
         let mut prepare = reg_command(&owner, root, stage.path(), &config, &interfaces);
         let owner = reg::output(root, "trureturing-reg-workspace", &mut prepare, true)?;
-        let pins = pins::read_private(root, stage.path(), &interfaces)?;
+        let pins = crate::lake::read_private(root, stage.path(), &interfaces)?;
         Ok(Private {
             pins,
             owner,

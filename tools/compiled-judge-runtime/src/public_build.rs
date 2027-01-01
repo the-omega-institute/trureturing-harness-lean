@@ -58,7 +58,9 @@ fn named_target(target: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{build_command, judge, probe, read_dependencies, run};
+pub(crate) use native::{
+    build_command, checked_checkout, guarded_launch, judge, probe, read_dependencies, run,
+};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (prefix && single_name && suffix_len > 0),
@@ -544,7 +546,7 @@ mod native {
         Ok(path)
     }
 
-    fn checked_checkout(root: &Path) -> Result<File> {
+    pub(crate) fn checked_checkout(root: &Path) -> Result<File> {
         let checkout = checkout_guard(root)?;
         for path in [".lake", ".lake/build", ".lake/packages", "Reg/.lake"] {
             directories(root, Path::new(path), false)?;
@@ -686,7 +688,11 @@ mod native {
         Ok(code)
     }
 
-    fn guarded_launch(cmd: &mut Command, checkout: &File, installer: Option<&File>) -> Result<u8> {
+    pub(crate) fn guarded_launch(
+        cmd: &mut Command,
+        checkout: &File,
+        installer: Option<&File>,
+    ) -> Result<u8> {
         launch_until(cmd, checkout, installer, None)
     }
 

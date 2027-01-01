@@ -3,12 +3,17 @@
 use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
-use super::*;
+use super::guard;
+#[cfg(not(verus_keep_ghost))]
+use crate::workspace::native::Result;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{json, Value};
 #[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
+use std::{fs, io, path::Path};
 
+#[path = "pins/omega_override.rs"]
 mod omega_override;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
@@ -74,7 +79,7 @@ fn paths(workspace: &str) -> &'static [PathPin<'static>] {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn invalid(message: impl std::fmt::Display) -> Box<dyn std::error::Error> {
+pub(super) fn invalid(message: impl std::fmt::Display) -> Box<dyn std::error::Error> {
     format!("REG-MANIFEST-INVALID: {message}").into()
 }
 
@@ -296,7 +301,7 @@ impl Snapshot {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn read_with(
+pub(super) fn read_with(
     root: &Path,
     tools: &Path,
     verify: impl FnOnce(Vec<u8>) -> Result<()>,
@@ -357,55 +362,15 @@ fn read_with(
     })
 }
 
-#[cfg(not(verus_keep_ghost))]
-pub(super) fn read(root: &Path) -> Result<Snapshot> {
-    read_private(root, &root.join("tools"), &[])
-}
-
-#[cfg(not(verus_keep_ghost))]
-pub(super) fn read_private(
-    root: &Path,
-    tools: &Path,
-    interfaces: &[(&str, PathBuf)],
-) -> Result<Snapshot> {
-    read_with(root, tools, |input| verify_snapshot(input, interfaces))
-}
-
-#[cfg(not(verus_keep_ghost))]
-fn verify_snapshot(input: Vec<u8>, interfaces: &[(&str, PathBuf)]) -> Result<()> {
-    const VERIFIER: &str = "TRURETURING_REG_MANIFEST";
-    let program = interfaces
-        .iter()
-        .find(|(name, _)| *name == VERIFIER)
-        .map(|(_, path)| path.as_os_str().to_owned())
-        .or_else(|| env::var_os(VERIFIER))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "trureturing-reg-manifest".into());
-    let exe = env::current_exe()?;
-    let package = exe.parent().ok_or("missing runtime directory")?;
-    let managed = package.join("managed");
-    let mut cmd = command(program);
-    cmd.current_dir(if managed.is_dir() { &managed } else { package });
-    let output = process::run(&mut cmd, process::Check::Manifest(&input)).map_err(|e| {
-        invalid(format!(
-            "cannot run the installed Reg manifest verifier: {e}"
-        ))
-    })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let text = String::from_utf8_lossy(&output.stderr);
-    let message = text.trim();
-    if message.starts_with("REG-MANIFEST-") {
-        Err(message.to_owned().into())
-    } else {
-        Err(invalid(message))
-    }
-}
-
 #[cfg(all(test, not(verus_keep_ghost)))]
 pub(super) mod tests {
     use super::*;
+
+    fn read(root: &Path) -> Result<Snapshot> {
+        read_with(root, &root.join("tools"), |_| {
+            Err("unexpected delegation".into())
+        })
+    }
 
     #[test]
     fn revision_digits_match_lowercase_ascii_hex() {
@@ -443,7 +408,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    pub(in crate::lake) fn fixture() -> Result<tempfile::TempDir> {
+    pub(crate) fn fixture() -> Result<tempfile::TempDir> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;

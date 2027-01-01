@@ -10,6 +10,7 @@ enum Entry {
     Frozen,
     Build,
     ReadDependencies,
+    ReadFrozen,
     RestorePrReports,
     RestorePublishedReports,
 }
@@ -58,6 +59,7 @@ fn package_inputs(selected: &Entry) -> (bool, bool) {
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     (result == Some(Entry::Judge)) <==> (count == 0),
     (result == Some(Entry::Build)) <==> (count > 0 && verb@ == "build".spec_bytes()),
+    (result == Some(Entry::ReadFrozen)) <==> (count == 3 && verb@ == "read-frozen-dependencies".spec_bytes()),
     (result == Some(Entry::ReadDependencies)) <==> (count == 2 && verb@ == "read-dependencies".spec_bytes()),
     (result == Some(Entry::RestorePrReports)) <==> (count == 2 && verb@ == "restore-pr-reports".spec_bytes()),
     (result == Some(Entry::RestorePublishedReports)) <==> (count == 2 && verb@ == "restore-published-reports".spec_bytes()),
@@ -65,6 +67,7 @@ fn package_inputs(selected: &Entry) -> (bool, bool) {
     (result is None) <==> (count > 0 && verb@ != "build".spec_bytes()
         && !(count == 2 && (verb@ == "read-dependencies".spec_bytes()
             || verb@ == "restore-pr-reports".spec_bytes() || verb@ == "restore-published-reports".spec_bytes()))
+        && !(count == 3 && verb@ == "read-frozen-dependencies".spec_bytes())
         && !(count == 1 && verb@ == "frozen-refresh".spec_bytes())),
 ))]
 fn entry(count: usize, verb: &[u8]) -> Option<Entry> {
@@ -73,6 +76,8 @@ fn entry(count: usize, verb: &[u8]) -> Option<Entry> {
     proof! {
         reveal_strlit("build");
         vstd::string::is_ascii_spec_bytes("build");
+        reveal_strlit("read-frozen-dependencies");
+        vstd::string::is_ascii_spec_bytes("read-frozen-dependencies");
         reveal_strlit("read-dependencies");
         vstd::string::is_ascii_spec_bytes("read-dependencies");
         reveal_strlit("restore-pr-reports");
@@ -85,6 +90,7 @@ fn entry(count: usize, verb: &[u8]) -> Option<Entry> {
     match count {
         0 => Some(Entry::Judge),
         _ if same_bytes(verb, "build".as_bytes()) => Some(Entry::Build),
+        3 if same_bytes(verb, "read-frozen-dependencies".as_bytes()) => Some(Entry::ReadFrozen),
         2 if same_bytes(verb, "read-dependencies".as_bytes()) => Some(Entry::ReadDependencies),
         2 if same_bytes(verb, "restore-pr-reports".as_bytes()) => Some(Entry::RestorePrReports),
         2 if same_bytes(verb, "restore-published-reports".as_bytes()) => {
@@ -121,7 +127,7 @@ mod native {
     const PR_FACETS: &str = "pr-report-readers/lean_generation_facets.py";
     const ARCHIVE_INPUTS: &str = include_str!("../archive-inputs.txt");
     const USAGE: &str =
-        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | read-dependencies REQUEST_DIR | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
+        "Usage: trureturing-compiled-judge-runtime --host-root HOST [bindonly-probe STATEMENT [FLIGHT [SECONDS]] | oom-guard | frozen-refresh | build [TARGET ...] | read-dependencies REQUEST_DIR | read-frozen-dependencies REQUEST OUTPUT | restore-pr-reports SELECTION | restore-published-reports TARGETS_FILE]";
 
     fn check_host(root: &Path) -> Result<()> {
         let meta = directories(root, Path::new("Meta"), false)?;
@@ -305,6 +311,9 @@ mod native {
             }
         }
         check_host(&root)?;
+        if matches!(entry, Entry::ReadFrozen) {
+            return crate::frozen::read(&root, &targets[0], &targets[1]);
+        }
         let exe = env::current_exe()?.canonicalize()?;
         let package = exe.parent().unwrap();
         if matches!(entry, Entry::ReadDependencies) {
@@ -338,7 +347,7 @@ mod native {
                 )
             }
             Entry::Judge => (judge_command(&root, stage.path()), DRIVER),
-            Entry::Build | Entry::ReadDependencies => {
+            Entry::Build | Entry::ReadDependencies | Entry::ReadFrozen => {
                 unreachable!("public builds run before shared installation")
             }
             Entry::Frozen => {

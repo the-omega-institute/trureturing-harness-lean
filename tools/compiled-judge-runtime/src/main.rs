@@ -5,6 +5,7 @@ mod bindonly;
 mod child_group;
 mod composition;
 mod frontier;
+mod frozen;
 #[path = "lake/guard.rs"]
 mod guard;
 mod inputs;
@@ -21,6 +22,8 @@ mod lane_distribution;
 mod oom_guard;
 #[cfg(verus_keep_ghost)]
 mod package_runtime;
+#[path = "lake/pins.rs"]
+mod pins;
 mod policy;
 mod prebuilt;
 #[cfg(verus_keep_ghost)]
@@ -34,6 +37,8 @@ mod report_trace;
 mod runtime;
 #[path = "../../shared/scoped_install.rs"]
 mod scoped_install;
+#[path = "../../shared/unique_json.rs"]
+mod unique_json;
 #[cfg(verus_keep_ghost)]
 mod worker_package_archive;
 mod workspace;

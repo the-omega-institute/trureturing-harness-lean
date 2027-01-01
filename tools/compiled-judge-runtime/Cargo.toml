@@ -22,7 +22,7 @@ time = "0.3"
 uuid = { version = "1", features = ["v4"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde = { version = "1", features = ["derive"] }
-toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std", "display"] }
 sha2 = "0.10"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }

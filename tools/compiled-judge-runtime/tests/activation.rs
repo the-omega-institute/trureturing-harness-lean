@@ -4258,6 +4258,45 @@ mod controls {
         Fixture::assert_run(f.invoke(), 0, "");
     }
 
+    fn frozen_reader_entry() {
+        let f = Fixture::judge();
+        let verb = "read-frozen-dependencies";
+        for args in [
+            &[verb][..],
+            &[verb, "request"],
+            &[verb, "request", "out", "extra"],
+        ] {
+            Fixture::assert_run(
+                f.runtime().args(args).output().unwrap(),
+                2,
+                "read-frozen-dependencies REQUEST OUTPUT",
+            );
+        }
+        let run = || f.runtime().args([verb, "request", "out"]).output().unwrap();
+        Fixture::assert_run(run(), 1, "expected a regular file");
+        fs::write(f.host.join("request"), br#"["D5.X"]"#).unwrap();
+        fs::write(f.host.join("out"), "prior").unwrap();
+        Fixture::assert_run(run(), 1, "occupied frozen destination");
+        assert_eq!(fs::read(f.host.join("out")).unwrap(), b"prior");
+        let install = File::open(f.host.join(CACHE).join("install.lock")).unwrap();
+        install.try_lock().unwrap();
+        Fixture::assert_run(run(), 1, "installation guard is busy");
+        drop(install);
+        let writer = File::open(&f.host).unwrap();
+        writer.try_lock().unwrap();
+        for home in [&f.host, &f.bin] {
+            let output = f
+                .runtime()
+                .env("HOME", home)
+                .args([verb, "request", "out"])
+                .output()
+                .unwrap();
+            Fixture::assert_run(output, 1, "Lake output is busy");
+        }
+        drop(writer);
+        Fixture::assert_run(run(), 1, "occupied frozen destination");
+    }
+
     fn frozen_entry() {
         let f = Fixture::judge();
         let profile = f.host.join("Meta/frozen-refresh");
@@ -6913,6 +6952,7 @@ assert worker.returncode == 0
             judge_batch,
             capacity_budget,
             exits_and_shared_snapshot,
+            frozen_reader_entry,
             frozen_entry,
             bindonly_probe,
             public_build_entry,

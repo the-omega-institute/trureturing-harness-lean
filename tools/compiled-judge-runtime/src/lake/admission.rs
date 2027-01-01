@@ -155,7 +155,8 @@ fn acquire(root: &Path, config: &Path) -> std::result::Result<Admission, Failure
         .then(|| installation(root))
         .transpose()
         .map_err(|_| Failure::InstallBusy)?;
-    let pins = pins::read(root).map_err(|e| Failure::Pin(e.to_string()))?;
+    let pins = super::read_private(root, &root.join("tools"), &[])
+        .map_err(|e| Failure::Pin(e.to_string()))?;
     let lake = root.join(".lake");
     if lake.is_symlink() {
         return Err(Failure::Symlink(pins.identity));

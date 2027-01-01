@@ -240,6 +240,27 @@ fn catalog_failure(path: &str, endpoint: Endpoint, status: u16, ending: Ending) 
 }
 
 #[test]
+fn inherited_discovery_only_reports_interruptions_before_headers() {
+    use super::warm_session::observation;
+    let opening = catalog_failure(RELEASE, Endpoint::WorkerCatalog, 200, Ending::BadStatusLine);
+    assert_eq!(
+        observation(b"coordinate", Err(opening.into())).unwrap(),
+        serde_json::json!(["read-error", "GitHub connection interrupted"])
+    );
+    for status in [200, 408, 503] {
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::TimedOut] {
+            let body = catalog_failure(
+                RELEASE,
+                Endpoint::WorkerCatalog,
+                status,
+                Ending::Disconnect(kind),
+            );
+            assert!(observation(b"coordinate", Err(body.into())).is_err());
+        }
+    }
+}
+
+#[test]
 fn worker_catalog_reads_framing_before_treating_errors_as_misses_or_retries() {
     for status in [302, 404, 503, 403] {
         for ending in [Ending::InvalidChunkSize, Ending::TruncatedChunk] {

@@ -3291,10 +3291,92 @@ fn inspector_prepare(program: &str) {
         ),
         hash
     );
-    assert_eq!(fs::read_to_string(&inputs).unwrap(), expected(row));
+    let full = expected(row.clone());
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), full);
     assert_eq!(fs::read_to_string(&previous).unwrap(), original);
     assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
     assert_eq!(identity(&format), updated_format);
+    // The guarded reader supplies both files. The ordinary worker must
+    // ignore even valid ambient paths to the same scoped observations.
+    let scope = d.0.join("scope.json");
+    let utilities = d.0.join("utilities.json");
+    let selected = json!({"module":"D5.S0.Foo.Root","source_path":root});
+    let selection = json!({"modules":[selected]});
+    let record: Value = serde_json::from_str(&row).unwrap();
+    let obligation = &record["utilities"][0];
+    fs::write(&scope, selection.to_string()).unwrap();
+    fs::write(
+        &utilities,
+        json!([{"modulePath":claim},obligation]).to_string(),
+    )
+    .unwrap();
+    let scoped = || {
+        let mut c = cmd();
+        c.arg("--scoped").arg(&scope).arg(&utilities);
+        c
+    };
+    let only = |record: &str| {
+        format!(
+            "{{\"configs\": [\"z.cfg\", \"a.cfg\", \"b.cfg\"], \"modules\": [\"D5.S0.Foo.Root\"], \"records\": {{\"D5.S0.Foo.Root\": {}}}}}\n",
+            json!(record)
+        )
+    };
+    run(scoped(), 0);
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), only(&row));
+    let saved = prior(&inputs);
+    for bad in [
+        json!({"modules":[]}),
+        json!({"modules":[selected,selected]}),
+        json!({"modules":[{"module":"D5.S0.Foo.Root","source_path":claim}]}),
+        json!({"modules":[{"module":"Unknown","source_path":root}]}),
+    ] {
+        fs::write(&scope, bad.to_string()).unwrap();
+        assert!(run(scoped(), 1).contains("membership"));
+        assert_eq!(prior(&inputs), saved);
+    }
+    fs::write(&scope, selection.to_string()).unwrap();
+    let mut stale = obligation.clone();
+    stale["claimSourceSha256"] = json!(format!("sha256:{}", "0".repeat(64)));
+    fs::write(&utilities, json!([stale, obligation]).to_string()).unwrap();
+    assert!(run(scoped(), 1).contains("stale authoritative claim source"));
+    assert_eq!(prior(&inputs), saved);
+    fs::write(
+        &utilities,
+        r#"[{"modulePath":"other","modulePath":"root"}]"#,
+    )
+    .unwrap();
+    assert!(run(scoped(), 1).contains("duplicate JSON field"));
+    assert_eq!(prior(&inputs), saved);
+    for bad in [
+        json!([obligation, obligation]),
+        json!([stale]),
+        json!([{"modulePath":root}]),
+        json!({}),
+    ] {
+        fs::write(&utilities, bad.to_string()).unwrap();
+        run(scoped(), 1);
+        assert_eq!(prior(&inputs), saved);
+    }
+    fs::remove_file(&utilities).unwrap();
+    run(scoped(), 1);
+    let mut missing = cmd();
+    missing.arg("--scoped").arg(&scope);
+    run(missing, 1);
+    symlink(&scope, &utilities).unwrap();
+    run(scoped(), 1);
+    fs::remove_file(&utilities).unwrap();
+    assert_eq!(prior(&inputs), saved);
+    fs::write(&utilities, "[]").unwrap();
+    run(scoped(), 0);
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), only(&plain(root)));
+    let mut worker = cmd();
+    worker
+        .env("STRATALINT_INSPECTOR_SCOPE_FILE", &scope)
+        .env("STRATALINT_INSPECTOR_UTILITY_INPUT", &utilities);
+    run(worker, 0);
+    assert_eq!(fs::read_to_string(&inputs).unwrap(), full);
+    assert_eq!(identity(&format), updated_format);
+    assert_eq!(fs::read_to_string(&previous).unwrap(), original);
     fs::remove_file(&inputs).unwrap();
     symlink(&previous, &inputs).unwrap();
     run(cmd(), 1);

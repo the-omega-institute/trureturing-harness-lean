@@ -55,6 +55,20 @@ returns the original owner indices. An unsupported receipt returns status 2
 with the rolling-reader diagnostic. An unknown command returns status 1 with
 the existing usage message. Callers must preserve other failures.
 
+The ordinary worker always runs `inspector-prepare ROOT` on the complete
+registration. For Lake's scoped `reportInputs` facet, the prebuilt supervisor
+can invoke `inspector-prepare ROOT --scoped SCOPE UTILITIES` inside its writer
+lifetime. Pass absolute paths to the same regular files used for input capture.
+The caller owns root selection, dependency closure and both captures. Neither
+form reads a scope or utility path from the environment.
+
+The scoped form checks the nonempty ordered module list against the checkout
+and retains obligations for those source paths. It validates each retained
+claim before accepting the next row. An empty utility array clears the claims
+on the selected modules. A missing file, a repeated selected path or a stale
+claim fails before replacing the table. Wait for exit 0 before reading
+`.lake/build/lean-inspector/module-inputs.json`.
+
 ## Report source selection
 
 Run `trureturing-compiler-publication pin-report-phase backlog` to drain an

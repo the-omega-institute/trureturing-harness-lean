@@ -108,6 +108,26 @@ pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> boo
     fixed && !(preparer && pre_handoff)
 }
 
+/// Resolve both native tools before preparation. The resolver checks the
+/// physical path and executable mode under one fixed Inspector installation.
+#[cfg_attr(verus_keep_ghost, verus_spec(pair =>
+    requires resolve.requires(("bin/trureturing-scoped-report",)),
+             resolve.requires(("bin/trureturing-compiler-publication",)),
+    ensures match pair {
+        Ok((selector, publication)) =>
+            resolve.ensures(("bin/trureturing-scoped-report",), Ok(selector)) &&
+            resolve.ensures(("bin/trureturing-compiler-publication",), Ok(publication)),
+        Err(error) => resolve.ensures(("bin/trureturing-scoped-report",), Err(error)) ||
+            ((exists|s: T| #[trigger] resolve.ensures(("bin/trureturing-scoped-report",), Ok(s))) &&
+                resolve.ensures(("bin/trureturing-compiler-publication",), Err(error))),
+    },
+))]
+pub fn inspector_pair<T, E>(resolve: impl Fn(&'static str) -> Result<T, E>) -> Result<(T, T), E> {
+    let selector = resolve("bin/trureturing-scoped-report")?;
+    let publication = resolve("bin/trureturing-compiler-publication")?;
+    Ok((selector, publication))
+}
+
 /// A lease can be released only by the holder of the same directory and record.
 #[cfg_attr(verus_keep_ghost, verus_spec(yes => ensures
     yes == (same_device && same_inode && same_record)))]

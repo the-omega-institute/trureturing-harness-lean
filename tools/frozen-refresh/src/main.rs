@@ -180,6 +180,7 @@ mod refresh {
         spec: String,
         prepare: PathBuf,
         selector: PathBuf,
+        publication: PathBuf,
         inspector_spec: String,
     }
 
@@ -205,13 +206,14 @@ mod refresh {
             let (inspector_spec, package) =
                 installation(&root.join("Meta/frozen-membership"), REPORT)?;
             let inspector = package.join("tools/lean-inspector");
-            installed(&inspector, REPORT)?;
-            let selector = installed(&inspector, "bin/trureturing-scoped-report")?;
+            let (selector, publication) =
+                crate::policy::inspector_pair(|name| installed(&inspector, name))?;
             Ok(Self {
                 profile,
                 spec,
                 prepare,
                 selector,
+                publication,
                 inspector_spec,
             })
         }
@@ -219,6 +221,7 @@ mod refresh {
         fn bind(&self, mut command: Command) -> Command {
             command
                 .env("STRATALINT_LEAN_SCOPE_SELECTOR", &self.selector)
+                .env("TRURETURING_COMPILER_PUBLICATION", &self.publication)
                 .env_remove("STRATALINT_LEAN_PRODUCER_DLL");
             command
         }

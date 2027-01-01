@@ -912,6 +912,18 @@ mod native {
     use crate::publication_policy::{commit_id, verified_index};
 
     impl Reader {
+        pub(crate) fn worker_parent(&self, run: u64) -> Result<Value> {
+            Ok(self.http.worker_parent(run, &self.credential)?)
+        }
+
+        pub(crate) fn worker_published(&mut self, tag: &str) -> Result<bool> {
+            version_source(tag, false, false)?;
+            // The worker refreshes the catalog before checking publication.
+            // A rolling marker or the index can move between these reads.
+            self.fresh(tag)?;
+            Ok(evidence::History::published(self, tag)?.is_some())
+        }
+
         pub(crate) fn for_worker(slot: &mut Option<Self>, deadline: Instant) -> Result<&mut Self> {
             let reader = Self::for_wave(slot, deadline)?;
             reader.http.preserve_resets();

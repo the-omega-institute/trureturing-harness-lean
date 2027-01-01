@@ -7,8 +7,45 @@ use crate::policy::{complete_membership, Member};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+// The supervisor supplies this path and owns it through the callback's last
+// reader. Its name alone grants no writer or installation authority. Keep
+// host/tools depth so relative imports and shared Lake output resolve to host.
+pub(crate) fn workspace(host: &Path) -> io::Result<PathBuf> {
+    let Some(raw) = std::env::var_os("TRURETURING_REPORT_WORKSPACE") else {
+        return Ok(host.join("tools/lean-inspector-reg"));
+    };
+    let workspace = PathBuf::from(raw);
+    let invalid = || io::Error::other("expected a physical private report workspace");
+    let parent = workspace.parent().ok_or_else(invalid)?;
+    let absolute = workspace.is_absolute();
+    let named = workspace.file_name() == Some(std::ffi::OsStr::new("lean-inspector-reg"));
+    let located = parent.parent() == Some(host);
+    let private = parent
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(".lean-build-"));
+    let directories = absolute
+        && named
+        && located
+        && private
+        && parent.symlink_metadata()?.is_dir()
+        && workspace.symlink_metadata()?.is_dir();
+    let physical =
+        directories && parent.canonicalize()? == parent && workspace.canonicalize()? == workspace;
+    if !crate::policy::private_report_workspace(
+        absolute,
+        named,
+        located,
+        private,
+        directories,
+        physical,
+    ) {
+        return Err(invalid());
+    }
+    Ok(workspace)
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

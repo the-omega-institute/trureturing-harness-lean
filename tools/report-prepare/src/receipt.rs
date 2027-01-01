@@ -213,7 +213,7 @@ impl Reader {
         let mut reader = Self::spawn(
             workspace
                 .current_dir(root)
-                .arg(root.join("tools/lean-inspector-reg").canonicalize()?)
+                .arg(crate::scope::workspace(root)?.canonicalize()?)
                 .arg(sysroot)
                 .env(loader, libraries)
                 .stdin(Stdio::piped()),

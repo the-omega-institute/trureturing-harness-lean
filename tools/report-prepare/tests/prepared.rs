@@ -13,6 +13,8 @@ use std::time::Instant;
 
 const BUILD: &str = ".lake/build/lean-inspector/producer";
 const REG: &str = "tools/lean-inspector-reg";
+const PRIVATE_REG: &str = ".lean-build-report/lean-inspector-reg";
+const NEXT_PRIVATE_REG: &str = ".lean-build-next/lean-inspector-reg";
 const MEMO: &str = "report-program-hashes.json";
 const PROGRAMS: [(&str, &str); 3] = [
     ("reportWorkspace", "ReportWorkspace"),
@@ -175,6 +177,17 @@ fn event(line: &str) {
     writeln!(log, "{line}").unwrap();
 }
 
+fn workspace(root: &Path) -> PathBuf {
+    let case = env::var("CASE").unwrap();
+    if case == "writer private next" {
+        root.join(NEXT_PRIVATE_REG)
+    } else if case.starts_with("writer private") {
+        root.join(PRIVATE_REG)
+    } else {
+        root.join(REG)
+    }
+}
+
 fn response(root: &Path, request: Value, case: &str) -> Value {
     let modern = case.starts_with("modern");
     let query = request.as_array().unwrap();
@@ -184,7 +197,7 @@ fn response(root: &Path, request: Value, case: &str) -> Value {
         "configuration-files" => {
             assert_eq!(query.len(), 1);
             event(op);
-            let dir = root.join(REG);
+            let dir = workspace(root);
             json!([
                 [dir.join("lakefile.toml"), dir.join("lake-manifest.json")],
                 dir.join(".lake/package-overrides.json")
@@ -347,7 +360,11 @@ fn shim(lean: bool) {
         println!("{}", prefix.display());
         return;
     }
-    assert_eq!(args, [root.join(REG), prefix]);
+    let selected = workspace(&root);
+    assert_eq!(args, [selected.clone(), prefix]);
+    for name in ["lakefile.toml", "lake-manifest.json"] {
+        assert!(selected.join(name).is_file());
+    }
     event("reader");
     emit(json!({"search_path":[root.join(BUILD).join("lib/lean")],
                 "executable":binary(&root,"reportInspector"), "discovery":binary(&root,"inputDiscovery")}));
@@ -360,9 +377,12 @@ fn shim(lean: bool) {
         emit(reply);
     }
     inputs();
+    for name in ["lakefile.toml", "lake-manifest.json"] {
+        assert!(selected.join(name).is_file());
+    }
     event("EOF");
     match case.as_str() {
-        "reader exit" | "writer reader exit" => process::exit(37),
+        "reader exit" | "writer reader exit" | "writer private reader exit" => process::exit(37),
         "trailing reply" => emit(json!([])),
         "transient override" => {
             fs::remove_file(root.join(REG).join(".lake/package-overrides.json")).unwrap()
@@ -383,7 +403,9 @@ fn shim(lean: bool) {
             fs::copy(&program, &next).unwrap();
             fs::rename(next, program).unwrap();
         }
-        "config changed" => write(&root.join(REG).join(".lake/package-overrides.json"), b"[]"),
+        "config changed" | "writer private changed" => {
+            write(&selected.join(".lake/package-overrides.json"), b"[]")
+        }
         _ => (),
     }
 }
@@ -471,10 +493,19 @@ fn check(root: &Path, case: &str, rehashed: Option<&[&str]>) {
         .env("FULL_BUILD", "1")
         .env(SCOPE, "old")
         .env(UTILITY, "old");
+    if case.starts_with("writer private") {
+        let selected = if case == "writer private next" {
+            NEXT_PRIVATE_REG
+        } else {
+            PRIVATE_REG
+        };
+        cmd.env("TRURETURING_REPORT_WORKSPACE", root.join(selected));
+    }
     let result = cmd.output().unwrap();
     let elapsed = start.elapsed();
     {
         let paths = root.join("build-inputs");
+        assert!(paths.is_file(), "{case}: {result:?}");
         for path in fs::read_to_string(&paths).unwrap().lines() {
             assert!(!Path::new(path).exists(), "leaked {path}");
         }
@@ -771,6 +802,14 @@ fn inputs() {
 
 fn build_tool() {
     let args: Vec<_> = env::args().skip(1).collect();
+    if env::var("CASE").unwrap() == "writer invalid workspace" {
+        event("unexpected external command");
+        process::exit(37);
+    }
+    if args.first().is_some_and(|a| a == "-d") {
+        let root = PathBuf::from(env::var_os("HOST").unwrap());
+        assert_eq!(Path::new(&args[1]), workspace(&root));
+    }
     if args.first().is_some_and(|a| a == "-d") && args[2] == "--log-level=error" {
         assert_eq!(args.last().unwrap(), "+A");
         fs::write(
@@ -795,6 +834,43 @@ fn build_tool() {
     }
 }
 
+fn reject_workspace(root: &Path, workspace: &Path) {
+    let memo = root.join(BUILD).join(MEMO);
+    let before = (memo_record(&memo), fs::read(&memo).unwrap());
+    write(&root.join("events"), b"");
+    let candidate = env::var_os("REPORT_PREPARE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-report-prepare").into());
+    let double = env::current_exe().unwrap();
+    let result = Command::new(fs::canonicalize(candidate).unwrap())
+        .current_dir(root)
+        .env_clear()
+        .env("HOST", root)
+        .env("PATH", root.join("empty"))
+        .env("LEAN", root.join("tool chain/bin/lean"))
+        .env("CASE", "writer invalid workspace")
+        .env("TRURETURING_REPORT_WORKSPACE", workspace)
+        .env("TRURETURING_COMPILER_PUBLICATION", &double)
+        .env("LAKE_BIN", &double)
+        .env("STRATALINT_LEAN_SCOPE_SELECTOR", &double)
+        .args(["compile-scope-with-writer", "--targets", "A"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2), "{workspace:?}: {result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(!result.stderr.is_empty());
+    assert_eq!(fs::read(root.join("events")).unwrap(), b"");
+    assert_eq!((memo_record(&memo), fs::read(&memo).unwrap()), before);
+}
+
+fn private_workspace(root: &Path, reg: &str) {
+    for name in ["lakefile.toml", "lake-manifest.json"] {
+        write(
+            &root.join(reg).join(name),
+            fs::read(root.join(REG).join(name)).unwrap(),
+        );
+    }
+}
+
 fn exercise_writer(root: &Path) {
     let memo = root.join(BUILD).join(MEMO);
     let old = root.join("original");
@@ -807,6 +883,40 @@ fn exercise_writer(root: &Path) {
     check(root, "writer stale", None);
     check(root, "writer reader exit", None);
     check(root, "writer recovery", Some(&[]));
+    private_workspace(root, PRIVATE_REG);
+    check(root, "writer private workspace", Some(&[]));
+    check(root, "writer private reader exit", None);
+    check(root, "writer private changed", None);
+    fs::remove_file(root.join(PRIVATE_REG).join(".lake/package-overrides.json")).unwrap();
+    check(root, "writer private recovery", Some(&[]));
+    fs::remove_dir_all(root.join(".lean-build-report")).unwrap();
+    private_workspace(root, NEXT_PRIVATE_REG);
+    check(root, "writer private next", Some(&[]));
+    assert!(!fs::read_to_string(&memo).unwrap().contains(".lean-build-"));
+    reject_workspace(root, Path::new(""));
+    reject_workspace(root, Path::new(PRIVATE_REG));
+    reject_workspace(root, &root.join(".lean-build-missing/lean-inspector-reg"));
+    reject_workspace(root, &root.join(REG));
+    reject_workspace(root, &root.join(".lean-build-report/wrong-name"));
+    reject_workspace(
+        root,
+        &root.join(".lean-build-next/nested/lean-inspector-reg"),
+    );
+    reject_workspace(root, &root.parent().unwrap().join(NEXT_PRIVATE_REG));
+    write(&root.join(".lean-build-file"), b"not a directory");
+    reject_workspace(root, &root.join(".lean-build-file/lean-inspector-reg"));
+    write(
+        &root.join(".lean-build-leaf-file/lean-inspector-reg"),
+        b"not a directory",
+    );
+    reject_workspace(root, &root.join(".lean-build-leaf-file/lean-inspector-reg"));
+    let linked = root.join(".lean-build-linked");
+    std::os::unix::fs::symlink(root.join(".lean-build-next"), &linked).unwrap();
+    reject_workspace(root, &linked.join("lean-inspector-reg"));
+    fs::create_dir(root.join(".lean-build-leaf-link")).unwrap();
+    let linked = root.join(".lean-build-leaf-link/lean-inspector-reg");
+    std::os::unix::fs::symlink(root.join(NEXT_PRIVATE_REG), &linked).unwrap();
+    reject_workspace(root, &linked);
     // A directory at the destination forces a real failure of the final rename.
     let prior = root.join("before-rename");
     fs::rename(&memo, &prior).unwrap();

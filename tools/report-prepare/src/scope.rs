@@ -10,12 +10,20 @@ use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub(crate) struct Workspace {
+    pub reg: PathBuf,
+    pub private: bool,
+}
+
 // The supervisor supplies this path and owns it through the callback's last
 // reader. Its name alone grants no writer or installation authority. Keep
 // host/tools depth so relative imports and shared Lake output resolve to host.
-pub(crate) fn workspace(host: &Path) -> io::Result<PathBuf> {
+pub(crate) fn workspace(host: &Path) -> io::Result<Workspace> {
     let Some(raw) = std::env::var_os("TRURETURING_REPORT_WORKSPACE") else {
-        return Ok(host.join("tools/lean-inspector-reg"));
+        return Ok(Workspace {
+            reg: host.join("tools/lean-inspector-reg"),
+            private: false,
+        });
     };
     let workspace = PathBuf::from(raw);
     let invalid = || io::Error::other("expected a physical private report workspace");
@@ -44,7 +52,10 @@ pub(crate) fn workspace(host: &Path) -> io::Result<PathBuf> {
     ) {
         return Err(invalid());
     }
-    Ok(workspace)
+    Ok(Workspace {
+        reg: workspace,
+        private: true,
+    })
 }
 
 #[derive(Serialize, Deserialize)]

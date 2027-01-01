@@ -125,7 +125,7 @@ pub(crate) fn run(request: &OsStr) -> Result<i32> {
         return Err("scoped roots must be registered report modules".into());
     }
     let mut publication = tool("TRURETURING_COMPILER_PUBLICATION")?;
-    let workspace = scope::workspace(&host)?;
+    let workspace = scope::workspace(&host)?.reg;
     let mut lake = tool("LAKE_BIN")?;
     let path = Path::new(lake.get_program());
     if !path.is_file() || rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_err() {

@@ -174,7 +174,7 @@ impl Reader {
             .ok_or_else(|| "expected a child input pipe".into())
     }
 
-    fn start(root: &Path, program: &Path, inputs: &[(&str, &Path)]) -> Result<Self> {
+    fn start(root: &Path, program: &Path, reg: &Path, inputs: &[(&str, &Path)]) -> Result<Self> {
         let lean = std::env::var_os("LEAN")
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "lean".into());
@@ -213,7 +213,7 @@ impl Reader {
         let mut reader = Self::spawn(
             workspace
                 .current_dir(root)
-                .arg(crate::scope::workspace(root)?.canonicalize()?)
+                .arg(reg.canonicalize()?)
                 .arg(sysroot)
                 .env(loader, libraries)
                 .stdin(Stdio::piped()),
@@ -348,7 +348,10 @@ pub(crate) fn record(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result
     if !policy::program_matched(true, false, bootstrap["outputs"] == digest) {
         return Err("workspace reader bytes differ from their Lake trace".into());
     }
-    let reader = Reader::start(&root, &workspace, inputs)?;
+    // Revalidate the view after the build. The reader and program source
+    // checks must both use this selection until the receipt is committed.
+    let view = crate::scope::workspace(&root)?;
+    let reader = Reader::start(&root, &workspace, &view.reg, inputs)?;
     let mut session = Session {
         root,
         snapshot,
@@ -361,7 +364,7 @@ pub(crate) fn record(inputs: &[(&str, &Path)], mut snapshot: Snapshot) -> Result
         session.track(&path)?;
     }
     session.snapshot.observe(&overrides, true)?;
-    let imports = compiler::verify(&mut session, &PROGRAMS.map(|(_, module)| module))?;
+    let imports = compiler::verify(&mut session, &view, &PROGRAMS.map(|(_, module)| module))?;
     let mut records = BTreeMap::new();
     let mut verified = 0;
     for (name, module) in PROGRAMS {

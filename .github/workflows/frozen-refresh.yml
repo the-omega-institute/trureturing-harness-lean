@@ -68,6 +68,19 @@ jobs:
             cmp "$stage/$member" "$installed/$member"
             test -x "$installed/$member"
           done
+          # The Rust membership tests replace the reader to inject failures.
+          # Exercise the actual installed pair on this runner as well.
+          git init --quiet "$RUNNER_TEMP/membership"
+          cd "$RUNNER_TEMP/membership"
+          module=D5/Example.lean
+          state="Golden/Frozen/state/$module.json"
+          mkdir -p Golden/Frozen/state/D5
+          printf '{"statement_id":"sha256:%064d","declarations":[]}\n' 0 > "$state"
+          git add -- "$state"
+          "$installed/$driver" membership "$module"
+          rc=0
+          "$installed/$driver" membership D5/Absent.lean || rc=$?
+          test "$rc" -eq 1
       - name: Exercise the unpacked refresh driver
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/refresh-target

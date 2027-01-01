@@ -108,6 +108,31 @@ pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> boo
     fixed && !(preparer && pre_handoff)
 }
 
+/// Accept only the requested physical member. The filesystem supplies the
+/// executable flag and the canonical path at the time of each check.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (executable && expected@ == resolved@)))]
+pub fn installed_member(executable: bool, expected: &[u8], resolved: &[u8]) -> bool {
+    if !executable || expected.len() != resolved.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= expected.len(), resolved.len() == expected.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] expected@[j] == resolved@[j],
+        decreases expected.len() - i,
+    ))]
+    while i < expected.len() {
+        if expected[i] != resolved[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(expected@ =~= resolved@); }
+    true
+}
+
 /// Resolve both native tools before preparation. The resolver checks the
 /// physical path and executable mode under one fixed Inspector installation.
 #[cfg_attr(verus_keep_ghost, verus_spec(pair =>

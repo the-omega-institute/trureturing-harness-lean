@@ -53,18 +53,35 @@ const PUBLICATION: &str = "TRURETURING_COMPILER_PUBLICATION";
 const PREPARE: &str = "trureturing-report-prepare";
 const REPORTER: &str = "trureturing-lean-report";
 const READER: &str = "tools/lean-inspector/bin/trureturing-scoped-report";
-const BINDINGS: [&str; 4] = ["prepare pin", "prepare root", "report pin", "report root"];
+const LEDGER: &str = "trureturing-lean-deposit";
+const BINDINGS: [&str; 5] = [
+    "prepare pin",
+    "prepare root",
+    "report pin",
+    "report root",
+    "writer root",
+];
+
+fn writer(root: &Path) -> PathBuf {
+    root.join("pinned packages")
+        .join(LEDGER)
+        .join(VERSION)
+        .join(LEDGER)
+}
 
 fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
-    let (profile, tool, version) = if step < 2 {
-        ("Meta/report-prepare", PREPARE, "0.1.0-test.921")
-    } else {
-        ("Meta/frozen-membership", REPORTER, "0.1.0-alpha.19.pr.517")
+    let call = BINDINGS[step];
+    let (profile, tool, version) = match call {
+        "prepare pin" | "prepare root" => ("Meta/report-prepare", PREPARE, "0.1.0-test.921"),
+        "report pin" | "report root" => {
+            ("Meta/frozen-membership", REPORTER, "0.1.0-alpha.19.pr.517")
+        }
+        "writer root" => (PROFILE, LEDGER, VERSION),
+        _ => unreachable!(),
     };
     let profile = root.join(profile);
-    let call = BINDINGS[step];
     trace(call);
-    if step % 2 == 0 {
+    if call.ends_with(" pin") {
         assert_eq!(
             args,
             [
@@ -107,24 +124,15 @@ fn binding(root: &Path, step: usize, args: &[String], failure: &str) {
             ]
         );
         assert_eq!(env::var("MISE_ACTIVATE_AGGRESSIVE").unwrap(), "1");
-        match failure {
-            "wrong release" => println!(
-                "{}",
-                root.join("pinned packages")
-                    .join(tool)
-                    .join("other")
-                    .display()
-            ),
-            "relative install" => println!("install"),
-            "two roots" => println!("{}\n{}", root.display(), root.display()),
-            "bad encoding" => io::stdout().write_all(&[0xff]).unwrap(),
-            _ => println!(
-                "{}",
-                root.join("pinned packages")
-                    .join(tool)
-                    .join(version)
-                    .display()
-            ),
+        let package = root.join("pinned packages").join(tool);
+        match (failure, tool) {
+            ("wrong release", _) | ("wrong writer", LEDGER) => {
+                println!("{}", package.join("other").display())
+            }
+            ("relative install", _) => println!("install"),
+            ("two roots", _) => println!("{}\n{}", root.display(), root.display()),
+            ("bad encoding", _) => io::stdout().write_all(&[0xff]).unwrap(),
+            _ => println!("{}", package.join(version).display()),
         }
     }
     eprintln!("private lookup log");
@@ -278,6 +286,11 @@ fn worker_args(root: &Path, args: &[String], targets: &str) {
     }
     fs::write(dir.join("report.json.provenance.json"), targets).unwrap();
     fs::write(report, targets).unwrap();
+    if env::var("FAIL").unwrap() == "redirect writer" {
+        let ledger = writer(root);
+        fs::rename(&ledger, ledger.with_extension("saved")).unwrap();
+        symlink(root.join("bin").join(LEDGER), ledger).unwrap();
+    }
 }
 
 fn selected_cases(root: &Path) {
@@ -287,9 +300,13 @@ fn selected_cases(root: &Path) {
     let selector = inspector.join(READER);
     let publication = selector.with_file_name("trureturing-compiler-publication");
     let runtime = root.join("B54 runtime");
+    let ledger = writer(root);
     // Only the two native Inspector commands are installed. Same-name
     // programs on PATH must never satisfy a missing package member.
     for path in [
+        root.join("bin").join(LEDGER),
+        packages.join(LEDGER).join("other").join(LEDGER),
+        ledger.clone(),
         root.join("bin").join(REPORTER),
         root.join("bin").join(PREPARE),
         root.join("bin/trureturing-scoped-report"),
@@ -341,10 +358,13 @@ fn selected_cases(root: &Path) {
         ("relative install", 2),
         ("two roots", 2),
         ("bad encoding", 2),
+        ("moving writer", 4),
+        ("wrong writer", 5),
     ] {
         reject("FAIL", case, n);
     }
     for (path, n, member) in [
+        (&ledger, 5, LEDGER),
         (&preparer, 2, PREPARE),
         (&selector, 4, "bin/trureturing-scoped-report"),
         (&publication, 4, "bin/trureturing-compiler-publication"),
@@ -399,6 +419,7 @@ fn shim(tool: &str, args: &[String]) {
         );
         eprintln!("private mise diagnostic");
         match failure.as_str() {
+            "moving writer" => println!("latest"),
             "empty" => (),
             "non-UTF8" => io::stdout().write_all(&[0xff]).unwrap(),
             "blank" => println!("  \t "),
@@ -454,6 +475,7 @@ fn shim(tool: &str, args: &[String]) {
             );
             let report = fs::read_to_string("last report").unwrap();
             let spec = format!("http:trureturing-lean-deposit@{VERSION}");
+            let ledger = writer(&root);
             let mut expected = vec![
                 "-C",
                 profile.to_str().unwrap(),
@@ -463,7 +485,7 @@ fn shim(tool: &str, args: &[String]) {
                 "/usr/bin/env",
                 "-C",
                 root.to_str().unwrap(),
-                "trureturing-lean-deposit",
+                ledger.to_str().unwrap(),
                 "ledger-align",
                 "--refresh-annotations",
                 "--candidate-lean-report",
@@ -821,6 +843,7 @@ fn main() {
     if matches!(
         tool,
         PREPARE
+            | LEDGER
             | REPORTER
             | "trureturing-scoped-report"
             | "trureturing-compiler-publication"
@@ -886,6 +909,26 @@ fn main() {
         assert_eq!(fs::read(state(root, &one[0])).unwrap(), before);
     }
     write(&state(root, &one[0]), "original");
+    // Report generation succeeded, but the installed writer changed during it.
+    let mut cmd = command(root);
+    configured(&mut cmd, root);
+    cmd.env("CASE", "plain")
+        .env("SOURCES", &one[0])
+        .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs")
+        .env("FAIL", "redirect writer");
+    let mut calls = vec!["pin"];
+    calls.extend(BINDINGS);
+    calls.extend(["prepare", "report"]);
+    let rejected = invoke(root, &mut cmd, &calls, 1);
+    assert_eq!(
+        rejected.stderr,
+        format!("missing or redirected frozen executable {LEDGER}\n").as_bytes()
+    );
+    assert_eq!(fs::read(state(root, &one[0])).unwrap(), before);
+    let ledger = writer(root);
+    fs::remove_file(&ledger).unwrap();
+    fs::rename(ledger.with_extension("saved"), ledger).unwrap();
+
     // A preparer that rejects the new worker command must stop alignment,
     // even when the supervisor has left a report in the batch.
     route_batches(root, &one, true, Some((0, "report", 2)), "plain");

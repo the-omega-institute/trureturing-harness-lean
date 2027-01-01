@@ -261,6 +261,8 @@
             "--target-dir",
             ".chrono-harness/state/compiled-judge-runtime/cargo",
             "--bin",
+            "trureturing-compiled-judge-runtime",
+            "--bin",
             "package-runtime",
             "--bin",
             "trureturing-report-worker",

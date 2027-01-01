@@ -41,6 +41,47 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
+fn read_private(
+    root: &Path,
+    tools: &Path,
+    interfaces: &[(&str, PathBuf)],
+) -> Result<pins::Snapshot> {
+    pins::read_with(root, tools, |input| verify_snapshot(input, interfaces))
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn verify_snapshot(input: Vec<u8>, interfaces: &[(&str, PathBuf)]) -> Result<()> {
+    const VERIFIER: &str = "TRURETURING_REG_MANIFEST";
+    let program = interfaces
+        .iter()
+        .find(|(name, _)| *name == VERIFIER)
+        .map(|(_, path)| path.as_os_str().to_owned())
+        .or_else(|| env::var_os(VERIFIER))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "trureturing-reg-manifest".into());
+    let exe = env::current_exe()?;
+    let package = exe.parent().ok_or("missing runtime directory")?;
+    let managed = package.join("managed");
+    let mut cmd = command(program);
+    cmd.current_dir(if managed.is_dir() { &managed } else { package });
+    let output = process::run(&mut cmd, process::Check::Manifest(&input)).map_err(|e| {
+        pins::invalid(format!(
+            "cannot run the installed Reg manifest verifier: {e}"
+        ))
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&output.stderr);
+    let message = text.trim();
+    if message.starts_with("REG-MANIFEST-") {
+        Err(message.to_owned().into())
+    } else {
+        Err(pins::invalid(message))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn launch_shard(root: &Path, stage: &Path, args: &[OsString]) -> Option<u8> {
     let request = writer::shard_reader(args)?;
     Some(launch(root, stage, || writer::shard(root, request)))

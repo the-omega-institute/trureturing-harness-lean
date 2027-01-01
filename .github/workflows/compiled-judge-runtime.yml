@@ -1,10 +1,10 @@
 name: Compiled Lean judge runtime
 on:
   pull_request:
-    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'compiler-cache/Cargo.toml', 'compiler-cache/Cargo.lock', 'compiler-cache/ModuleArtifactHashes.lean', 'compiler-cache/src/**', 'compiler-cache/tests/publication.rs', 'tools/shared/scoped_install.rs', 'tools/shared/maintenance.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'compiler-cache/Cargo.toml', 'compiler-cache/Cargo.lock', 'compiler-cache/ModuleArtifactHashes.lean', 'compiler-cache/src/**', 'compiler-cache/tests/publication.rs', 'tools/shared/scoped_install.rs', 'tools/shared/maintenance.rs', 'tools/shared/unique_json.rs', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'compiler-cache/Cargo.toml', 'compiler-cache/Cargo.lock', 'compiler-cache/ModuleArtifactHashes.lean', 'compiler-cache/src/**', 'compiler-cache/tests/publication.rs', 'tools/shared/scoped_install.rs', 'tools/shared/maintenance.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/compiled-judge-runtime.yml', 'tools/compiled-judge-runtime/**', 'compiler-cache/Cargo.toml', 'compiler-cache/Cargo.lock', 'compiler-cache/ModuleArtifactHashes.lean', 'compiler-cache/src/**', 'compiler-cache/tests/publication.rs', 'tools/shared/scoped_install.rs', 'tools/shared/maintenance.rs', 'tools/shared/unique_json.rs', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:

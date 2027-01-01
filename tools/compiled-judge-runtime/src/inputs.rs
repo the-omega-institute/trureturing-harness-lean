@@ -750,13 +750,16 @@ mod native {
         format!("{:x}", Sha256::digest(bytes.as_bytes()))
     }
 
-    pub fn run() -> Result<(), Box<dyn Error>> {
-        let (producer, imports, reports, inputs): (Option<String>, Graph, Graph, Keys) =
-            serde_json::from_reader(io::stdin().lock())?;
+    pub(crate) fn fact_inputs(
+        producer: &Option<String>,
+        imports: &Graph,
+        reports: &Graph,
+        inputs: &Keys,
+    ) -> Result<(Keys, Graph), Box<dyn Error>> {
         if !reports.keys().all(|name| imports.contains_key(name)) {
             return Err("unknown report target".into());
         }
-        let graph = parents(&imports, &reports)?;
+        let graph = parents(imports, reports)?;
         let mut keys = Keys::new();
         for name in order(&graph) {
             let Some(own) = inputs
@@ -770,11 +773,18 @@ mod native {
                 .map(|parent| Some((parent.as_str(), keys.get(parent)?.as_str())))
                 .collect();
             if let Some(bindings) = bindings {
-                let digest = fact_key(&producer, name, own, bindings);
+                let digest = fact_key(producer, name, own, bindings);
                 keys.insert(name.to_owned(), digest);
             }
         }
-        serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
+        Ok((keys, graph))
+    }
+
+    pub fn run() -> Result<(), Box<dyn Error>> {
+        let (producer, imports, reports, inputs): (Option<String>, Graph, Graph, Keys) =
+            serde_json::from_reader(io::stdin().lock())?;
+        let result = fact_inputs(&producer, &imports, &reports, &inputs)?;
+        serde_json::to_writer(io::stdout().lock(), &result)?;
         Ok(())
     }
 

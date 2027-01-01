@@ -52,7 +52,8 @@ pub(crate) fn contributes(prior: usize, remaining: usize) -> bool {
 pub(crate) mod runtime {
     use super::*;
     use crate::observer_io::fingerprint;
-    use serde_json::{Map, Value, json};
+    use serde_json::json;
+    use serde_json::{Map, Value};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     pub(crate) type Rows = Map<String, Value>;
@@ -114,12 +115,29 @@ pub(crate) mod runtime {
         }
     }
     pub fn select(plan: &Value, cache: &Inventory, physical: &Physical) -> Result<Selected> {
+        select_in_order(plan, cache, physical, |_| {})
+    }
+
+    fn select_in_order(
+        plan: &Value,
+        cache: &Inventory,
+        physical: &Physical,
+        mut emit: impl FnMut(&str),
+    ) -> Result<Selected> {
         let units = units(plan)?;
         let mut remaining = BTreeMap::new();
         let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let mut queue = VecDeque::new();
+        // TopologicalSorter encounters each node immediately before its
+        // prerequisites. A later root may already have appeared as a dependency.
+        let mut seen = BTreeSet::new();
+        let mut encounter = Vec::new();
         for (key, unit) in units {
             let deps = strings(&unit["deps"])?;
+            for name in std::iter::once(key.as_str()).chain(deps.iter().copied()) {
+                if seen.insert(name) {
+                    encounter.push(name);
+                }
+            }
             let mut unique = BTreeSet::new();
             for dep in &deps {
                 if !units.contains_key(*dep) || !unique.insert(*dep) {
@@ -127,11 +145,12 @@ pub(crate) mod runtime {
                 }
                 reverse.entry(*dep).or_default().push(key);
             }
-            if deps.is_empty() {
-                queue.push_back(key.as_str());
-            }
             remaining.insert(key.as_str(), deps.len());
         }
+        let mut queue: VecDeque<_> = encounter
+            .into_iter()
+            .filter(|name| remaining[name] == 0)
+            .collect();
         let mut selected = Selected::new();
         let mut visited = 0;
         while let Some(key) = queue.pop_front() {
@@ -158,6 +177,7 @@ pub(crate) mod runtime {
                 if let Some(sha) =
                     prefer_physical(physical.select(key, &id, &members), cache.get(&id))
                 {
+                    emit(key);
                     selected.insert(key.to_owned(), (id, sha.clone()));
                 }
             }
@@ -177,7 +197,12 @@ pub(crate) mod runtime {
 
     // The report reader already observed both inventories. Do not poll again or
     // apply the compiler inventory's address checks ahead of checked_receipts.
-    fn observed_selection(plan: &Value, entries: &Rows, parts: &mut [Value]) -> Option<Selected> {
+    pub(crate) fn observed_selection(
+        plan: &Value,
+        entries: &Rows,
+        parts: &[Value],
+        emit: impl FnMut(&str),
+    ) -> Option<Selected> {
         for unit in units(plan).ok()?.values() {
             if strings(&unit["members"]).ok()?.is_empty() {
                 return None;
@@ -188,7 +213,7 @@ pub(crate) mod runtime {
             cache.insert(id.clone(), entry["sha256"].as_str()?.to_owned());
         }
         let mut physical = Physical::default();
-        for (index, part) in parts.iter_mut().enumerate() {
+        for part in parts {
             part["asset"].as_str()?;
             part["version"].as_str()?;
             let members = strings(&part["members"]).ok()?;
@@ -205,10 +230,9 @@ pub(crate) mod runtime {
                     members.iter().copied().map(str::to_owned),
                 );
             }
-            part["index"] = json!(index);
         }
         // Cycles, missing vertices and duplicate edges need graphlib's semantics.
-        select(plan, &cache, &physical).ok()
+        select_in_order(plan, &cache, &physical, emit).ok()
     }
 
     pub(crate) fn observed(units: Value, entries: Value, physical: Value) -> Result<Option<Value>> {
@@ -216,9 +240,12 @@ pub(crate) mod runtime {
         let (Some(entries), Value::Array(mut parts)) = (entries.as_object(), physical) else {
             return Ok(None);
         };
-        let Some(selected) = observed_selection(&plan, entries, &mut parts) else {
+        let Some(selected) = observed_selection(&plan, entries, &parts, |_| {}) else {
             return Ok(None);
         };
+        for (index, part) in parts.iter_mut().enumerate() {
+            part["index"] = json!(index);
+        }
         let sizes = Value::Array(
             entries
                 .iter()
@@ -331,6 +358,24 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn report_order_encounters_prerequisites_before_unrelated_roots() {
+            let plan = json!({"compiler_dag":{"units":{
+                "a":{"members":["A"],"deps":["z","b"]},
+                "b":{"members":["B"],"deps":[]},
+                "c":{"members":["C"],"deps":[]},
+                "z":{"members":["Z"],"deps":[]}
+            }}});
+            let entries = json!({"a":{"sha256":"a"},"b":{"sha256":"b"},
+                "c":{"sha256":"c"},"z":{"sha256":"z"}});
+            let mut order = Vec::new();
+            observed_selection(&plan, entries.as_object().unwrap(), &[], |key| {
+                order.push(key.to_owned())
+            })
+            .unwrap();
+            assert_eq!(order, ["z", "b", "c", "a"]);
+        }
 
         #[test]
         fn observed_complete_cover_binds_the_child_before_cache_fallback() {

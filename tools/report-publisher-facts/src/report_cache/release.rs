@@ -43,6 +43,27 @@ fn limit(size: u64, header: bool) -> Option<u64> {
     }
 }
 
+// The first tar member is the only input to compiler checkpoint discovery.
+// Bound compressed reads independently of the decoder's manifest limit.
+#[cfg_attr(verus_keep_ghost, verus_spec(end => ensures
+    end.is_some() <==> start < size && start < 134217728 && width > 0,
+    end.is_some() ==> start < end.unwrap() <= size && end.unwrap() <= 134217728
+        && end.unwrap() <= start as int + width as int,
+    end.is_some() ==> end.unwrap() == size || end.unwrap() == 134217728
+        || end.unwrap() == start as int + width as int,
+))]
+fn range_end(start: u64, width: u64, size: u64) -> Option<u64> {
+    let cap = if size < 134217728 { size } else { 134217728 };
+    if start >= cap || width == 0 {
+        return None;
+    }
+    Some(if width < cap - start {
+        start + width
+    } else {
+        cap
+    })
+}
+
 #[cfg(not(verus_keep_ghost))]
 use super::transport::{write_verified, Failure, Result};
 #[cfg(not(verus_keep_ghost))]
@@ -82,6 +103,55 @@ pub(super) struct Request<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Copy)]
+enum Part {
+    Whole,
+    Header,
+    CompilerRange { start: u64, end: u64 },
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Part {
+    fn bounds(self, size: u64) -> Result<(u64, u64)> {
+        if let Self::CompilerRange { start, end } = self {
+            return Ok((start, end));
+        }
+        limit(size, matches!(self, Self::Header))
+            .map(|end| (0, end))
+            .ok_or_else(|| Failure::invalid("invalid Release asset length"))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Ranges<F> {
+    next: F,
+    pending: std::io::Cursor<Vec<u8>>,
+    failure: Option<Failure>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<F: FnMut() -> Result<Option<Vec<u8>>>> Read for Ranges<F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.pending.read(buf)?;
+        if count > 0 || buf.is_empty() {
+            return Ok(count);
+        }
+        match (self.next)() {
+            Ok(None) => Ok(0),
+            Ok(Some(bytes)) => {
+                self.pending = std::io::Cursor::new(bytes);
+                self.pending.read(buf)
+            }
+            Err(error) => {
+                // Preserve the exact transport error across the compression layer.
+                self.failure = Some(error.clone());
+                Err(std::io::Error::other(error))
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Asset<'_> {
     pub(super) fn transfer(
         &self,
@@ -92,7 +162,7 @@ impl Asset<'_> {
     ) -> Result<()> {
         self.validate()?;
         write_verified(dest, |file| {
-            self.download(file, false, deadline, send, wait)
+            self.download(file, Part::Whole, deadline, send, wait, &mut None)
         })
     }
 
@@ -104,7 +174,75 @@ impl Asset<'_> {
     ) -> Result<[u8; 75]> {
         self.validate()?;
         let mut bytes = [0; 75];
-        self.download(&mut bytes.as_mut_slice(), true, deadline, send, wait)?;
+        self.download(
+            &mut bytes.as_mut_slice(),
+            Part::Header,
+            deadline,
+            send,
+            wait,
+            &mut None,
+        )?;
+        Ok(bytes)
+    }
+
+    pub(super) fn origin(
+        &self,
+        deadline: Instant,
+        mut send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<serde_json::Value> {
+        self.validate()?;
+        let mut start = 0;
+        let mut width = 32 * 1024;
+        let mut signed = None;
+        let mut input = Ranges {
+            next: || {
+                let Some(end) = range_end(start, width, self.size) else {
+                    return Ok(None);
+                };
+                let mut bytes = Vec::with_capacity((end - start) as usize);
+                self.download(
+                    &mut bytes,
+                    Part::CompilerRange { start, end },
+                    deadline,
+                    &mut send,
+                    &mut wait,
+                    &mut signed,
+                )?;
+                start = end;
+                width = (width * 2).min(1024 * 1024);
+                Ok(Some(bytes))
+            },
+            pending: std::io::Cursor::default(),
+            failure: None,
+        };
+        let decoded = crate::compiler_receipts::runtime::origin(&mut input);
+        if let Some(error) = input.failure {
+            return Err(error);
+        }
+        decoded.map_err(|_| Failure::corrupt("invalid physical compiler member manifest"))
+    }
+
+    // The source-only compiler reader uses the public endpoint for both
+    // old gzip names and assembly manifests, with an authenticated fallback.
+    pub(super) fn compiler_header(
+        &self,
+        deadline: Instant,
+        send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
+        wait: impl FnMut(Duration),
+    ) -> Result<[u8; 75]> {
+        self.validate()?;
+        let end = limit(self.size, true)
+            .ok_or_else(|| Failure::invalid("invalid Release asset length"))?;
+        let mut bytes = [0; 75];
+        self.download(
+            &mut bytes.as_mut_slice(),
+            Part::CompilerRange { start: 0, end },
+            deadline,
+            send,
+            wait,
+            &mut None,
+        )?;
         Ok(bytes)
     }
 
@@ -127,14 +265,14 @@ impl Asset<'_> {
     fn download(
         &self,
         file: &mut impl Write,
-        header: bool,
+        part: Part,
         deadline: Instant,
         mut send: impl FnMut(Request<'_>) -> Result<Response<Body>>,
         mut wait: impl FnMut(Duration),
+        signed: &mut Option<String>,
     ) -> Result<()> {
         let repo = self.repo;
-        let end = limit(self.size, header)
-            .ok_or_else(|| Failure::invalid("invalid Release asset length"))?;
+        let (mut cursor, end) = part.bounds(self.size)?;
         let public = format!(
             "https://github.com/{repo}/releases/download/{}/{}",
             self.version, self.name
@@ -143,9 +281,7 @@ impl Asset<'_> {
             "https://api.github.com/repos/{repo}/releases/assets/{}",
             self.id
         );
-        let mut cursor = 0;
         let mut hash = Sha256::new();
-        let mut signed = None;
         for attempt in 0..5 {
             let mut fallback = false;
             let mut refresh = String::new();
@@ -154,10 +290,9 @@ impl Asset<'_> {
                     return Err(Failure::unavailable(DEADLINE));
                 }
                 let cdn = signed.is_some();
-                // Only a whole-file read can check the catalog digest. Bind
-                // every header request to its original asset ID, even after
-                // a retry or redirect refresh. Names can be reused.
-                let use_api = header || fallback;
+                // Report header probes require the catalog id. Compiler
+                // checkpoints use the source reader's public-first request.
+                let use_api = matches!(part, Part::Header) || fallback;
                 let endpoint = if use_api { &api } else { &public };
                 // The Report publisher refreshes every unsigned redirect
                 // request. Never rewrite the CDN's signed query.
@@ -172,7 +307,8 @@ impl Asset<'_> {
                 let reply = send(Request {
                     url: &url,
                     api: !cdn && use_api,
-                    range: (header || cursor != 0).then(|| format!("bytes={cursor}-{}", end - 1)),
+                    range: (!matches!(part, Part::Whole) || cursor != 0)
+                        .then(|| format!("bytes={cursor}-{}", end - 1)),
                     refresh: !cdn && !refresh.is_empty(),
                 });
                 let status = match &reply {
@@ -186,14 +322,16 @@ impl Asset<'_> {
                 match route(status, !cdn && !use_api, cdn, !refresh.is_empty()) {
                     Action::Body => {
                         let result =
-                            self.append(reply?, &mut cursor, &mut hash, file, deadline, header);
+                            self.append(reply?, &mut cursor, &mut hash, file, deadline, part);
                         if let Err(f) = result {
                             if f.interrupted && cursor < end {
                                 break f;
                             }
                             return Err(f);
                         }
-                        if !header && format!("{:x}", hash.finalize()) != self.sha {
+                        if matches!(part, Part::Whole)
+                            && format!("{:x}", hash.finalize()) != self.sha
+                        {
                             return Err(Failure::corrupt(
                                 "Release asset readback differs from metadata",
                             ));
@@ -204,7 +342,7 @@ impl Asset<'_> {
                     Action::Api => fallback = true,
                     Action::Redirect => {
                         let response = reply?;
-                        signed = Some(
+                        *signed = Some(
                             response
                                 .headers()
                                 .get("location")
@@ -217,7 +355,7 @@ impl Asset<'_> {
                         );
                     }
                     Action::Refresh => {
-                        signed = None;
+                        *signed = None;
                         fallback = false;
                         refresh = format!("?retry={:032x}", fastrand::u128(..));
                     }
@@ -249,11 +387,11 @@ impl Asset<'_> {
         hash: &mut Sha256,
         out: &mut impl Write,
         deadline: Instant,
-        header: bool,
+        part: Part,
     ) -> Result<()> {
-        let end = limit(self.size, header)
-            .ok_or_else(|| Failure::invalid("invalid Release asset length"))?;
-        let ranged = header || *cursor != 0;
+        let (_, end) = part.bounds(self.size)?;
+        let header = matches!(part, Part::Header);
+        let ranged = !matches!(part, Part::Whole) || *cursor != 0;
         let range = ranged.then(|| format!("bytes {}-{}/{}", *cursor, end - 1, self.size));
         let headers = reply.headers();
         let matches = match (range, headers.get("content-range")) {
@@ -279,7 +417,7 @@ impl Asset<'_> {
             .get::<super::transport::WorkerRead>()
             .is_some();
         let blocks = index_blocks(worker, header, self.name.as_bytes());
-        let check_end = worker && !header;
+        let check_end = (worker && !header) || matches!(part, Part::CompilerRange { .. });
         let mut reader = reply.into_body().into_reader();
         // Commit only complete Remote blocks. An interrupted block leaves
         // both the hash and the next Range at its starting offset.
@@ -348,7 +486,9 @@ impl Asset<'_> {
             // the digest or request cursor. Only the input is resumable.
             out.write_all(&buf[..n])
                 .map_err(|_| Failure::unavailable("Release staging write failed"))?;
-            hash.update(&buf[..n]);
+            if matches!(part, Part::Whole) {
+                hash.update(&buf[..n]);
+            }
             *cursor = next;
             if check_end && next == end {
                 return Ok(());
@@ -388,6 +528,133 @@ mod tests {
             .status(code)
             .body(Body::builder().data(data))
             .unwrap()
+    }
+
+    #[test]
+    fn compiler_manifest_is_ranged_and_stops_before_the_rest_of_the_shard() {
+        use flate2::{write::GzEncoder, Compression};
+        use serde_json::json;
+        let manifest = json!({
+            "B": {"data": "x".repeat(46000)},
+            "A": {"compiler_assembly": {"group": "G", "origins": {}}}
+        })
+        .to_string();
+        let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::none()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(manifest.len() as u64);
+        archive
+            .append_data(&mut header, "shard-members.json", manifest.as_bytes())
+            .unwrap();
+        let mut data = archive.into_inner().unwrap().finish().unwrap();
+        assert!((32768..98304).contains(&data.len()));
+        data.resize(200000, 0);
+        let sha = "a".repeat(64);
+        let a = Asset {
+            size: data.len() as u64,
+            ..asset(&sha)
+        };
+        let mut calls = 0;
+        let cdn = "https://release-assets.githubusercontent.com/manifest";
+        let found = a
+            .origin(
+                Instant::now() + Duration::from_secs(60),
+                |request| {
+                    calls += 1;
+                    assert!(!request.api);
+                    if calls == 1 {
+                        assert!(request.url.starts_with("https://github.com/"));
+                        assert_eq!(request.range.as_deref(), Some("bytes=0-32767"));
+                        return Ok(Response::builder()
+                            .status(302)
+                            .header("location", cdn)
+                            .body(Body::builder().data(""))
+                            .unwrap());
+                    }
+                    assert_eq!(request.url, cdn);
+                    let (start, end) = match calls {
+                        2 => (0, 32768),
+                        3 => (32768, 98304),
+                        _ => panic!("unnecessary range"),
+                    };
+                    assert_eq!(request.range, Some(format!("bytes={start}-{}", end - 1)));
+                    Ok(Response::builder()
+                        .status(206)
+                        .header(
+                            "content-range",
+                            format!("bytes {start}-{}/{}", end - 1, data.len()),
+                        )
+                        .body(Body::builder().data(data[start..end].to_vec()))
+                        .unwrap())
+                },
+                |_| panic!("unexpected retry"),
+            )
+            .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(
+            found,
+            json!({"members":["A","B"], "group":"G", "origins":{}})
+        );
+    }
+
+    #[test]
+    fn physical_reads_preserve_http_failure_and_reject_invalid_ranges() {
+        let sha = "b".repeat(64);
+        let a = asset(&sha);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut delays = Vec::new();
+        let failure = a
+            .origin(
+                deadline,
+                |req| {
+                    assert_eq!(req.range.as_deref(), Some("bytes=0-5"));
+                    Err(Failure::http(503))
+                },
+                |delay| delays.push(delay.as_secs()),
+            )
+            .unwrap_err();
+        assert_eq!(delays, [1, 2, 4, 8]);
+        assert_eq!(failure.status, Some(503));
+        let failure = a
+            .origin(
+                deadline,
+                |_| Ok(bytes(200, "123456")),
+                |_| panic!("unexpected retry"),
+            )
+            .unwrap_err();
+        assert_eq!(failure.to_string(), "Release asset range mismatch");
+        assert_eq!(range_end(134217727, 1024, u64::MAX), Some(134217728));
+        assert_eq!(range_end(134217728, 1024, u64::MAX), None);
+        assert_eq!(range_end(5, u64::MAX, 6), Some(6));
+    }
+
+    #[test]
+    fn legacy_compiler_headers_use_public_ranges_before_the_api() {
+        let sha = "d".repeat(64);
+        let a = Asset {
+            size: 90,
+            ..asset(&sha)
+        };
+        let mut calls = Vec::new();
+        let bytes = a
+            .compiler_header(
+                Instant::now() + Duration::from_secs(60),
+                |request| {
+                    calls.push(request.api);
+                    assert_eq!(request.range.as_deref(), Some("bytes=0-74"));
+                    if !request.api {
+                        return Err(Failure::http(404));
+                    }
+                    Ok(Response::builder()
+                        .status(206)
+                        .header("content-range", "bytes 0-74/90")
+                        .body(Body::builder().data(vec![7u8; 75]))
+                        .unwrap())
+                },
+                |_| panic!("unexpected retry"),
+            )
+            .unwrap();
+        assert_eq!(calls, [false, true]);
+        assert_eq!(bytes, [7; 75]);
     }
 
     #[test]
@@ -620,7 +887,7 @@ mod tests {
                 &mut hash,
                 &mut out,
                 Instant::now() + Duration::from_secs(10),
-                false,
+                Part::Whole,
             )
             .unwrap_err();
         assert_eq!(out.0, b"1");

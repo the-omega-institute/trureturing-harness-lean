@@ -217,7 +217,7 @@ mod native {
         env, fs,
         io::{Read, Seek},
         process::Command,
-        rc::Rc,
+        sync::Arc,
         thread,
         time::{Duration, Instant},
     };
@@ -299,7 +299,7 @@ mod native {
         })
     }
 
-    pub(crate) type Catalog = Rc<HashMap<String, Value>>;
+    pub(crate) type Catalog = Arc<HashMap<String, Value>>;
 
     pub(crate) trait Checkpoints {
         fn volumes(&self, version: &str) -> Result<Value>;
@@ -333,6 +333,14 @@ mod native {
         row: &'a Value,
         fingerprint: &str,
     ) -> Result<Option<&'a str>> {
+        checkpoint_with(row, fingerprint, |sha| remote.header(tag, name, row, sha))
+    }
+
+    fn checkpoint_with<'a>(
+        row: &'a Value,
+        fingerprint: &str,
+        read: impl FnOnce(&str) -> Result<[u8; 75]>,
+    ) -> Result<Option<&'a str>> {
         let raw = row["digest"].as_str().unwrap_or_default();
         let sha = raw.strip_prefix("sha256:").unwrap_or(raw);
         let size = row["size"].as_u64().unwrap_or_default();
@@ -347,9 +355,7 @@ mod native {
         let matches = match row["label"].as_str().filter(|l| !l.is_empty()) {
             Some(label) => label == fingerprint,
             None if size < 75 => false,
-            None => {
-                policy::report_header(&remote.header(tag, name, row, sha)?, fingerprint.as_bytes())
-            }
+            None => policy::report_header(&read(sha)?, fingerprint.as_bytes()),
         };
         Ok(matches.then_some(sha))
     }
@@ -408,22 +414,27 @@ mod native {
         legacy: Option<((u64, u64, String), Value)>,
     }
 
-    fn decode_catalog(mut page: Value, tag: &str, compiler: bool) -> Result<(Catalog, bool)> {
+    fn release_rows(mut page: Value, tag: &str, compiler: bool) -> Result<(Vec<Value>, bool)> {
         let regular = page["prerelease"] == false;
         if page["tag_name"] != tag || page["draft"] != false || (compiler && !regular) {
             return Err("unexpected module Release".into());
         }
+        let Value::Array(rows) = page["assets"].take() else {
+            return Err("missing Release assets".into());
+        };
+        Ok((rows, regular))
+    }
+
+    fn decode_catalog(page: Value, tag: &str, compiler: bool) -> Result<(Catalog, bool)> {
+        let (rows, regular) = release_rows(page, tag, compiler)?;
         let mut assets = HashMap::new();
-        for row in page["assets"]
-            .as_array_mut()
-            .ok_or("missing Release assets")?
-        {
+        for row in rows {
             let name = row["name"].as_str().ok_or("invalid Release asset")?;
-            if assets.insert(name.to_owned(), row.take()).is_some() {
+            if assets.insert(name.to_owned(), row).is_some() {
                 return Err("duplicate Release asset".into());
             }
         }
-        Ok((Rc::new(assets), regular))
+        Ok((Arc::new(assets), regular))
     }
 
     fn listing_path(units: bool, page: u64) -> String {
@@ -500,6 +511,13 @@ mod native {
 
         pub(crate) fn for_listing(deadline: Instant) -> Result<Self> {
             Self::connect(deadline, false)
+        }
+
+        pub(crate) fn for_physical(deadline: Instant) -> Result<Self> {
+            let mut reader = Self::connect(deadline, false)?;
+            reader.require_owner_repository()?;
+            reader.http.preserve_resets();
+            Ok(reader)
         }
 
         fn connect(deadline: Instant, probe_codec: bool) -> Result<Self> {
@@ -606,7 +624,7 @@ mod native {
 
         fn catalog(&mut self, tag: &str, compiler: bool) -> Result<Catalog> {
             if let Some(saved) = self.catalogs.get(tag) {
-                return Ok(Rc::clone(saved));
+                return Ok(Arc::clone(saved));
             }
             let page = self.api(&format!("releases/tags/{tag}"))?;
             self.store_catalog(page, tag, compiler)
@@ -622,7 +640,7 @@ mod native {
             // Its next miss must consult GitHub again, even in this lane.
             if regular {
                 self.absent.remove(tag);
-                self.catalogs.insert(tag.into(), Rc::clone(&assets));
+                self.catalogs.insert(tag.into(), Arc::clone(&assets));
             }
             Ok(assets)
         }
@@ -705,7 +723,7 @@ mod native {
             if !regular {
                 return Err("unexpected module Release".into());
             }
-            self.catalogs.insert(tag.into(), Rc::clone(&assets));
+            self.catalogs.insert(tag.into(), Arc::clone(&assets));
             self.release_ids.insert(tag.into(), id);
             Ok((id, assets))
         }
@@ -717,7 +735,7 @@ mod native {
             if !refresh {
                 if let (Some(id), Some(rows)) = (self.release_ids.get(tag), self.catalogs.get(tag))
                 {
-                    return Ok(Some((*id, Rc::clone(rows))));
+                    return Ok(Some((*id, Arc::clone(rows))));
                 }
                 if self.absent.contains(tag) {
                     return Ok(None);
@@ -752,7 +770,7 @@ mod native {
             if response["name"] == name && response["state"] == "uploaded" {
                 if let Some((tag, _)) = self.release_ids.iter().find(|(_, id)| **id == release) {
                     if let Some(rows) = self.catalogs.get_mut(tag) {
-                        Rc::make_mut(rows).insert(name.to_owned(), response.clone());
+                        Arc::make_mut(rows).insert(name.to_owned(), response.clone());
                     }
                 }
             }
@@ -874,6 +892,82 @@ mod native {
     }
 
     impl Reader {
+        // Physical observations use the original Release order as their
+        // index space. Refresh even a regular tag on every pass.
+        pub(crate) fn compiler_assets(&self, tag: &str) -> Result<Vec<Value>> {
+            match self.api(&format!("releases/tags/{tag}")) {
+                Ok(page) => Ok(release_rows(page, tag, false)?.0),
+                Err(e) if e.status == Some(404) => Ok(Vec::new()),
+                Err(e) => Err(e.into()),
+            }
+        }
+
+        // Share the HTTP client across concurrent reads, never the mutable
+        // catalog tables. Each worker borrows the same absolute deadline.
+        pub(in crate::report_cache) fn origin_reader(
+            &self,
+        ) -> impl Fn(&str, &Value, &str) -> std::result::Result<Value, Failure> + Sync + '_
+        {
+            let (http, repo, credential, deadline) = (
+                &self.http,
+                self.repo.as_str(),
+                self.credential.as_str(),
+                self.deadline,
+            );
+            move |version, row, sha| {
+                let asset = Asset {
+                    repo,
+                    id: row["id"].as_u64().unwrap_or_default(),
+                    version,
+                    name: row["name"].as_str().unwrap_or_default(),
+                    size: row["size"].as_u64().unwrap_or_default(),
+                    sha,
+                };
+                asset.origin(
+                    deadline,
+                    |request| http.asset_request(request, deadline, credential),
+                    thread::sleep,
+                )
+            }
+        }
+
+        pub(crate) fn compiler_split(&self, tag: &str, name: &str, row: &Value) -> Result<Value> {
+            let meta = wave_entry(row)?;
+            let mut file = tempfile::tempfile()?;
+            self.fetch(tag, name, meta, &file)?;
+            file.rewind()?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            unique_json::decode(&bytes)
+        }
+
+        pub(crate) fn compiler_partial<'a>(
+            &self,
+            tag: &str,
+            name: &str,
+            row: &'a Value,
+            fingerprint: &str,
+        ) -> Result<Option<&'a str>> {
+            checkpoint_with(row, fingerprint, |sha| {
+                let asset = Asset {
+                    repo: &self.repo,
+                    id: row["id"].as_u64().ok_or("missing Release asset id")?,
+                    version: tag,
+                    name,
+                    size: row["size"].as_u64().ok_or("missing Release asset size")?,
+                    sha,
+                };
+                Ok(asset.compiler_header(
+                    self.deadline,
+                    |req| {
+                        self.http
+                            .asset_request(req, self.deadline, &self.credential)
+                    },
+                    thread::sleep,
+                )?)
+            })
+        }
+
         fn verified_read(&self) -> Result<()> {
             if !super::verified_in_budget(self.http.worker_reads(), Instant::now() >= self.deadline)
             {
@@ -1442,7 +1536,7 @@ mod native {
                 };
                 Ok(page
                     .as_ref()
-                    .map(|row| Rc::new(HashMap::from([("B-report".to_owned(), row.clone())]))))
+                    .map(|row| Arc::new(HashMap::from([("B-report".to_owned(), row.clone())]))))
             }
 
             fn header(&self, _: &str, name: &str, row: &Value, _: &str) -> Result<[u8; 75]> {

@@ -26,12 +26,22 @@ mod child_group;
 mod compiler_install;
 #[path = "../../../compiler-cache/src/compiler_paths.rs"]
 mod compiler_paths;
+// The compiler also consumes these modules for its own submission and restore commands.
+#[allow(dead_code, unused_imports)]
+#[path = "../../../compiler-cache/src/compiler_receipts.rs"]
+mod compiler_receipts;
 mod compiler_session;
 #[allow(dead_code)]
 #[path = "../../../compiler-cache/src/compiler_transport.rs"]
 mod compiler_transport;
 #[path = "../../compiled-judge-runtime/src/composition.rs"]
 mod composition;
+mod coordinator;
+mod coordinator_inputs;
+#[cfg(any(test, verus_keep_ghost))]
+mod coordinator_inputs_tests;
+mod coordinator_io;
+mod coordinator_wave;
 mod deployment;
 mod discovery;
 mod dispatch;
@@ -62,10 +72,14 @@ mod observation;
 mod observer_io;
 mod owner_layout;
 mod paired;
+#[allow(dead_code)]
+#[path = "../../../compiler-cache/src/receipt_selection.rs"]
+mod receipt_selection;
 mod report_submit;
 mod session_control;
 mod session_reader;
 mod stage;
+mod supervisor;
 // The compiler also uses the subprocess helpers in this shared budget module.
 #[allow(dead_code)]
 #[path = "../../../compiler-cache/src/operation_budget.rs"]
@@ -168,6 +182,7 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::restore_units),
         ),
         (b"report-restore-base", Entry::Run(final_report::run)),
+        (b"report-coordinate", Entry::Run(coordinator::run)),
         (b"report-final-operand", Entry::Run(final_operand::run)),
         (b"report-final-lane", Entry::Run(final_report::publish)),
         (b"report-save-units", Entry::Run(report_cache::save_units)),

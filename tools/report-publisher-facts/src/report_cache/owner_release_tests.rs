@@ -128,7 +128,7 @@ impl Store {
 
     fn insert(&mut self, name: impl Into<String>, row: Value) {
         let mut release = self.release.borrow_mut();
-        Rc::make_mut(release.rows.as_mut().unwrap()).insert(name.into(), row);
+        Catalog::make_mut(release.rows.as_mut().unwrap()).insert(name.into(), row);
     }
 
     fn other_assets(&mut self, count: usize) {
@@ -248,7 +248,7 @@ impl Releases for Store {
         self.calls.borrow_mut().push(Create);
         let rows = Catalog::default();
         let mut release = self.release.borrow_mut();
-        assert!(release.rows.replace(Rc::clone(&rows)).is_none());
+        assert!(release.rows.replace(Catalog::clone(&rows)).is_none());
         release.source_ref = Some(if self.rebind_on_create {
             OTHER_SOURCE
         } else {
@@ -349,7 +349,7 @@ impl OwnerStore for Store {
     fn remove_empty_owner(&self, id: u64) -> Result<()> {
         self.calls.borrow_mut().push(Remove(id));
         let mut release = self.release.borrow_mut();
-        let rows = Rc::make_mut(release.rows.as_mut().unwrap());
+        let rows = Catalog::make_mut(release.rows.as_mut().unwrap());
         assert_eq!(rows.remove(NAME), Some(starter(NAME, id, 0)));
         Ok(())
     }

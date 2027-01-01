@@ -90,18 +90,18 @@ fn origin<T>(compiler: T, cache: Option<T>, sha: Option<T>, bytes: Option<T>) ->
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) type Row = (String, Vec<Member>, serde_json::Value);
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn project(
+    bound: bool,
+    mathlib: &str,
+    mut rows: Vec<Row>,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
     use crate::inputs;
     use serde_json::{json, Value};
     use std::collections::BTreeSet;
-    use std::io::{self, Read, Write};
 
-    type Row = (String, Vec<Member>, Value);
-    type Request = (bool, String, Vec<Row>);
-    let mut input = Vec::new();
-    io::stdin().lock().read_to_end(&mut input)?;
-    let (bound, mathlib, mut rows): Request = serde_json::from_slice(&input)?;
-    drop(input);
     let mut seen = BTreeSet::new();
     let mut output = Vec::with_capacity(rows.len());
     for (key, plan, receipt) in &mut rows {
@@ -149,7 +149,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             let row = inputs::unit_row(Value::Array(vec![
                 compiler.clone(),
                 json!(receipt),
-                Value::String(mathlib.clone()),
+                Value::String(mathlib.to_owned()),
                 members,
                 selected,
             ]))?;
@@ -162,6 +162,17 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             output.push(Value::Array(vec![compiler, members, selected]));
         }
     }
+    Ok(output)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{self, Read, Write};
+    let mut input = Vec::new();
+    io::stdin().lock().read_to_end(&mut input)?;
+    let (bound, mathlib, rows): (bool, String, Vec<Row>) = serde_json::from_slice(&input)?;
+    drop(input);
+    let output = project(bound, &mathlib, rows)?;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     serde_json::to_writer(&mut stdout, &output)?;
     Ok(stdout.flush()?)

@@ -102,7 +102,7 @@ fn reads(rows: &[Sources]) -> Reads {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{project, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -135,7 +135,7 @@ mod native {
             .ok_or_else(|| "invalid Report unit ID".into())
     }
 
-    fn project(input: &Value) -> Result<Value> {
+    pub(crate) fn project(input: &Value) -> Result<Value> {
         let mut units = Rows::new();
         let mut receipts = Vec::new();
         let mut cached_modules = Names::new();

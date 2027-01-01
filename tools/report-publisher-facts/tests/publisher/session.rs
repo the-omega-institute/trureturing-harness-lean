@@ -261,7 +261,16 @@ pub(super) fn block_request(dir: &Path) -> ! {
     std::process::exit(1);
 }
 
-pub(super) fn cancel_request(mut child: Child, dir: &Path, signal: Signal) -> Output {
+pub(super) fn cancel_request(child: Child, dir: &Path, signal: Signal) -> Output {
+    cancel_with_status(child, dir, signal, None)
+}
+
+pub(super) fn cancel_with_status(
+    mut child: Child,
+    dir: &Path,
+    signal: Signal,
+    exit: Option<i32>,
+) -> Output {
     let ready = dir.join("pid");
     {
         let guard = ReapPublisher(&mut child);
@@ -283,7 +292,11 @@ pub(super) fn cancel_request(mut child: Child, dir: &Path, signal: Signal) -> Ou
         let status = wait_for("publisher did not stop during request", || {
             publisher.try_wait().unwrap()
         });
-        assert_eq!(status.signal(), Some(signal.as_raw()), "{status:?}");
+        if let Some(code) = exit {
+            assert_eq!(status.code(), Some(code), "{status:?}");
+        } else {
+            assert_eq!(status.signal(), Some(signal.as_raw()), "{status:?}");
+        }
         assert_eq!(test_kill_process(request), Err(Errno::SRCH));
     }
     fs::remove_file(ready).unwrap();

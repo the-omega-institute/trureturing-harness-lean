@@ -822,6 +822,7 @@ dependencies = [
 name = "trureturing-report-publisher-facts"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "base64",
  "fastrand",
  "flate2",
  "fluent-uri",

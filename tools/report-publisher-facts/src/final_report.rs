@@ -2249,7 +2249,11 @@ mod native {
                 self.calls.push(format!("fresh {version}"));
                 self.checkpoints
                     .get(version)
-                    .map(|page| Ok(std::rc::Rc::new(serde_json::from_value(page.clone())?)))
+                    .map(|page| {
+                        Ok(crate::report_cache::base::Catalog::new(
+                            serde_json::from_value(page.clone())?,
+                        ))
+                    })
                     .transpose()
             }
 

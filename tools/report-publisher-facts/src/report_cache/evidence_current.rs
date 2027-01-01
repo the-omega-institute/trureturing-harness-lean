@@ -225,7 +225,7 @@ mod native {
     mod tests {
         use super::*;
         use crate::report_cache::base::Catalog;
-        use std::{cell::RefCell, rc::Rc};
+        use std::{cell::RefCell, sync::Arc};
 
         #[derive(Default)]
         struct Remote {
@@ -302,7 +302,7 @@ mod native {
                 parts: vec![version.clone()],
                 catalogs: BTreeMap::from([(
                     version.clone(),
-                    Rc::new(
+                    Arc::new(
                         [
                             (old_asset, asset(Some(abc), &digest)),
                             (replaced_asset, asset(Some(cd), &digest)),
@@ -363,7 +363,7 @@ mod native {
             let digest = "a".repeat(64);
             let different = "b".repeat(64);
             let catalog = |rows: &[(&str, Option<&str>, &str)]| {
-                Rc::new(
+                Arc::new(
                     rows.iter()
                         .map(|&(name, fp, digest)| (name.to_owned(), asset(fp, digest)))
                         .collect(),

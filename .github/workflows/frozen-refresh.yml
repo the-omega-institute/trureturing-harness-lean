@@ -14,27 +14,65 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
+            reader_sha256: 15c50d1d912e043320673d14f589cce87e12239b2c9768067817a262f424b92c
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
+            reader_sha256: def49af4cd65d88674b566de19fc32c5a6335a91724adf0ff894089fff97c338
           - runner: macos-15
             platform: macos-aarch64
+            reader_sha256: cbcf056b177323b8b1b260b85c632acf18a8b2ed0be62db7b8d6994b6d53dd8b
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build and exercise the binary
+      - name: Build the refresh driver
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/refresh-target
-          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
           cargo +1.95.0 fmt --manifest-path tools/frozen-refresh/Cargo.toml --check
           cargo +1.95.0 build --locked --release --manifest-path tools/frozen-refresh/Cargo.toml
-          binary="$RUNNER_TEMP/trureturing-frozen-refresh-$PLATFORM"
-          cp "$CARGO_TARGET_DIR/release/trureturing-frozen-refresh" "$binary"
-          FROZEN_REFRESH_BINARY="$binary" cargo +1.95.0 test --locked --release --manifest-path tools/frozen-refresh/Cargo.toml --bin trureturing-frozen-refresh --test measurement --test membership --test refresh --test supervisor
+      - name: Package the driver with its pinned membership reader
+        shell: sh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          READER_SHA256: ${{ matrix.reader_sha256 }}
+        run: |
+          set -eu
+          driver=trureturing-frozen-refresh
+          reader=libexec/trureturing-lean-deposit
+          archive="$RUNNER_TEMP/$driver-$PLATFORM.tar"
+          stage="$RUNNER_TEMP/frozen-package"
+          installed="$RUNNER_TEMP/installed"
+          mkdir -p "$stage/libexec" "$installed"
+          install -m 755 "$RUNNER_TEMP/refresh-target/release/$driver" "$stage/$driver"
+          curl --fail --location --retry 3 --output "$stage/$reader" \
+            "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/deposit-v0.1.0-alpha.40.pr.521/trureturing-lean-deposit-$PLATFORM"
+          printf '%s  %s\n' "$READER_SHA256" "$stage/$reader" | shasum -a 256 -c -
+          chmod 755 "$stage/$reader"
+          TZ=UTC touch -t 197001010000 "$stage/$driver" "$stage/$reader"
+          # Normalize archive metadata with the runner's native tar.
+          if [ "$RUNNER_OS" = macOS ]; then
+            set -- --uid 0 --gid 0 --uname root --gname root
+          else
+            set -- --owner=0 --group=0 --numeric-owner
+          fi
+          COPYFILE_DISABLE=1 tar -cf "$archive" --format=ustar "$@" -C "$stage" "$driver" "$reader"
+          gzip -n "$archive"
+          tar -tzf "$archive.gz" > "$RUNNER_TEMP/members"
+          printf '%s\n' "$driver" "$reader" | cmp - "$RUNNER_TEMP/members"
+          tar -xzf "$archive.gz" -C "$installed"
+          for member in "$driver" "$reader"; do
+            cmp "$stage/$member" "$installed/$member"
+            test -x "$installed/$member"
+          done
+      - name: Exercise the unpacked refresh driver
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/refresh-target
+          FROZEN_REFRESH_BINARY: ${{ runner.temp }}/installed/trureturing-frozen-refresh
+        run: cargo +1.95.0 test --locked --release --manifest-path tools/frozen-refresh/Cargo.toml --bin trureturing-frozen-refresh --test measurement --test membership --test refresh --test supervisor
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         if: matrix.platform != 'linux-aarch64'
         with:
@@ -52,6 +90,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: trureturing-frozen-refresh-${{ matrix.platform }}
-          path: ${{ runner.temp }}/trureturing-frozen-refresh-${{ matrix.platform }}
+          path: ${{ runner.temp }}/trureturing-frozen-refresh-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
           retention-days: 3

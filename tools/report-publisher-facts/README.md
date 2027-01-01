@@ -48,6 +48,12 @@ The protected owner selects [the publisher profile](https://github.com/the-omega
 
 ## Final worker and base Releases
 
+For `INPUT_OPERATION=finalize-lane`, invoke `report-final-operand` on the protected publisher with `TRURETURING_REPORT_WORKER_RUNTIME` set to the absolute path from the source profile. The command reads the installation beside that executable. The profile pins the archive checksum. The selector checks the installed programs against the recorded hashes. The original single launcher uses [the three issued binaries](https://github.com/the-omega-institute/trureturing-harness-lean/releases/tag/compiled-judge-runtime-v0.1.0-beta.3.pr.226.report-worker.1).
+
+* For `native`, pass the protected publisher as the worker's operand. The publisher must also advertise `report-final-lane`.
+* For `script`, pass the protected `report_progress.py` to the historical worker.
+* Stop on failure or an unknown response. Keep the original `cache-final-lane --plan FILE --lane NUMBER` arguments and run the worker once. A controller predating selection keeps its script entry.
+
 Run `report-restore-base` from the checkout with `INPUT_OPERATION=finalize-lane`. The [final worker](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1194) owns checkout verification, the installation guard and publication.
 
 Send one JSON object per line and wait for each reply. Choose one format for the lifetime of the process. The Local format uses `modules` to map checkout names to `[checkoutKey, sourcePath, utilityOrNull]`. A failure exits nonzero and can leave earlier shards installed, including a successful prefix of the failed request.

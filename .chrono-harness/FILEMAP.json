@@ -13869,6 +13869,10 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/report_cache/base.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/reuse_restore.rs"
         }
       ],
       "verification": {
@@ -15267,6 +15271,18 @@
         {
           "kind": "runtime-input",
           "to": "file:tools/report-publisher-facts/src/worker_install.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/transport.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/reuse_restore.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/unit_install.rs"
         }
       ],
       "verification": {

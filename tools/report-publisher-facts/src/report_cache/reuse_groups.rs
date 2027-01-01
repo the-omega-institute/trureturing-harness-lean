@@ -20,7 +20,9 @@ mod native {
         final_group::{self, Archive, Destination, Releases},
         inheritance, inherited_read,
         reuse::{Lane, Names, Recovery, Result},
-        reuse_units, unit_packing,
+        reuse_units,
+        transport::Failure,
+        unit_packing,
     };
     use crate::{
         report_shard::InstallMask,
@@ -53,6 +55,22 @@ mod native {
             }
         }
         Ok(groups)
+    }
+
+    // The former report-inherit process turned malformed response bodies
+    // into a nonzero exit. Stop the entire write pass and allow source setup.
+    // An interrupted worker must still terminate without a completion line.
+    fn inherited(copy: Result<bool>) -> Result<bool> {
+        copy.map_err(|error| {
+            if error
+                .downcast_ref::<Failure>()
+                .is_some_and(|failure| failure.catalog_framing)
+            {
+                format!("report-inherit: {error}").into()
+            } else {
+                error
+            }
+        })
     }
 
     fn pack(
@@ -238,14 +256,14 @@ mod native {
                         .ok_or("missing promoted Report version")?;
                     let dir = tempfile::tempdir()?;
                     let path = dir.path().join("report.tar.gz");
-                    if inherited_read::copy(
+                    if inherited(inherited_read::copy(
                         Reader::for_worker(&mut reader, deadline)?,
                         &mut checked,
                         tag,
                         &name,
                         row,
                         &path,
-                    )? {
+                    ))? {
                         if save(
                             lane,
                             reports,
@@ -305,6 +323,22 @@ mod native {
                 plan: json!({"version":format!("lean-modules-{SOURCE}-report"),"shards":{
                     "A":{"key":KEY,"asset":KEY,"artifact_kind":"report","members":["A"]},
                     "BC":{"members":["B","C"]},"empty":{"members":[]},"prior":{"members":["D"]}}}),
+            }
+        }
+
+        #[test]
+        fn inherited_framing_failure_stops_writes_without_masking_interrupts() {
+            use crate::report_cache::{reuse_restore::fatal, unit_install::Cancelled};
+            let mut broken = Failure::invalid("invalid catalog");
+            broken.catalog_framing = true;
+            assert!(fatal(&broken));
+            let error = inherited(Err(broken.into())).unwrap_err();
+            assert!(!fatal(&*error));
+            for error in [
+                Box::new(Cancelled) as Box<dyn std::error::Error>,
+                std::io::Error::from(std::io::ErrorKind::Interrupted).into(),
+            ] {
+                assert!(fatal(&*inherited(Err(error)).unwrap_err()));
             }
         }
 

@@ -97,10 +97,17 @@ fn resolve<E>(hit: bool, release: impl FnOnce() -> Result<(), E>) -> Result<(), 
 // Release and tag reads consume HTTP bodies. Protected tips and rolling
 // markers retain the recoverable command-line metadata contract.
 #[cfg_attr(verus_keep_ghost, verus_spec(framed => ensures
-    framed == (worker && (release || tag || (compiler && volumes))),
+    framed == (worker && (release || tag || ((compiler || reuse) && volumes))),
 ))]
-fn worker_catalog(worker: bool, release: bool, tag: bool, compiler: bool, volumes: bool) -> bool {
-    worker && (release || tag || (compiler && volumes))
+fn worker_catalog(
+    worker: bool,
+    release: bool,
+    tag: bool,
+    compiler: bool,
+    reuse: bool,
+    volumes: bool,
+) -> bool {
+    worker && (release || tag || ((compiler || reuse) && volumes))
 }
 
 // Both cache extraction and Release verification consume the worker budget.
@@ -412,6 +419,7 @@ mod native {
         release_ids: HashMap<String, u64>,
         absent: HashSet<String>,
         refused_parts: HashSet<String>,
+        reuse: bool,
         checked_layout: Option<u64>,
         legacy: Option<((u64, u64, String), Value)>,
     }
@@ -601,22 +609,34 @@ mod native {
                 release_ids: HashMap::new(),
                 absent: HashSet::new(),
                 refused_parts: HashSet::new(),
+                reuse: false,
                 checked_layout: None,
                 legacy: None,
             }
         }
 
         #[cfg(test)]
-        pub(in crate::report_cache) fn test_physical(http: Http) -> Self {
-            let mut reader = Self::with_http(
+        pub(in crate::report_cache) fn test_worker(http: Http) -> Self {
+            Self::with_http(
                 http,
                 REPORT_RELEASE_REPO.to_owned(),
                 "Bearer offline-fixture".to_owned(),
                 Instant::now() + Duration::from_secs(300),
                 None,
-            );
+            )
+        }
+
+        #[cfg(test)]
+        pub(in crate::report_cache) fn test_physical(http: Http) -> Self {
+            let mut reader = Self::test_worker(http);
             reader.compiler = Some(CompilerTransport::default());
             reader
+        }
+
+        // The protected reuse worker retrieves the current volume list as a
+        // single HTTP document. Other readers retain their own metadata policy.
+        pub(in crate::report_cache) fn reuse_catalogs(&mut self) {
+            self.reuse = true;
         }
 
         #[cfg(test)]
@@ -632,6 +652,7 @@ mod native {
                 release,
                 path.starts_with("git/ref/tags/"),
                 self.compiler.is_some(),
+                self.reuse,
                 path.starts_with("git/matching-refs/tags/"),
             ) {
                 Endpoint::WorkerCatalog

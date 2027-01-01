@@ -270,6 +270,7 @@ mod native {
         let compiler_deadline = Instant::now() + budget;
         let mut r = None;
         let reports = Reader::for_worker(&mut r, report_deadline)?;
+        reports.reuse_catalogs();
         let assigned = reuse_inputs::checked(
             &root,
             execution,

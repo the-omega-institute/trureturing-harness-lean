@@ -788,15 +788,21 @@ mod native {
         Ok(())
     }
 
+    pub fn assigned() -> Result<(), Box<dyn Error>> {
+        let (producer, writes, inputs, assigned) = serde_json::from_reader(io::stdin().lock())?;
+        let result = assigned_facts(producer, writes, inputs, assigned)?;
+        serde_json::to_writer(io::stdout().lock(), &result)?;
+        Ok(())
+    }
+
     // A worker owns only some reports. Parents on another lane have no local
     // inputs, but every use of a given parent must agree on its protected key.
-    pub fn assigned() -> Result<(), Box<dyn Error>> {
-        let (producer, writes, inputs, assigned): (
-            Option<String>,
-            Keys,
-            Keys,
-            BTreeMap<String, Keys>,
-        ) = serde_json::from_reader(io::stdin().lock())?;
+    pub(crate) fn assigned_facts(
+        producer: Option<String>,
+        writes: Keys,
+        inputs: Keys,
+        assigned: BTreeMap<String, Keys>,
+    ) -> Result<(Keys, Graph), Box<dyn Error>> {
         if !writes.keys().eq(inputs.keys()) || !writes.keys().eq(assigned.keys()) {
             return Err("incomplete report assignment".into());
         }
@@ -824,7 +830,6 @@ mod native {
             }
             graph.insert(name, deps.into_keys().collect());
         }
-        serde_json::to_writer(io::stdout().lock(), &(keys, graph))?;
-        Ok(())
+        Ok((keys, graph))
     }
 }

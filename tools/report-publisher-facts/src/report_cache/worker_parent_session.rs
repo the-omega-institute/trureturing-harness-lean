@@ -41,7 +41,7 @@ fn bound(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::run;
+pub(crate) use native::{parent, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -114,6 +114,13 @@ mod native {
         Ok(())
     }
 
+    pub(crate) fn parent() -> Result<(u64, u64)> {
+        Ok((
+            env::var("PARENT_RUN")?.parse::<NonZeroU64>()?.get(),
+            env::var("PARENT_ATTEMPT")?.parse::<NonZeroU64>()?.get(),
+        ))
+    }
+
     pub(crate) fn run() -> Result<()> {
         let get = |name: &str| env::var(name).unwrap_or_default();
         let role = get("INPUT_OPERATION");
@@ -125,10 +132,7 @@ mod native {
         if !inherit::worker(allowed, role.as_bytes()) {
             return Err("Report parent reads require a protected publish or reuse worker".into());
         }
-        let parent = (
-            env::var("PARENT_RUN")?.parse::<NonZeroU64>()?.get(),
-            env::var("PARENT_ATTEMPT")?.parse::<NonZeroU64>()?.get(),
-        );
+        let parent = parent()?;
         let timeout = env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS");
         let seconds =
             operation_budget::operation_timeout(timeout.as_ref().map(|s| s.as_encoded_bytes()))

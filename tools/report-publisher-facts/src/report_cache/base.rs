@@ -1269,19 +1269,13 @@ mod native {
         }
     }
 
-    impl evidence::Checkpoints for Reader {
-        fn layout(&mut self, version: &str) -> Result<Option<Value>> {
+    impl Reader {
+        fn read_layout(
+            &mut self,
+            version: &str,
+            catalog: Option<Catalog>,
+        ) -> Result<Option<Value>> {
             const LAYOUT: &str = "report-progress-v1.json";
-            version_source(version, true, false)?;
-            let now = crate::poll::monotonic_ns()?;
-            let refresh = super::super::owner_release::needs_refresh(self.checked_layout, now);
-            let catalog = if refresh {
-                let catalog = self.fresh(version)?;
-                self.checked_layout = Some(now);
-                catalog
-            } else {
-                self.wave_catalog(version)?
-            };
             let row = catalog.as_ref().and_then(|assets| assets.get(LAYOUT));
             let Some(row) = row.filter(|r| !(r["state"] == "starter" && r["size"] == 0)) else {
                 self.legacy = None;
@@ -1302,6 +1296,30 @@ mod native {
             let layout = evidence::layout(&data)?;
             self.legacy = Some((address, layout.clone()));
             Ok(Some(layout))
+        }
+    }
+
+    impl evidence::Checkpoints for Reader {
+        fn layout(&mut self, version: &str) -> Result<Option<Value>> {
+            version_source(version, true, false)?;
+            let now = crate::poll::monotonic_ns()?;
+            let refresh = super::super::owner_release::needs_refresh(self.checked_layout, now);
+            let catalog = if refresh {
+                let catalog = self.fresh(version)?;
+                self.checked_layout = Some(now);
+                catalog
+            } else {
+                self.wave_catalog(version)?
+            };
+            self.read_layout(version, catalog)
+        }
+
+        fn assigned_layout(&mut self, version: &str) -> Result<Option<Value>> {
+            // The worker already observed this catalog when binding its owner
+            // or checking the current physical shards. Only waves poll again.
+            version_source(version, true, false)?;
+            let catalog = self.wave_catalog(version)?;
+            self.read_layout(version, catalog)
         }
         fn check_tag(&mut self, tag: &str, source: &str) -> Result<()> {
             if version_source(tag, true, true)? != source {

@@ -37,6 +37,9 @@ mod report_source;
 mod report_trace;
 mod runtime;
 use runtime::byte_match;
+#[cfg(verus_keep_ghost)]
+#[path = "../../shared/gzip.rs"]
+mod gzip;
 #[path = "../../shared/scoped_install.rs"]
 mod scoped_install;
 #[path = "../../shared/unique_json.rs"]

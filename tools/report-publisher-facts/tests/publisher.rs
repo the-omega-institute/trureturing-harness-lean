@@ -699,7 +699,7 @@ mod cases {
             (
                 "reuse",
                 format!("report-unit-row report-unit-writes {facts} report-worker-owner \
-                         report-verify-worker report-inherit report-worker-baseline report-worker-parent report-assigned-facts report-compose-facts"),
+                         report-verify-worker report-inherit report-worker-baseline report-worker-parent report-assigned-facts report-compose-facts report-reuse"),
                 "",
                 ([false, false], [true, true]),
                 false,

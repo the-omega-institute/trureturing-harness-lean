@@ -95,6 +95,39 @@ fn expect(command: &mut Command, reply: Option<&[u8]>) {
     }
 }
 
+fn reuse(install: &Path, worker: &Path, temp: &Path) {
+    let output = temp.join("outputs");
+    fs::write(&output, b"earlier=1\n").unwrap();
+    let plans = temp.join("report-progress");
+    fs::create_dir(&plans).unwrap();
+    let plan = plans.join("report-plan.json");
+    fs::write(&plan, b"{}").unwrap();
+    let run = || {
+        let mut cmd = Command::new(install.join(NAME));
+        cmd.env_clear().current_dir(temp).arg("report-reuse")
+           .env("GITHUB_REPOSITORY","the-omega-institute/trureturing")
+           .env("GITHUB_WORKFLOW_REF","the-omega-institute/trureturing/.github/workflows/report-release-publish.yml@refs/heads/dev")
+           .env("GITHUB_EVENT_NAME","workflow_dispatch").env("GITHUB_REF","refs/heads/dev")
+           .env("GITHUB_REF_PROTECTED","true").env("STRATALINT_CACHE_WRITES","true")
+           .env("GITHUB_RUN_ID","123").env("GITHUB_RUN_ATTEMPT","1")
+           .env("RUNNER_TEMP",temp).env("GITHUB_WORKSPACE",temp)
+           .env("SOURCE","a".repeat(40)).env("GITHUB_OUTPUT",&output)
+           .env("INPUT_OPERATION","reuse").env(RUNTIME,worker)
+           .stdin(Stdio::null());
+        cmd
+    };
+    expect(run().env_remove("GITHUB_RUN_ID"), None);
+    expect(run().env_remove("GITHUB_RUN_ATTEMPT"), None);
+    expect(run().env("INPUT_OPERATION", "publish"), None);
+    expect(run().env("GITHUB_REF_PROTECTED", "false"), None);
+    expect(run().env_remove(RUNTIME), None);
+    assert_eq!(fs::read(&output).unwrap(), b"earlier=1\n");
+    expect(&mut run(), Some(b""));
+    fs::write(&plan, b"{\"reuse\":{}}").unwrap();
+    expect(&mut run(), None);
+    assert_eq!(fs::read(output).unwrap(), b"earlier=1\ncomplete=false\n");
+}
+
 pub(super) fn check(install: &Path) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("worker package");
@@ -116,6 +149,7 @@ pub(super) fn check(install: &Path) {
     check(None);
     let pair = dedicated();
     write(&pair);
+    reuse(install, &worker, temp.path());
     check(Some(b"native\n"));
     expect(operand(install, &worker).arg("extra"), None);
     expect(

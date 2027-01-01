@@ -39,12 +39,12 @@ impl<E: Into<Error>> From<E> for SaveError {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    source: String,
-    units: Vec<(String, Value)>,
-    modules: BTreeMap<String, Value>,
-    available: BTreeSet<String>,
-    prepared_facts: BTreeSet<String>,
+pub(super) struct Request {
+    pub(super) source: String,
+    pub(super) units: Vec<(String, Value)>,
+    pub(super) modules: BTreeMap<String, Value>,
+    pub(super) available: BTreeSet<String>,
+    pub(super) prepared_facts: BTreeSet<String>,
 }
 
 #[derive(Serialize)]
@@ -54,6 +54,22 @@ struct Saved {
 }
 
 impl Request {
+    // An in-process worker needs the confirmed slots only. The expected subset
+    // excludes incomplete units and cannot establish a complete assignment.
+    pub(super) fn confirmed(
+        &self,
+        root: &Path,
+        environment: &impl Fn(&str) -> String,
+        pack: impl FnMut(&Path, &Value) -> Result<Value>,
+        attempt: &mut batch::Attempt<'_>,
+        wait: impl FnMut(Duration),
+    ) -> Result<BTreeSet<String>> {
+        match self.save(root, environment, pack, attempt, wait) {
+            Ok(saved) => Ok(saved.confirmed.into_iter().collect()),
+            Err(SaveError::Batch(error) | SaveError::Other(error)) => Err(error),
+        }
+    }
+
     // Read module details only for selected rows. The packer checks the
     // source, reports, projections, traces and facts before replacing output.
     fn pack_input(&self, root: &Path, unit: &Value, output: &Path) -> Result<Value> {

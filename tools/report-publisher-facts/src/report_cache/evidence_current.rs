@@ -92,6 +92,8 @@ fn corroborate<E>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(super) use native::catalog_rows;
+#[cfg(not(verus_keep_ghost))]
 pub(crate) use native::current;
 
 #[cfg(not(verus_keep_ghost))]
@@ -104,6 +106,53 @@ mod native {
     };
     use serde_json::{json, Value};
     use std::collections::BTreeSet;
+
+    pub(in crate::report_cache) fn catalog_rows(
+        remote: &mut impl Checkpoints,
+        version: &str,
+        source: &str,
+        wanted: BTreeMap<&str, &str>,
+    ) -> Result<(
+        Vec<Candidate>,
+        BTreeMap<String, crate::report_cache::base::Catalog>,
+    )> {
+        remote.check_tag(version, source)?;
+        let mut catalogs = BTreeMap::new();
+        let mut rows: Vec<Candidate> = Vec::new();
+        for tag in remote.parts(version)? {
+            let Some(catalog) = remote.assets(&tag)? else {
+                continue;
+            };
+            let matching: Vec<_> = wanted
+                .iter()
+                .filter_map(|(&asset, &group)| catalog.get(asset).map(|row| (group, row)))
+                .collect();
+            match admit_catalog(!matching.is_empty(), tag == version, || {
+                remote.check_tag(&tag, source)
+            }) {
+                Ok(true) => (),
+                Ok(false) => continue,
+                Err(error) if crate::final_report::interrupted(error.as_ref()) => {
+                    return Err(error)
+                }
+                Err(error) => {
+                    eprintln!("Report part {tag} unavailable: {error}");
+                    continue;
+                }
+            }
+            for (group, row) in matching {
+                rows.push((
+                    group.to_owned(),
+                    tag.clone(),
+                    row["state"].clone(),
+                    row["size"].clone(),
+                    row["digest"].clone(),
+                ));
+            }
+            catalogs.insert(tag, catalog);
+        }
+        Ok((rows, catalogs))
+    }
 
     pub(crate) fn current(
         remote: &mut impl Checkpoints,
@@ -134,7 +183,6 @@ mod native {
             return Ok((legacy_names, published));
         }
 
-        remote.check_tag(&version, source)?;
         let mut wanted = BTreeMap::new();
         for group in order {
             let asset = groups[group]["asset"]
@@ -142,38 +190,7 @@ mod native {
                 .ok_or("missing Report asset name")?;
             wanted.insert(asset, group);
         }
-        let mut catalogs = BTreeMap::new();
-        let mut rows: Vec<Candidate> = Vec::new();
-        for tag in remote.parts(&version)? {
-            let Some(catalog) = remote.assets(&tag)? else {
-                continue;
-            };
-            let matching: Vec<_> = wanted
-                .iter()
-                .filter_map(|(&asset, &group)| catalog.get(asset).map(|row| (group, row)))
-                .collect();
-            match admit_catalog(!matching.is_empty(), tag == version, || {
-                remote.check_tag(&tag, source)
-            }) {
-                Ok(true) => (),
-                Ok(false) => continue,
-                Err(error) => {
-                    eprintln!("Report part {tag} unavailable: {error}");
-                    continue;
-                }
-            }
-            for (group, row) in matching {
-                rows.push((
-                    group.to_owned(),
-                    tag.clone(),
-                    row["state"].clone(),
-                    row["size"].clone(),
-                    row["digest"].clone(),
-                ));
-            }
-            catalogs.insert(tag, catalog);
-        }
-
+        let (rows, catalogs) = catalog_rows(remote, &version, source, wanted)?;
         let (selected, conflicts) = candidates(&rows);
         for group in conflicts {
             eprintln!("Conflicting early Report addresses for {group}");

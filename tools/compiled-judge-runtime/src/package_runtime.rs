@@ -139,6 +139,9 @@ fn yaml_dependencies(engine: bool, runtime: bool, lock: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = "../../shared/gzip.rs"]
+mod gzip;
+#[cfg(not(verus_keep_ghost))]
 mod issued_inputs;
 #[cfg(not(verus_keep_ghost))]
 #[path = "lake/inputs.rs"]

@@ -10392,6 +10392,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/unique_json.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {

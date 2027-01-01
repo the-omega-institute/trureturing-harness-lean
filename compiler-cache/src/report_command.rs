@@ -102,7 +102,7 @@ pub(crate) mod runtime {
         inspector_child::{optional, phase_with},
         inspector_prepare::{
             producer_path,
-            runtime::{check_producer, publish},
+            runtime::{UtilityInput, check_producer, publish, restrict, supplied},
         },
         observer_io::io_message,
         report_selection::runtime::inspector_inputs,
@@ -114,9 +114,23 @@ pub(crate) mod runtime {
         args: &[OsString],
         log: Option<&Path>,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let root = Path::new(operand(args, "prepare", "root")?);
+        // Only a guarded prebuilt invocation supplies these operands. Never
+        // narrow the ordinary worker based on inherited environment values.
+        let (root, scoped) = match args {
+            [root, mode, scope, utilities] if mode == "--scoped" => {
+                (root, Some((Path::new(scope), Path::new(utilities))))
+            }
+            _ => (operand(args, "prepare", "root")?, None),
+        };
+        let root = Path::new(root);
         std::env::set_current_dir(root).map_err(|e| io_message(&e, root))?;
-        let inputs = phase_with(log, "native-input-selection", "", inspector_inputs)?;
+        let inputs = phase_with(log, "native-input-selection", "", || {
+            let mut inputs = inspector_inputs()?;
+            if let Some((scope, _)) = scoped {
+                restrict(&mut inputs.modules, scope)?;
+            }
+            Ok(inputs)
+        })?;
         let producer = optional("STRATALINT_LEAN_PRODUCER_DLL");
         if let Some(path) = &producer {
             if !producer_path(path.is_absolute(), path.is_file()) {
@@ -124,13 +138,16 @@ pub(crate) mod runtime {
             }
         }
         let snapshot = phase_with(log, "native-utility-input", "", || {
+            if let Some((_, utilities)) = scoped {
+                return supplied(utilities).map(UtilityInput::Scoped);
+            }
             if let Some(path) = producer {
                 check_producer(&path)?;
             }
-            workspace(&[])
+            workspace(&[]).map(UtilityInput::Workspace)
         })?;
         phase_with(log, "native-input-files", "", || {
-            publish(inputs.modules, inputs.configs, &snapshot, || false)
+            publish(inputs.modules, inputs.configs, snapshot, || false)
         })
     }
 

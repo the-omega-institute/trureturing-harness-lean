@@ -111,22 +111,22 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires forall|j:usize| j < 5 ==> #[trigger] check.requires((j,)),
+    requires forall|j:usize| j < count ==> #[trigger] check.requires((j,)),
     ensures match result {
-        Ok(()) => forall|j:usize| j < 5 ==> #[trigger] checked(check, j),
-        Err(e) => exists|i:usize| i < 5 && #[trigger] check.ensures((i,),Err::<(),E>(e))
+        Ok(()) => forall|j:usize| j < count ==> #[trigger] checked(check, j),
+        Err(e) => exists|i:usize| i < count && #[trigger] check.ensures((i,),Err::<(),E>(e))
             && forall|j:usize| j < i ==> #[trigger] checked(check, j),
     },
 ))]
-fn check_images<E, F: Fn(usize) -> Result<(), E>>(check: F) -> Result<(), E> {
+fn check_each<E, F: Fn(usize) -> Result<(), E>>(count: usize, check: F) -> Result<(), E> {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= 5,
-            forall|j:usize| j < 5 ==> #[trigger] check.requires((j,)),
+        invariant i <= count,
+            forall|j:usize| j < count ==> #[trigger] check.requires((j,)),
             forall|j:usize| j < i ==> #[trigger] checked(check, j),
-        decreases 5 - i,
+        decreases count - i,
     ))]
-    while i < 5 {
+    while i < count {
         let result = check(i);
         result?;
         #[cfg(verus_keep_ghost)]
@@ -137,6 +137,28 @@ fn check_images<E, F: Fn(usize) -> Result<(), E>>(check: F) -> Result<(), E> {
         i += 1;
     }
     Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (ordered && registered is Some && registered.unwrap()@ == supplied@),
+))]
+fn member(ordered: bool, registered: Option<&[u8]>, supplied: &[u8]) -> bool {
+    match registered {
+        Some(path) => ordered && crate::publication_policy::equal_bytes(path, supplied),
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result is Err) == (selected && duplicate),
+    result is Ok ==> result.unwrap() == selected,
+))]
+fn keep_obligation(selected: bool, duplicate: bool) -> Result<bool, ()> {
+    if selected && duplicate {
+        Err(())
+    } else {
+        Ok(selected)
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -158,7 +180,7 @@ pub(crate) mod runtime {
     use serde_json::json;
     use serde_json::{Map, Value};
     use std::{
-        collections::BTreeMap,
+        collections::{BTreeMap, BTreeSet},
         fs::File,
         io::{Read, Seek, SeekFrom, Write},
         path::Path,
@@ -178,9 +200,96 @@ pub(crate) mod runtime {
         Ok(Some(file))
     }
 
+    pub(crate) fn supplied(path: &Path) -> Result<Value> {
+        if !path.is_absolute() {
+            return Err("expected absolute Inspector input path".into());
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let mut file = File::from(fs::open(path, flags, Mode::empty())?);
+        if !file.metadata()?.is_file() {
+            return Err("expected regular Inspector input".into());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        crate::unique_json::decode(&bytes)
+    }
+
+    // The scope producer already checked roots and dependency closure. Bind
+    // each scheduled row again to the current registration, in scope order.
+    pub(crate) fn restrict(modules: &mut BTreeMap<String, String>, path: &Path) -> Result<()> {
+        const INVALID: &str = "invalid scoped report membership";
+        let scope = supplied(path)?;
+        let rows = scope["modules"]
+            .as_array()
+            .filter(|r| !r.is_empty())
+            .ok_or(INVALID)?;
+        check_each(rows.len(), |i| -> Result<()> {
+            let name = rows[i]["module"].as_str().ok_or(INVALID)?;
+            let source = rows[i]["source_path"].as_str().ok_or(INVALID)?;
+            let ordered = i == 0
+                || rows[i - 1]["module"]
+                    .as_str()
+                    .is_some_and(|prev| prev < name);
+            if !member(
+                ordered,
+                modules.get(name).map(String::as_bytes),
+                source.as_bytes(),
+            ) {
+                return Err(INVALID.into());
+            }
+            Ok(())
+        })?;
+        let mut selected = BTreeMap::new();
+        for row in rows {
+            let name = row["module"].as_str().ok_or(INVALID)?;
+            let (name, source) = modules.remove_entry(name).ok_or(INVALID)?;
+            selected.insert(name, source);
+        }
+        *modules = selected;
+        Ok(())
+    }
+
+    pub(crate) enum UtilityInput {
+        Workspace(Value),
+        Scoped(Value),
+    }
+
+    fn scoped_utilities(
+        root: &File,
+        modules: &BTreeMap<String, String>,
+        input: Value,
+    ) -> Result<Map<String, Value>> {
+        let selected: BTreeSet<_> = modules.values().map(String::as_str).collect();
+        let Value::Array(rows) = input else {
+            return Err("utility input must be an array".into());
+        };
+        let mut utilities = Map::new();
+        for row in rows {
+            if !row.is_object() {
+                return Err("expected a utility object".into());
+            }
+            let key = row["modulePath"].as_str().unwrap_or_default();
+            if keep_obligation(selected.contains(key), utilities.contains_key(key))
+                .map_err(|()| "duplicate utility obligation")?
+            {
+                // A later duplicate must not hide an earlier stale claim.
+                validate_row(root, key, &row)?;
+                utilities.insert(key.to_owned(), row);
+            }
+        }
+        Ok(utilities)
+    }
+
     fn validate(root: &File, utilities: &Map<String, Value>) -> Result<()> {
         // The workspace is keyed by unique source path. Checking modulePath
         // against that key also rules out duplicate obligations.
+        for (key, row) in utilities {
+            validate_row(root, key, row)?;
+        }
+        Ok(())
+    }
+
+    fn validate_row(root: &File, key: &str, row: &Value) -> Result<()> {
         let fields = [
             "modulePath",
             "claimGid",
@@ -192,24 +301,22 @@ pub(crate) mod runtime {
             "resultModule",
             "resultSelector",
         ];
-        for (key, row) in utilities {
-            let values = fields.map(|field| row[field].as_str().unwrap_or_default());
-            if !complete(
-                row.as_object().map_or(0, Map::len),
-                &values.map(str::len),
-                key.as_bytes(),
-                values[0].as_bytes(),
-            ) {
-                return Err("incomplete or mismatched utility input".into());
-            }
-            let source = values[4];
-            matches_glob(source, "")?;
-            let (prefix, name) = source.rsplit_once('/').unwrap_or(("", source));
-            let dir = directory(root, prefix)?.ok_or("missing claim directory")?;
-            let file = regular(&dir, name)?.ok_or("missing claim source")?;
-            if !bound(values[5].as_bytes(), digest(file)?.as_bytes()) {
-                return Err("stale authoritative claim source".into());
-            }
+        let values = fields.map(|field| row[field].as_str().unwrap_or_default());
+        if !complete(
+            row.as_object().map_or(0, Map::len),
+            &values.map(str::len),
+            key.as_bytes(),
+            values[0].as_bytes(),
+        ) {
+            return Err("incomplete or mismatched utility input".into());
+        }
+        let source = values[4];
+        matches_glob(source, "")?;
+        let (prefix, name) = source.rsplit_once('/').unwrap_or(("", source));
+        let dir = directory(root, prefix)?.ok_or("missing claim directory")?;
+        let file = regular(&dir, name)?.ok_or("missing claim source")?;
+        if !bound(values[5].as_bytes(), digest(file)?.as_bytes()) {
+            return Err("stale authoritative claim source".into());
         }
         Ok(())
     }
@@ -351,20 +458,27 @@ pub(crate) mod runtime {
             dll.with_file_name("StrataLint.Runtime.dll"),
             dll.with_file_name("Trureturing.Truth.dll"),
         ];
-        check_images(|i| image(&images[i]))
+        check_each(images.len(), |i| image(&images[i]))
     }
 
     pub(crate) fn publish(
         modules: BTreeMap<String, String>,
         configs: Vec<String>,
-        snapshot: &Value,
+        input: UtilityInput,
         cancelled: impl Fn() -> bool,
     ) -> Result<()> {
-        let utilities = snapshot["utilities"]
-            .as_object()
-            .ok_or("invalid utility inventory")?;
         let root = File::open(".")?;
-        validate(&root, utilities)?;
+        let utilities = match input {
+            UtilityInput::Workspace(mut snapshot) => {
+                let Some(Value::Object(rows)) = snapshot.get_mut("utilities").map(Value::take)
+                else {
+                    return Err("invalid utility inventory".into());
+                };
+                validate(&root, &rows)?;
+                rows
+            }
+            UtilityInput::Scoped(rows) => scoped_utilities(&root, &modules, rows)?,
+        };
         catch_file_limit()?;
         let dir = state(root)?;
         write_changed(
@@ -376,7 +490,7 @@ pub(crate) mod runtime {
         write_changed(
             &dir,
             "module-inputs.json",
-            &table(modules, configs, utilities)?,
+            &table(modules, configs, &utilities)?,
             &cancelled,
         )
     }

@@ -696,3 +696,43 @@ fn worker_catalog_limits_each_trailer_line_separately() {
         }
     }
 }
+
+#[test]
+fn worker_chunk_extensions_are_not_sizes_or_trailers() {
+    for code in [200, 404] {
+        for (chunks, valid) in [
+            (
+                "3;trace=0123456789abcdef\r\n123\r\n0;sig=0123456789abcdef\r\n\r\n".to_owned(),
+                true,
+            ),
+            (
+                format!("3\r\n123\r\n{}\n0\r\n\r\n", "z".repeat(65535)),
+                false,
+            ),
+            (format!("3;{}\r\n123\r\n0\r\n\r\n", "x".repeat(65532)), true),
+            (
+                format!("3;{}\r\n123\r\n0\r\n\r\n", "x".repeat(65533)),
+                false,
+            ),
+        ] {
+            let mut reply = response("200 OK", "", Ending::Eof);
+            reply.buffers = LazyBuffers::new(128 * 1024, 4096);
+            reply.reply = Some(format!(
+                "HTTP/1.1 {code} Reply\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}"
+            ));
+            let http = Http::test_reader(response_agent([reply]));
+            let result = http.catalog(
+                &format!("http://127.0.0.1/{RELEASE}"),
+                "Bearer offline-fixture",
+                Endpoint::WorkerCatalog,
+            );
+            if !valid {
+                assert!(result.unwrap_err().catalog_framing);
+            } else if code == 200 {
+                assert_eq!(result.unwrap(), 123);
+            } else {
+                assert_eq!(result.unwrap_err().status, Some(404));
+            }
+        }
+    }
+}

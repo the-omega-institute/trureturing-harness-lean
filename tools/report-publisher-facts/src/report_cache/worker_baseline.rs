@@ -26,6 +26,13 @@ fn budget(compiler: bool, report_deadline: u64, compiler_deadline: u64) -> u64 {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(fits => ensures
+    fits == (used as int + incoming as int <= 65_536),
+))]
+pub(super) fn line_fits(used: usize, incoming: usize) -> bool {
+    used <= 65_536 && incoming <= 65_536 - used
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{run, Unavailable};
 

@@ -701,6 +701,10 @@ fn worker_catalog_limits_each_trailer_line_separately() {
 fn worker_chunk_extensions_are_not_sizes_or_trailers() {
     for code in [200, 404] {
         for (chunks, valid) in [
+            ("3\r\n123\r\n+0\r\n\r\n".to_owned(), true),
+            ("+3;trace=ok\r\n123\r\n0\r\n\r\n".to_owned(), true),
+            ("3\r\n123\r\n+\r\n\r\n".to_owned(), false),
+            ("3\r\n123\r\né\r\n\r\n".to_owned(), false),
             (
                 "3;trace=0123456789abcdef\r\n123\r\n0;sig=0123456789abcdef\r\n\r\n".to_owned(),
                 true,

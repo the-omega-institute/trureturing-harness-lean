@@ -193,12 +193,10 @@ impl Stream {
                             // The pinned decoder counts extensions toward
                             // its 20-byte size field. Only forward the size.
                             let digits = line.split(|b| *b == b';').next().unwrap().trim_ascii();
-                            if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
-                                return Err(Error::BodyStalled);
-                            }
+                            let field =
+                                std::str::from_utf8(digits).map_err(|_| Error::BodyStalled)?;
                             let size =
-                                usize::from_str_radix(std::str::from_utf8(digits).unwrap(), 16)
-                                    .map_err(|_| Error::BodyStalled)?;
+                                usize::from_str_radix(field, 16).map_err(|_| Error::BodyStalled)?;
                             self.2 = if size == 0 {
                                 Chunk::Trailers
                             } else {

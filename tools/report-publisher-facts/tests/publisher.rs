@@ -21,6 +21,8 @@ mod poll;
 mod session;
 #[path = "publisher/units.rs"]
 mod units;
+#[path = "publisher/warm.rs"]
+mod warm;
 #[path = "publisher/worker_baseline.rs"]
 mod worker_baseline;
 #[cfg(verus_keep_ghost)]
@@ -202,6 +204,7 @@ mod cases {
             "report-publish-catalog",
             "report-compiler-inventory",
             "report-compiler-availability",
+            "report-inherited-compilers",
             "report-merge-catalog",
             "report-discover-units",
             "report-prepare-wave",
@@ -483,6 +486,7 @@ mod cases {
             vec!["report-archive-checks", "extra"],
             vec!["report-prepare-wave", "extra"],
             vec!["report-compiler-availability", "extra"],
+            vec!["report-inherited-compilers", "extra"],
             vec!["report-assignment-name", "extra"],
             vec!["report-verify-worker", "extra"],
             vec!["report-inherit", "extra"],
@@ -643,7 +647,7 @@ mod cases {
         let cases = [
             (
                 "coordinate",
-                format!("report-unit-row report-lanes report-owner-layout report-checkout report-compiler-availability report-owner-lanes report-ensure-owners report-cache-listing {facts} report-dispatch \
+                format!("report-unit-row report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers report-owner-lanes report-ensure-owners report-cache-listing {facts} report-dispatch \
                          report-workers report-assignment-name report-dispatch-batch report-poll-workers report-compiler-session \
                          report-phase report-plan-job report-plan-source report-session report-writer report-plan-artifact \
                          report-prepare-wave report-wave-evidence report-merge-catalog report-select-units"),
@@ -665,7 +669,7 @@ mod cases {
             ),
             (
                 "publish",
-                format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout report-compiler-availability {facts} report-worker-owner \
+                format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers {facts} report-worker-owner \
                          report-verify-worker report-inherit report-worker-baseline report-wave report-compose-facts report-select-units report-prebuilt-misses"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
@@ -694,7 +698,7 @@ mod cases {
             ),
             (
                 "backfill",
-                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-compiler-availability report-owner-lanes report-ensure-owners report-cache-listing {facts} \
+                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers report-owner-lanes report-ensure-owners report-cache-listing {facts} \
                          report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, false], [true, true]),
@@ -2297,6 +2301,7 @@ mod cases {
         super::session::installed(&install);
         super::availability::installed(&install);
         super::inheritance::installed(&install);
+        super::warm::installed(&install);
         super::worker_baseline::installed(&install);
         super::owner_layout::installed(&install);
         super::poll::check(root, &install);

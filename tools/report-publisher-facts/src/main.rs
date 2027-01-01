@@ -171,6 +171,10 @@ fn main() -> std::process::ExitCode {
             b"report-compiler-availability",
             Entry::Run(compiler_availability),
         ),
+        (
+            b"report-inherited-compilers",
+            Entry::Run(report_cache::warm_session::run),
+        ),
         (b"report-compiler-session", Entry::Run(session_control::run)),
         (b"report-owner-layout", Entry::Run(owner_layout::run)),
         (b"report-ensure-owners", Entry::Run(owner_layout::publish)),

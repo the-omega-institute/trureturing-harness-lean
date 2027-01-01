@@ -227,6 +227,38 @@ pub(super) fn check(install: &Path) {
         changed["programs"][name]["target"] = json!(wrong);
         write(&changed);
         check(None);
+
+        let entry = &pair["programs"][name];
+        changed["programs"][name] = json!([
+            entry["target"],
+            entry["sha256"],
+            entry["lock_sha256"],
+            entry["manifest_sha256"],
+            entry["inputs"]
+        ]);
+        write(&changed);
+        check(None);
+        changed["programs"][name] = entry.clone();
+        for inputs in [
+            json!([]),
+            json!(["/a"]),
+            json!(["../b"]),
+            json!(["a/../b"]),
+            json!(["a/./b"]),
+            json!(["a//b"]),
+            json!(["a/"]),
+            json!(["a\0b"]),
+            json!(["a\nb"]),
+            json!(["a\rb"]),
+            json!(["a", "a"]),
+            json!(["b", "a"]),
+        ] {
+            changed["programs"][name]["inputs"] = inputs;
+            write(&changed);
+            check(None);
+        }
+        write(&pair);
+        check(Some(b"native\n"));
     }
     let wire = pair.to_string();
     fs::write(&receipt, wire.replacen('{', r#"{"programs":{},"#, 1)).unwrap();

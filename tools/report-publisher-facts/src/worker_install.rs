@@ -34,11 +34,38 @@ pub(crate) enum Installation {
     LegacySingle,
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok <==> part.len() > 0 && part@ != ".".spec_bytes() && part@ != "..".spec_bytes()
+        && (forall|i: int| 0 <= i < part.len() ==>
+            #[trigger] part@[i] != 0 && part@[i] != 10 && part@[i] != 13)
+))]
+fn input_component(part: &[u8]) -> bool {
+    if part.is_empty() || equal_bytes(part, ".".as_bytes()) || equal_bytes(part, "..".as_bytes()) {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= part.len(),
+            forall|j: int| 0 <= j < i ==>
+                #[trigger] part@[j] != 0 && part@[j] != 10 && part@[j] != 13,
+        decreases part.len() - i,
+    ))]
+    while i < part.len() {
+        if matches!(part[i], 0 | 10 | 13) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 // The JSON reader observes typed fields. Counting the unique keys excludes
 // unknown fields even when the required subset is present.
 struct Fields<'a> {
     count: usize,
     programs: bool,
+    worker_object: bool,
+    companion_object: bool,
     revision: &'a [u8],
     source: &'a [u8],
     sdk: &'a [u8],
@@ -55,6 +82,10 @@ struct Fields<'a> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+    spec fn dedicated(f: &Fields) -> bool {
+        f.programs && f.worker_object && f.companion_object && !f.native_sha256 && f.count == 5
+    }
+
     spec fn historical(f: &Fields) -> bool {
         !f.programs && f.revision@ == "46ede580147cee8cf0cf0f717e274ee7b7e017a7".spec_bytes()
         && f.source.len() > 0 && f.sdk.len() > 0 && f.project.len() > 0
@@ -75,16 +106,14 @@ verus! {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
-    (result == Some(Installation::Dedicated)) == (f.programs && !f.native_sha256 && f.count == 5),
+    (result == Some(Installation::Dedicated)) == dedicated(f),
     (result == Some(Installation::LegacyPair)) == paired(f),
     (result == Some(Installation::LegacySingle)) == single(f),
-    (result == None::<Installation>) == !(
-        (f.programs && !f.native_sha256 && f.count == 5) || paired(f) || single(f)
-    )
+    (result == None::<Installation>) == !(dedicated(f) || paired(f) || single(f))
 ))]
 fn classify(f: &Fields) -> Option<Installation> {
     if f.programs {
-        return if f.count == 5 && !f.native_sha256 {
+        return if f.count == 5 && !f.native_sha256 && f.worker_object && f.companion_object {
             Some(Installation::Dedicated)
         } else {
             None
@@ -185,11 +214,10 @@ mod native {
             publication_policy::report_digest(self.lock_sha256.as_bytes())
                 && publication_policy::report_digest(self.manifest_sha256.as_bytes())
                 && !self.inputs.is_empty()
+                && self.inputs.windows(2).all(|pair| pair[0] < pair[1])
                 && self.inputs.iter().all(|name| {
-                    !name.is_empty()
-                        && Path::new(name)
-                            .components()
-                            .all(|part| matches!(part, Component::Normal(_)))
+                    name.split('/')
+                        .all(|part| super::input_component(part.as_bytes()))
                 })
         }
     }
@@ -321,9 +349,18 @@ mod native {
                 .as_bytes()
         };
         let object = |name: &str| provenance.get(name).is_some_and(Value::is_object);
+        // Serde also decodes structs from positional arrays. The issuer writes named records.
+        let programs = record.get("programs").and_then(Value::as_object);
+        let program = |name: &str| {
+            programs
+                .and_then(|p| p.get(name))
+                .is_some_and(Value::is_object)
+        };
         let installation = super::classify(&super::Fields {
             count: provenance.len(),
-            programs: object("programs"),
+            programs: programs.is_some(),
+            worker_object: program(WORKER),
+            companion_object: program(COMPANION),
             revision: text("revision"),
             source: text("source"),
             sdk: text("dotnet_sdk"),

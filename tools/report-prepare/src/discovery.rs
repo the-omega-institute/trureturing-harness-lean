@@ -1,4 +1,4 @@
-//! Report-side discovery under the prebuilt guard. Never acquire the build writer here.
+//! Shared scope requests and report-side discovery. The caller owns the guard.
 #![cfg(not(verus_keep_ghost))]
 
 use crate::receipt::{Result, Snapshot};
@@ -59,19 +59,23 @@ pub(super) fn save(path: &Path, value: &Value) -> Result<()> {
     line(File::create_new(path)?, value)
 }
 
-// The publication command returns one workspace document. This is distinct
-// from the two lines consumed during preparation under a writer.
-fn request(data: &[u8], roots: &[&str], modules: Vec<&String>) -> Result<Value> {
+pub(super) fn workspace_query<'a>(cmd: &'a mut Command, roots: &[&str]) -> &'a mut Command {
+    cmd.args(["report-utility-workspace", "--targets", &roots.join(" ")])
+}
+
+// The scoped workspace is only a subset. Lake needs the full registration to
+// distinguish report modules from other dependencies in the closure.
+pub(super) fn request(data: &[u8], roots: &[&str], modules: Vec<&String>) -> Result<Value> {
     let workspace = lake::parse(data)?;
     if workspace.as_object().is_none_or(|map| map.len() != 3) {
         return Err("invalid utility workspace".into());
     }
     let names: Vec<String> = serde_json::from_value(workspace["modules"].clone())?;
-    if !scope::ordered(&names)
-        || roots
-            .iter()
-            .any(|name| names.binary_search_by(|s| s.as_str().cmp(name)).is_err())
-    {
+    let present: Vec<_> = roots
+        .iter()
+        .map(|name| names.binary_search_by(|s| s.as_str().cmp(name)).is_ok())
+        .collect();
+    if !policy::workspace_covers_roots(scope::ordered(&names), &present) {
         return Err("invalid utility workspace membership".into());
     }
     let utilities = workspace["utilities"]
@@ -261,7 +265,7 @@ pub(super) fn discover(
         let code = phase(
             "utility-workspace",
             &logs,
-            publication.args(["report-utility-workspace", "--targets", &roots.join(" ")]),
+            workspace_query(&mut publication, &roots),
         )?;
         if code != 0 {
             return Ok(code);

@@ -1,7 +1,8 @@
 //! Choose a complete physical compiler output or the cached address for each Report dependency.
 use crate::publication_policy::equal_bytes;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (expected@ == actual@ && complete && members>0)
@@ -48,13 +49,112 @@ pub(crate) fn contributes(prior: usize, remaining: usize) -> bool {
     remaining < prior
 }
 
+// Insertion fixes a node's place even if its own dependency list comes later.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires obeys_cmp::<K>(),
+    ensures seen@ == old(seen)@.insert(key),
+        order@ == if old(seen)@.contains(key) { old(order)@ } else { old(order)@.push(key) },
+))]
+fn encounter<K: Ord + Copy>(seen: &mut BTreeSet<K>, order: &mut Vec<K>, key: K) {
+    if seen.insert(key) {
+        order.push(key);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn ready_prefix<K>(order: Seq<K>, counts: Map<K, usize>, end: nat) -> Seq<K>
+        recommends end <= order.len()
+        decreases end,
+    {
+        if end == 0 {
+            Seq::empty()
+        } else {
+            let before = ready_prefix(order, counts, (end - 1) as nat);
+            let key = order[end as int - 1];
+            if counts.contains_key(key) && counts[key] == 0 { before.push(key) } else { before }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(queue =>
+    requires obeys_cmp::<K>(),
+    ensures queue@ == ready_prefix(order@, counts@, order@.len()),
+))]
+fn initial_queue<K: Ord + Copy>(order: &[K], counts: &BTreeMap<K, usize>) -> VecDeque<K> {
+    let mut queue = VecDeque::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant obeys_cmp::<K>(), i <= order.len(),
+            queue@ == ready_prefix(order@, counts@, i as nat),
+        decreases order.len() - i,
+    ))]
+    while i < order.len() {
+        let key = order[i];
+        if let Some(count) = counts.get(&key) {
+            if *count == 0 {
+                queue.push_back(key);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(queue@ == ready_prefix(order@, counts@, (i + 1) as nat)) by {
+                reveal_with_fuel(ready_prefix, 2);
+            }
+        }
+        i += 1;
+    }
+    queue
+}
+
+// Append after every already-ready node, exactly on the last incoming edge.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    ensures ok == (*old(count) > 0),
+        *count == if ok { *old(count) - 1 } else { 0 },
+        queue@ == if *old(count) == 1 { old(queue)@.push(child) } else { old(queue)@ },
+))]
+fn release<K>(queue: &mut VecDeque<K>, child: K, count: &mut usize) -> bool {
+    if *count == 0 {
+        return false;
+    }
+    *count -= 1;
+    if *count == 0 {
+        queue.push_back(child);
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result is Err <==> (old(queue)@.len() == 0 && *old(visited) != total)
+        || (old(queue)@.len() > 0 && *old(visited) >= total),
+    match result {
+        Ok(Some(key)) => old(queue)@.len() > 0 && key == old(queue)@[0]
+            && queue@ == old(queue)@.drop_first() && *visited == *old(visited) + 1,
+        Ok(None) => old(queue)@.len() == 0 && *visited == *old(visited) == total,
+        Err(_) => *visited == *old(visited),
+    },
+))]
+fn visit<K>(
+    queue: &mut VecDeque<K>,
+    visited: &mut usize,
+    total: usize,
+) -> Result<Option<K>, &'static str> {
+    match queue.pop_front() {
+        Some(key) if *visited < total => {
+            *visited += 1;
+            Ok(Some(key))
+        }
+        None if *visited == total => Ok(None),
+        _ => Err("compiler dependency cycle"),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::observer_io::fingerprint;
     use serde_json::json;
     use serde_json::{Map, Value};
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     pub(crate) type Rows = Map<String, Value>;
     pub(crate) type Selected = BTreeMap<String, (String, String)>;
@@ -130,13 +230,11 @@ pub(crate) mod runtime {
         // TopologicalSorter encounters each node immediately before its
         // prerequisites. A later root may already have appeared as a dependency.
         let mut seen = BTreeSet::new();
-        let mut encounter = Vec::new();
+        let mut order = Vec::new();
         for (key, unit) in units {
             let deps = strings(&unit["deps"])?;
             for name in std::iter::once(key.as_str()).chain(deps.iter().copied()) {
-                if seen.insert(name) {
-                    encounter.push(name);
-                }
+                encounter(&mut seen, &mut order, name);
             }
             let mut unique = BTreeSet::new();
             for dep in &deps {
@@ -147,14 +245,10 @@ pub(crate) mod runtime {
             }
             remaining.insert(key.as_str(), deps.len());
         }
-        let mut queue: VecDeque<_> = encounter
-            .into_iter()
-            .filter(|name| remaining[name] == 0)
-            .collect();
+        let mut queue = initial_queue(&order, &remaining);
         let mut selected = Selected::new();
         let mut visited = 0;
-        while let Some(key) = queue.pop_front() {
-            visited += 1;
+        while let Some(key) = visit(&mut queue, &mut visited, units.len())? {
             let unit = &units[key];
             let mut deps = strings(&unit["deps"])?;
             deps.sort_unstable();
@@ -183,14 +277,10 @@ pub(crate) mod runtime {
             }
             for child in reverse.get(key).into_iter().flatten() {
                 let count = remaining.get_mut(child).ok_or("unknown dependent")?;
-                *count -= 1;
-                if *count == 0 {
-                    queue.push_back(child);
+                if !release(&mut queue, *child, count) {
+                    return Err("invalid compiler dependency".into());
                 }
             }
-        }
-        if visited != units.len() {
-            return Err("compiler dependency cycle".into());
         }
         Ok(selected)
     }

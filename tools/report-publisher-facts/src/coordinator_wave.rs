@@ -17,64 +17,156 @@ fn compatible(
         && crate::archives::dispatch_capacity(workers, 0)
 }
 
-// None means the baseline has not been read. A confirmed miss is a real
-// baseline, retained across failed merges in exactly the same way as a hit.
+// Unit IDs retain multiplicity. Cache slots identify hits independently of
+// their current download addresses.
+struct Signature {
+    source: String,
+    ids: Vec<String>,
+    slots: Vec<String>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn equal_names(left: Seq<String>, right: Seq<String>) -> bool {
+        left.len() == right.len() && (forall|i: int| 0 <= i < left.len() ==>
+            #[trigger] left[i]@ == right[i]@)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == equal_names(left@, right@)))]
+fn same_names(left: &[String], right: &[String]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= left.len(), left.len() == right.len(),
+            forall|j: int| 0 <= j < i ==> #[trigger] left@[j]@ == right@[j]@,
+        decreases left.len() - i,
+    ))]
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Both variants carry the publication state to forward to the writer.
+// Only an absent baseline requires another read under the owner lock.
+enum Baseline<T> {
+    Missing(T),
+    Present(T),
+}
+
 #[cfg_attr(not(verus_keep_ghost), derive(Default))]
 pub(crate) struct Catalog<T> {
     source: String,
-    baseline: Option<T>,
-    confirmed: Option<String>,
+    baseline: Option<Baseline<T>>,
+    confirmed: Option<Signature>,
     next_write: u128,
 }
 
 struct Attempt {
-    signature: String,
+    read: bool,
+    signature: Signature,
     next_write: u128,
 }
 
 impl<T> Catalog<T> {
     #[cfg_attr(verus_keep_ghost, verus_spec(attempt => ensures
         self.source@ == source@,
-        self.baseline == if old(self).source@ == source@ { old(self).baseline } else { None::<T> },
+        self.baseline == if old(self).source@ == source@ { old(self).baseline } else { None::<Baseline<T>> },
         self.confirmed == old(self).confirmed,
         self.next_write == old(self).next_write,
         attempt.is_some() <==> now >= old(self).next_write
-            && !(old(self).confirmed matches Some(prior) && prior@ == signature@),
-        attempt matches Some(a) ==> a.signature == signature && a.next_write == now as int + 300000000000int,
+            && !(old(self).confirmed matches Some(prior) && prior.source@ == source@
+                && equal_names(prior.ids@, ids@) && equal_names(prior.slots@, slots@)),
+        attempt matches Some(a) ==> a.read == self.baseline.is_none()
+            && a.signature.source@ == source@ && a.signature.ids == ids && a.signature.slots == slots
+            && a.next_write == now as int + 300000000000int,
     ))]
-    fn begin(&mut self, source: &str, now: u64, signature: String) -> Option<Attempt> {
+    fn begin(
+        &mut self,
+        source: &str,
+        now: u64,
+        ids: Vec<String>,
+        slots: Vec<String>,
+    ) -> Option<Attempt> {
         let selected = source.to_owned();
         if self.source != selected {
-            self.source = selected;
+            self.source = selected.clone();
             self.baseline = None;
         }
         if (now as u128) < self.next_write {
             return None;
         }
         if let Some(prior) = &self.confirmed {
-            if *prior == signature {
+            if prior.source == selected
+                && same_names(&prior.ids, &ids)
+                && same_names(&prior.slots, &slots)
+            {
                 return None;
             }
         }
         Some(Attempt {
-            signature,
+            read: self.baseline.is_none(),
+            signature: Signature {
+                source: selected,
+                ids,
+                slots,
+            },
             next_write: now as u128 + 300_000_000_000,
         })
     }
 
-    // An unconfirmed attempt consumes the interval but cannot suppress a retry.
-    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
-        self.source == old(self).source, self.baseline == old(self).baseline,
-        self.next_write == attempt.next_write,
-        self.confirmed == if *receipt == Ok::<bool, E>(true) {
-            Some(attempt.signature)
-        } else { old(self).confirmed },
+    #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+        self.source == old(self).source, self.confirmed == old(self).confirmed,
+        self.next_write == old(self).next_write,
+        lookup matches Ok(state) ==> result.is_ok() && self.baseline == if old(self).baseline.is_none() {
+            Some(state)
+        } else { old(self).baseline },
+        lookup matches Err(e) ==> result == Err::<(), E>(e) && self.baseline == old(self).baseline,
     ))]
-    fn finish<E>(&mut self, attempt: Attempt, receipt: &Result<bool, E>) {
-        if matches!(receipt, Ok(true)) {
-            self.confirmed = Some(attempt.signature);
+    fn remember<E>(&mut self, lookup: Result<Baseline<T>, E>) -> Result<(), E> {
+        match lookup {
+            Ok(state) => {
+                if self.baseline.is_none() {
+                    self.baseline = Some(state);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
+    }
+
+    // Keep the first read even on a failed merge. A valid writer reply
+    // updates the baseline, but only a saved catalog confirms the signature.
+    #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+        self.source == old(self).source,
+        self.next_write == attempt.next_write,
+        receipt matches Ok(row) ==> result.is_ok() && self.baseline == Some(row.1)
+            && self.confirmed == if row.0 { Some(attempt.signature) } else { old(self).confirmed },
+        receipt matches Err(e) ==> result == Err::<(), E>(e)
+            && self.baseline == old(self).baseline && self.confirmed == old(self).confirmed,
+    ))]
+    fn finish<E>(
+        &mut self,
+        attempt: Attempt,
+        receipt: Result<(bool, Baseline<T>), E>,
+    ) -> Result<(), E> {
         self.next_write = attempt.next_write;
+        match receipt {
+            Ok((saved, state)) => {
+                self.baseline = Some(state);
+                if saved {
+                    self.confirmed = Some(attempt.signature);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -95,7 +187,8 @@ pub(crate) use native::{Exchange, Wave};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
-    use crate::{observer_io, owner_layout, poll, units, wave};
+    use super::Baseline;
+    use crate::{owner_layout, poll, units, wave};
     use serde::Deserialize;
     use serde_json::{json, Value};
     use std::{
@@ -268,15 +361,12 @@ mod native {
         crate::inputs::fact_inputs(&producer, &imports, &reports, keys)
     }
 
-    // The signature records selected identities and responding compiler
-    // slots. A different address for the same hit does not trigger a write.
-    fn signature(source: &str, units: &[Value], cached: &Keys) -> Result<String> {
-        let mut ids = units
-            .iter()
-            .map(|row| row[1]["id"].as_str().ok_or("missing Report unit ID"))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        ids.sort_unstable();
-        observer_io::fingerprint(&json!([source, ids, cached.keys().collect::<Vec<_>>()]))
+    fn baseline(state: Value) -> Baseline<Value> {
+        if state["catalog"].is_null() {
+            Baseline::Missing(state)
+        } else {
+            Baseline::Present(state)
+        }
     }
 
     struct Publication<'a> {
@@ -290,13 +380,13 @@ mod native {
     }
 
     impl Publication<'_> {
-        fn request(&self, baseline: &Value) -> Result<Value> {
+        fn request(&self, baseline: Option<&Value>) -> Result<Value> {
             let mut names = BTreeSet::new();
             let mut plans = BTreeMap::new();
             for pair in self.units {
                 names.extend(Vec::<&str>::deserialize(&pair[1]["members"])?);
             }
-            if !baseline.is_null() {
+            if let Some(baseline) = baseline {
                 let mut groups = vec![&baseline["units"]];
                 if let Some(inherited) = baseline.get("inherited") {
                     let invalid = "invalid inherited Report catalog group";
@@ -349,45 +439,49 @@ mod native {
     impl Wave {
         fn publish(
             &mut self,
+            read: bool,
             input: &Publication<'_>,
             runtime: &mut impl Exchange,
-        ) -> Result<bool> {
-            // Keep the first read under the owner lock, including an explicit
-            // miss, even if a later merge or upload fails.
-            if self.baseline.is_none() {
-                let catalog = runtime.request(
+        ) -> Result<(bool, Baseline<Value>)> {
+            if read {
+                let lookup = runtime.request(
                     "report-read-catalog",
                     &json!({
                         "mode":"read","mathlib":input.mathlib,"source":null,"for_publication":true
                     }),
-                )?;
-                let mut state = json!({});
-                state["catalog"] = catalog;
-                self.baseline = Some(state);
+                );
+                self.remember(lookup.map(|catalog| {
+                    let mut state = json!({});
+                    state["catalog"] = catalog;
+                    baseline(state)
+                }))?;
             }
-            let baseline = self
-                .baseline
-                .as_mut()
-                .ok_or("missing Report catalog state")?;
-            let mut request = input.request(&baseline["catalog"])?;
-            request["state"] = baseline.take();
+            let (mut request, prior) = match self.baseline.as_mut() {
+                Some(Baseline::Missing(state)) => (input.request(None)?, state),
+                Some(Baseline::Present(state)) => (input.request(Some(&state["catalog"]))?, state),
+                None => return Err("missing Report catalog state".into()),
+            };
+            // Lend the state to the JSON request without copying the catalog.
+            // Return it before inspecting any error from the exchange.
+            request["state"] = prior.take();
             let reply = runtime.request("report-publish-catalog", &request);
-            *baseline = request["state"].take();
+            *prior = request["state"].take();
             let mut reply = reply?;
             let saved = reply["saved"]
                 .as_bool()
                 .ok_or("invalid Report catalog receipt")?;
-            let Value::Object(state) = reply["state"].take() else {
+            let Value::Object(mut state) = reply["state"].take() else {
                 return Err("invalid Report catalog state".into());
             };
             if !state.contains_key("catalog") {
                 return Err("missing Report catalog baseline".into());
             }
-            baseline
-                .as_object_mut()
-                .ok_or("missing Report catalog state")?
-                .extend(state);
-            Ok(saved)
+            for (key, value) in prior.as_object().ok_or("missing Report catalog state")? {
+                if !state.contains_key(key) {
+                    state.insert(key.clone(), value.clone());
+                }
+            }
+            Ok((saved, baseline(Value::Object(state))))
         }
 
         fn update(&mut self, input: &Publication<'_>, runtime: &mut impl Exchange) -> Result<()> {
@@ -395,11 +489,20 @@ mod native {
                 return Ok(());
             }
             let now = runtime.monotonic_ns()?;
-            let current = signature(input.source, input.units, &input.listing.cached)?;
-            if let Some(attempt) = self.begin(input.source, now, current) {
-                let receipt = self.publish(input, runtime);
-                self.finish(attempt, &receipt);
-                if let Err(error) = receipt {
+            let mut ids = Vec::with_capacity(input.units.len());
+            for row in input.units {
+                ids.push(
+                    row[1]["id"]
+                        .as_str()
+                        .ok_or("missing Report unit ID")?
+                        .to_owned(),
+                );
+            }
+            ids.sort_unstable();
+            let slots = input.listing.cached.keys().cloned().collect();
+            if let Some(attempt) = self.begin(input.source, now, ids, slots) {
+                let receipt = self.publish(attempt.read, input, runtime);
+                if let Err(error) = self.finish(attempt, receipt) {
                     if error
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
@@ -510,6 +613,7 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::observer_io;
         use std::collections::VecDeque;
 
         #[derive(Default)]
@@ -695,6 +799,71 @@ mod native {
                 std::io::ErrorKind::Interrupted
             );
             assert_eq!(runtime.calls[4].1["state"], json!({"catalog":{"units":{}}}));
+            assert!(runtime.replies.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn catalog_retries_unread_and_compares_unit_ids_and_cache_slots() -> Result<()> {
+            let mut wave = Wave::default();
+            let mut runtime = Mock::default();
+            let saved = json!({"saved":true,"state":{"catalog":{"units":{}}}});
+            runtime.replies.extend([
+                Err("read unavailable".into()),
+                Ok(Value::Null),
+                Ok(json!({"saved":true,"state":{}})),
+                Ok(saved.clone()),
+                Ok(saved.clone()),
+                Ok(Value::Null),
+                Ok(saved),
+            ]);
+            let units = [
+                json!(["a",{"members":[],"id":"z"}]),
+                json!(["b",{"members":[],"id":"x"}]),
+                json!(["c",{"members":[],"id":"x"}]),
+            ];
+            let reordered = [units[2].clone(), units[0].clone(), units[1].clone()];
+            let mut listing = Listing::default();
+            listing.cached.insert("a".into(), "address".into());
+            let mut moved = Listing::default();
+            moved.cached.insert("a".into(), "new-address".into());
+            moved.present.push("a".into());
+            let mut input = Publication {
+                source: "source",
+                mathlib: "mathlib",
+                units: &units,
+                targets: &json!({}),
+                planned: &json!({}),
+                facts: &Keys::new(),
+                listing: &listing,
+            };
+            for (time, calls) in [(0, 1), (299, 1), (300, 3), (600, 4)] {
+                runtime.now = time * 1_000_000_000;
+                wave.update(&input, &mut runtime)?;
+                assert_eq!(runtime.calls.len(), calls);
+            }
+            assert_eq!(runtime.calls[0].0, "report-read-catalog");
+            assert_eq!(runtime.calls[0], runtime.calls[1]);
+            assert_eq!(runtime.calls[2].1["state"], json!({"catalog":null}));
+            assert_eq!(runtime.calls[2], runtime.calls[3]);
+
+            runtime.now = 900_000_000_000;
+            input.units = &reordered;
+            input.listing = &moved;
+            wave.update(&input, &mut runtime)?;
+            assert_eq!(runtime.calls.len(), 4);
+            input.units = &units[..2];
+            wave.update(&input, &mut runtime)?;
+            assert_eq!(runtime.calls[4].0, "report-publish-catalog");
+            assert_eq!(runtime.calls[4].1["state"], json!({"catalog":{"units":{}}}));
+
+            input.source = "other";
+            wave.update(&input, &mut runtime)?;
+            assert_eq!(runtime.calls.len(), 5);
+            runtime.now = 1_200_000_000_000;
+            wave.update(&input, &mut runtime)?;
+            assert_eq!(runtime.calls[5].0, "report-read-catalog");
+            assert_eq!(runtime.calls[6].1["state"], json!({"catalog":null}));
             assert!(runtime.replies.is_empty());
             Ok(())
         }

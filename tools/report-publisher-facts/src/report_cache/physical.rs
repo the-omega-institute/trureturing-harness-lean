@@ -88,80 +88,93 @@ mod native {
         }
     }
 
-    // Decode each distinct manifest once. Apply observations and errors in
-    // catalog order, independent of which of the four HTTP readers finishes first.
-    fn read_origins(
-        origins: &mut Map<String, Value>,
-        assets: &[Asset],
-        fetch: impl Fn(&str, &Value, &str) -> std::result::Result<Value, Failure> + Sync,
-    ) -> Result<BTreeMap<String, Failure>> {
-        let mut requested = BTreeSet::new();
-        let mut jobs = Vec::new();
-        for (tag, row) in assets {
-            if let Ok(sha) = address(row) {
-                if !origins.contains_key(sha) && requested.insert(sha) {
-                    jobs.push((tag.as_str(), row, sha));
-                }
-            }
-        }
-        let next = AtomicUsize::new(0);
-        let mut failed = BTreeMap::new();
-        thread::scope(|scope| -> Result<()> {
-            let mut workers = Vec::new();
-            for _ in 0..jobs.len().min(4) {
-                workers.push(thread::Builder::new().spawn_scoped(scope, || {
-                    let mut replies = Vec::new();
-                    while let Some(&(tag, row, sha)) =
-                        jobs.get(next.fetch_add(1, Ordering::Relaxed))
-                    {
-                        replies.push((sha, fetch(tag, row, sha)));
-                    }
-                    replies
-                })?);
-            }
-            for worker in workers {
-                for (sha, result) in worker
-                    .join()
-                    .map_err(|_| "compiler manifest reader panicked")?
-                {
-                    match result {
-                        Ok(origin) => {
-                            origins.insert(sha.to_owned(), origin);
-                        }
-                        Err(error) => {
-                            failed.insert(sha.to_owned(), error);
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        Ok(failed)
-    }
-
+    // Validate in catalog order. Once that prefix fails, stop claiming queued
+    // work but retain the immutable manifests of all reads already in flight.
     fn checkpoints(
         plan: &Value,
         origins: &mut Map<String, Value>,
         assets: Vec<Asset>,
         fetch: impl Fn(&str, &Value, &str) -> std::result::Result<Value, Failure> + Sync,
     ) -> Result<Vec<Value>> {
-        let mut failed = read_origins(origins, &assets, fetch)?;
-        let mut rows = Vec::with_capacity(assets.len());
-        for (version, row) in assets {
-            let sha = address(&row)?;
-            if let Some(error) = failed.remove(sha) {
-                return Err(error.into());
+        let mut requested = BTreeSet::new();
+        let mut jobs = Vec::new();
+        for (tag, row) in &assets {
+            if let Ok(sha) = address(row) {
+                if !origins.contains_key(sha) && requested.insert(sha) {
+                    jobs.push((tag.as_str(), row, sha));
+                }
             }
-            let origin = origins.get(sha).ok_or("missing compiler manifest")?;
-            // A cached origin is immutable. Its ownership must still agree
-            // with this attempt's plan and the newly observed asset name.
-            let mut descriptor = Claims::default().add(plan, origin, field(&row, "name")?)?;
-            descriptor["version"] = Value::String(version);
-            descriptor["sha256"] = json!(sha);
-            descriptor["bytes"] = row["size"].clone();
-            rows.push(descriptor);
         }
-        Ok(rows)
+        read_jobs(plan, origins, &assets, &jobs, &AtomicUsize::new(0), fetch)
+    }
+
+    fn read_jobs(
+        plan: &Value,
+        origins: &mut Map<String, Value>,
+        assets: &[Asset],
+        jobs: &[(&str, &Value, &str)],
+        next: &AtomicUsize,
+        fetch: impl Fn(&str, &Value, &str) -> std::result::Result<Value, Failure> + Sync,
+    ) -> Result<Vec<Value>> {
+        thread::scope(|scope| -> Result<_> {
+            let (send, receive) = std::sync::mpsc::sync_channel(4);
+            let mut workers = Vec::new();
+            for _ in 0..jobs.len().min(4) {
+                let send = send.clone();
+                let fetch = &fetch;
+                workers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                    while let Some(&(tag, row, sha)) =
+                        jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        if send.send((sha, fetch(tag, row, sha))).is_err() {
+                            break;
+                        }
+                    }
+                })?);
+            }
+            drop(send);
+            let result = (|| -> Result<_> {
+                let mut failed = BTreeMap::new();
+                let mut rows = Vec::with_capacity(assets.len());
+                for (version, row) in assets {
+                    let sha = address(row)?;
+                    while !origins.contains_key(sha) {
+                        if let Some(error) = failed.remove(sha) {
+                            return Err(Box::new(error));
+                        }
+                        let (id, read) = receive.recv().map_err(|_| "missing compiler manifest")?;
+                        match read {
+                            Ok(origin) => {
+                                origins.insert(id.to_owned(), origin);
+                            }
+                            Err(error) => {
+                                failed.insert(id, error);
+                            }
+                        }
+                    }
+                    // A cached origin must still agree with the current plan and asset name.
+                    let mut descriptor =
+                        Claims::default().add(plan, &origins[sha], field(row, "name")?)?;
+                    descriptor["version"] = json!(version);
+                    descriptor["sha256"] = json!(sha);
+                    descriptor["bytes"] = row["size"].clone();
+                    rows.push(descriptor);
+                }
+                Ok(rows)
+            })();
+            next.store(jobs.len(), Ordering::Relaxed);
+            for (sha, read) in receive {
+                if let Ok(origin) = read {
+                    origins.insert(sha.to_owned(), origin);
+                }
+            }
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| "compiler manifest reader panicked")?;
+            }
+            result
+        })
     }
 
     impl Physical {
@@ -435,6 +448,51 @@ mod native {
             ))
             .is_err());
             Ok(())
+        }
+
+        #[test]
+        fn first_failure_cancels_queued_reads_and_keeps_in_flight_origins() {
+            let assets: Vec<Asset> = (0..12)
+                .map(|n| {
+                    (
+                        n.to_string(),
+                        json!({"digest":format!("{n:064x}"),"size":1}),
+                    )
+                })
+                .collect();
+            let mut origins = Map::new();
+            let started = std::sync::Barrier::new(4);
+            let calls = AtomicUsize::new(0);
+            let jobs: Vec<_> = assets
+                .iter()
+                .map(|(version, row)| (version.as_str(), row, address(row).unwrap()))
+                .collect();
+            let next = AtomicUsize::new(0);
+            let error = read_jobs(&plan(), &mut origins, &assets, &jobs, &next, |tag, _, _| {
+                let index = tag.parse::<usize>().unwrap();
+                calls.fetch_add(1, Ordering::Relaxed);
+                if index < 4 {
+                    started.wait();
+                }
+                if index == 0 {
+                    return Err(Failure::http(503));
+                }
+                let limit = Instant::now() + Duration::from_secs(5);
+                while next.load(Ordering::Relaxed) < jobs.len() {
+                    assert!(Instant::now() < limit, "queue was not closed");
+                    thread::yield_now();
+                }
+                Ok(json!(index))
+            })
+            .unwrap_err();
+            assert_eq!(error.downcast_ref::<Failure>().unwrap().status, Some(503));
+            // A worker can pick up one more item before the consumer observes
+            // the failure. Its successful read belongs to the same snapshot.
+            assert!((4..=5).contains(&calls.load(Ordering::Relaxed)));
+            assert_eq!(origins.len() + 1, calls.load(Ordering::Relaxed));
+            for n in 1..=3 {
+                assert_eq!(origins[&format!("{n:064x}")], json!(n));
+            }
         }
 
         #[test]

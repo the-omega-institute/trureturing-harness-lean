@@ -36,7 +36,7 @@ pub(super) struct Failure {
     delay: Option<u64>,
     exhausted: bool,
     pub(super) inventory_wait: Option<Duration>,
-    quota_deadline: bool,
+    pub(super) quota_deadline: bool,
     category: &'static str,
 }
 impl Failure {
@@ -676,6 +676,16 @@ impl Http {
         deadline: Instant,
         credential: &str,
     ) -> Result<Response<Body>> {
+        self.asset_request_with_wait(req, deadline, credential, thread::sleep)
+    }
+
+    pub(super) fn asset_request_with_wait(
+        &self,
+        req: super::release::Request<'_>,
+        deadline: Instant,
+        credential: &str,
+        wait: impl FnMut(Duration),
+    ) -> Result<Response<Body>> {
         release_response(
             "Module Release asset",
             req.url,
@@ -720,7 +730,7 @@ impl Http {
                     ..Failure::interrupted()
                 })
             },
-            thread::sleep,
+            wait,
         )
         .map(|mut reply| {
             if self.worker_reads() {

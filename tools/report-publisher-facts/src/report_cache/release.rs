@@ -12,6 +12,41 @@ fn index_blocks(worker: bool, header: bool, name: &[u8]) -> bool {
     worker && !header && crate::publication_policy::equal_bytes(name, "index.json".as_bytes())
 }
 
+enum FailedGet {
+    Resume,
+    Route,
+    Stop,
+}
+
+// On the last quota attempt an unauthenticated 403 is a rejected compiler
+// location. A delay outside the budget never authorizes another request.
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    (next is Resume) == (interrupted && !quota && !expired),
+    (next is Route) == (!interrupted && !expired && status.is_some()
+        && (!quota || (compiler && !authenticated && status == Some(403u16)))),
+))]
+fn failed_get(
+    status: Option<u16>,
+    interrupted: bool,
+    quota: bool,
+    expired: bool,
+    compiler: bool,
+    authenticated: bool,
+) -> FailedGet {
+    if expired {
+        FailedGet::Stop
+    } else if interrupted && !quota {
+        FailedGet::Resume
+    } else if !interrupted
+        && status.is_some()
+        && (!quota || (compiler && !authenticated && matches!(status, Some(403))))
+    {
+        FailedGet::Route
+    } else {
+        FailedGet::Stop
+    }
+}
+
 // Only a complete local write may commit this cursor for a later Range.
 #[cfg_attr(verus_keep_ghost, verus_spec(next =>
     ensures
@@ -74,6 +109,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 #[cfg(not(verus_keep_ghost))]
@@ -84,15 +120,55 @@ const REPO: &str = "the-omega-institute/trureturing";
 #[cfg(not(verus_keep_ghost))]
 const DEADLINE: &str = "Release operation deadline exhausted";
 
-// Only the compiler coordinator retains signed locations across observations.
-// Each asset still has to satisfy the current catalog's range and digest checks.
+// One protected compiler reader spans all the polls. Count logical GETs before
+// the HTTP quota loop, and only the bytes delivered to the asset consumer.
 #[cfg(not(verus_keep_ghost))]
-pub(super) type Redirects = std::sync::Mutex<std::collections::HashMap<u64, String>>;
+#[derive(Default)]
+pub(super) struct CompilerTransport {
+    redirects: std::sync::Mutex<std::collections::HashMap<u64, String>>,
+    api_get: AtomicU64,
+    asset_bytes_read: AtomicU64,
+    asset_payload_get: AtomicU64,
+    asset_redirect_get: AtomicU64,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl CompilerTransport {
+    pub(super) fn api_get(&self) {
+        self.api_get.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn summary(&self) -> Option<String> {
+        let fields: Vec<_> = [
+            ("api_get", &self.api_get),
+            ("asset_bytes_read", &self.asset_bytes_read),
+            ("asset_payload_get", &self.asset_payload_get),
+            ("asset_redirect_get", &self.asset_redirect_get),
+        ]
+        .into_iter()
+        .filter_map(|(name, count)| {
+            let count = count.load(Relaxed);
+            (count != 0).then(|| format!("\"{name}\": {count}"))
+        })
+        .collect();
+        (!fields.is_empty()).then(|| format!("Report Release transport {{{}}}", fields.join(", ")))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for CompilerTransport {
+    fn drop(&mut self) {
+        if let Some(line) = self.summary() {
+            // Diagnostics cannot replace the result of the protected read.
+            let _ = writeln!(std::io::stdout().lock(), "{line}");
+        }
+    }
+}
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) struct Asset<'a> {
     pub repo: &'a str,
-    pub(super) redirects: Option<&'a Redirects>,
+    pub(super) compiler: Option<&'a CompilerTransport>,
     pub id: u64,
     pub version: &'a str,
     pub name: &'a str,
@@ -161,12 +237,13 @@ impl<F: FnMut() -> Result<Option<Vec<u8>>>> Read for Ranges<F> {
 impl Asset<'_> {
     fn with_redirect<T>(&self, read: impl FnOnce(&mut Option<String>) -> Result<T>) -> Result<T> {
         self.validate()?;
-        let Some(redirects) = self.redirects else {
+        let Some(compiler) = self.compiler else {
             return read(&mut None);
         };
         // The four concurrent manifest readers must never hold the lock over I/O.
         let table = || {
-            redirects
+            compiler
+                .redirects
                 .lock()
                 .map_err(|_| Failure::invalid("compiler redirect cache unavailable"))
         };
@@ -332,6 +409,13 @@ impl Asset<'_> {
                         .as_nanos();
                     format!("{endpoint}{refresh}{separator}report_refresh={nonce}")
                 });
+                if let Some(compiler) = self.compiler {
+                    if cdn {
+                        compiler.asset_payload_get.fetch_add(1, Relaxed);
+                    } else {
+                        compiler.asset_redirect_get.fetch_add(1, Relaxed);
+                    }
+                }
                 let reply = send(Request {
                     url: &url,
                     api: !cdn && use_api,
@@ -341,11 +425,18 @@ impl Asset<'_> {
                 });
                 let status = match &reply {
                     Ok(response) => response.status().as_u16(),
-                    Err(f) if f.interrupted => break f.clone(),
-                    Err(f) if f.inventory_wait.is_some() || f.status.is_none() => {
-                        return Err(f.clone())
-                    }
-                    Err(f) => f.status.unwrap(),
+                    Err(f) => match failed_get(
+                        f.status,
+                        f.interrupted,
+                        f.inventory_wait.is_some(),
+                        f.quota_deadline,
+                        self.compiler.is_some(),
+                        !cdn && use_api,
+                    ) {
+                        FailedGet::Resume => break f.clone(),
+                        FailedGet::Route => f.status.ok_or_else(|| f.clone())?,
+                        FailedGet::Stop => return Err(f.clone()),
+                    },
                 };
                 match route(status, !cdn && !use_api, cdn, !refresh.is_empty()) {
                     Action::Body => {
@@ -385,6 +476,12 @@ impl Asset<'_> {
                     Action::Refresh => {
                         *signed = None;
                         fallback = false;
+                        if self.compiler.is_some() {
+                            eprintln!(
+                                "Refreshing Release asset {} redirect after HTTP {status}",
+                                self.id
+                            );
+                        }
                         refresh = format!("?retry={:032x}", fastrand::u128(..));
                     }
                     Action::Retry => break Failure::http(status),
@@ -450,15 +547,17 @@ impl Asset<'_> {
             .extensions()
             .get::<super::transport::WorkerRead>()
             .is_some();
-        let blocks = index_blocks(worker, header, self.name.as_bytes());
-        let check_end = (worker && !header) || matches!(part, Part::CompilerRange { .. });
+        let blocks = self.compiler.is_some() || index_blocks(worker, header, self.name.as_bytes());
+        let check_end = self.compiler.is_some()
+            || (worker && !header)
+            || matches!(part, Part::CompilerRange { .. });
         let mut reader = reply.into_body().into_reader();
         // Commit only complete Remote blocks. An interrupted block leaves
         // both the hash and the next Range at its starting offset.
         let mut buf = vec![
             0;
             if blocks {
-                end.min(1024 * 1024) as usize
+                (end - *cursor).min(1024 * 1024) as usize
             } else {
                 64 * 1024
             }
@@ -499,7 +598,7 @@ impl Asset<'_> {
                 }
                 n += count;
                 if !blocks {
-                    // Shards, coordinator reads and header probes resume at each read.
+                    // Worker shards and probes resume at each read.
                     break;
                 }
             }
@@ -515,6 +614,9 @@ impl Asset<'_> {
             // A missing chunk terminator must leave a valid retry range.
             if check_end && next == end && read(&mut [0])? != 0 {
                 return Err(Failure::invalid("Release asset exceeded requested length"));
+            }
+            if let Some(compiler) = self.compiler {
+                compiler.asset_bytes_read.fetch_add(n as u64, Relaxed);
             }
             // A partial local write can advance the file without advancing
             // the digest or request cursor. Only the input is resumable.
@@ -549,7 +651,7 @@ mod tests {
     fn asset(sha: &str) -> Asset<'_> {
         Asset {
             repo: REPO,
-            redirects: None,
+            compiler: None,
             id: 123,
             version: "lean-modules-older-report",
             name: "old.tar.gz-report",
@@ -567,7 +669,7 @@ mod tests {
 
     #[test]
     fn split_reads_reuse_signed_urls_by_asset_id_and_refresh_only_once() {
-        let redirects = Redirects::default();
+        let compiler = CompilerTransport::default();
         let digest = format!("{:x}", Sha256::digest(b"123456"));
         let deadline = Instant::now() + Duration::from_secs(300);
         let first = "https://release-assets.githubusercontent.com/first";
@@ -577,7 +679,7 @@ mod tests {
         let mut read = |id, expected: &[(&str, u16, &str)]| {
             let mut script = expected.iter();
             let current = Asset {
-                redirects: Some(&redirects),
+                compiler: Some(&compiler),
                 id,
                 name: "split-a.json",
                 ..asset(&digest)
@@ -640,14 +742,14 @@ mod tests {
 
     #[test]
     fn compiler_ranges_keep_the_signed_location_after_transient_asset_failure() {
-        let redirects = Redirects::default();
+        let compiler = CompilerTransport::default();
         let sha = "f".repeat(64);
         let cdn = "https://release-assets.githubusercontent.com/compiler";
         let deadline = Instant::now() + Duration::from_secs(300);
         for manifest in [true, false] {
             let current = Asset {
                 id: if manifest { 1 } else { 2 },
-                redirects: Some(&redirects),
+                compiler: Some(&compiler),
                 name: if manifest {
                     "compiler-shard-test.tar.gz"
                 } else {

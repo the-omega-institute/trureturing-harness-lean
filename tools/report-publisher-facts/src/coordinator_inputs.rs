@@ -1,12 +1,59 @@
 //! Join inherited, physical and cached compiler outputs observed during one Report poll.
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok <==> index < count && (!owner || index < physical),
 ))]
 fn valid_reference(index: usize, count: usize, owner: bool, physical: usize) -> bool {
     index < count && (!owner || index < physical)
+}
+
+// An inherited group or an earlier physical owner keeps its row and position.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires obeys_cmp::<String>(),
+    ensures known@ == old(known)@.insert(group),
+        old(known)@.contains(group) ==> groups@ == old(groups)@,
+        !old(known)@.contains(group) ==> groups@ == old(groups)@.push((group, groups@.last().1))
+            && vstd::pervasive::cloned(*row, groups@.last().1),
+))]
+fn add_owner<T: Clone>(
+    known: &mut BTreeSet<String>,
+    groups: &mut Vec<(String, T)>,
+    group: String,
+    row: &T,
+) {
+    if known.insert(group.clone()) {
+        groups.push((group, row.clone()));
+    }
+}
+
+// Only entries and explicitly supplied gaps belong to the poll. All other
+// fields, including the inventory's original timestamps, stay pinned.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires obeys_cmp::<K>(), entries_key != gaps_key,
+    ensures
+        snapshot@.contains_key(entries_key) && snapshot@[entries_key] == entries,
+        snapshot@ == match gaps {
+            Some(value) => old(snapshot)@.insert(entries_key, entries).insert(gaps_key, value),
+            None => old(snapshot)@.insert(entries_key, entries),
+        },
+        forall|key: K| old(snapshot)@.contains_key(key) && key != entries_key
+            && (key != gaps_key || gaps.is_none()) ==>
+            snapshot@.contains_key(key) && #[trigger] snapshot@[key] == old(snapshot)@[key],
+))]
+fn apply_poll<K: Ord, T>(
+    snapshot: &mut BTreeMap<K, T>,
+    entries_key: K,
+    entries: T,
+    gaps_key: K,
+    gaps: Option<T>,
+) {
+    snapshot.insert(entries_key, entries);
+    if let Some(value) = gaps {
+        snapshot.insert(gaps_key, value);
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -190,9 +237,7 @@ mod native {
                 if !super::valid_reference(index, digests.len(), true, count) {
                     return Err("invalid compiler owner index".into());
                 }
-                if known.insert(group.clone()) {
-                    self.groups.push((group, physical[index].clone()));
-                }
+                super::add_owner(&mut known, &mut self.groups, group, &physical[index]);
             }
             Ok(result)
         }
@@ -231,10 +276,18 @@ mod native {
             if !changes["entries"].is_object() {
                 return Err("missing compiler inventory".into());
             }
-            snapshot["entries"] = changes["entries"].take();
-            if changes.get("gaps").is_some() {
-                snapshot["gaps"] = changes["gaps"].take();
-            }
+            let Value::Object(fields) = snapshot else {
+                return Err("missing compiler inventory".into());
+            };
+            let mut pinned: Rows = fields.into_iter().collect();
+            super::apply_poll(
+                &mut pinned,
+                "entries".to_owned(),
+                changes["entries"].take(),
+                "gaps".to_owned(),
+                changes.get_mut("gaps").map(Value::take),
+            );
+            snapshot = Value::Object(pinned.into_iter().collect());
             selected.current(&mut scoped, &snapshot["entries"], parts, releases)?
         } else {
             selected.historical(releases.noncoherent(&scoped)?)?;

@@ -2,7 +2,8 @@
 //! Drive the pinned ureq body decoder and Release resumption without a socket.
 use super::{
     asset_transport::PreserveReset,
-    release::Asset,
+    base::{Checkpoints, Reader},
+    release::{Asset, CompilerTransport},
     transport::{Endpoint, Failure, Http, REPORT_RELEASE_REPO},
 };
 use sha2::{Digest, Sha256};
@@ -308,7 +309,7 @@ fn only_worker_release_metadata_requires_complete_response_framing() {
 fn asset<'a>(name: &'a str, digest: &'a str) -> Asset<'a> {
     Asset {
         repo: REPORT_RELEASE_REPO,
-        redirects: None,
+        compiler: None,
         id: 123,
         version: "lean-modules-older-report",
         name,
@@ -318,12 +319,188 @@ fn asset<'a>(name: &'a str, digest: &'a str) -> Asset<'a> {
 }
 
 #[test]
+fn physical_matching_refs_check_error_framing_without_a_tag_retry() {
+    for (ending, framed) in [(Ending::TruncatedChunk, true), (Ending::Complete, false)] {
+        let reader = Reader::test_physical(Http::test_reader(response_agent([response(
+            "503 Service Unavailable",
+            "abc",
+            ending,
+        )])));
+        assert_eq!(reader.compiler_summary(), None);
+        let error = reader.volumes("lean-modules-pinned").unwrap_err();
+        let failure = error.downcast_ref::<Failure>().unwrap();
+        assert_eq!(failure.catalog_framing, framed);
+        assert_eq!(failure.status, (!framed).then_some(503));
+        assert_eq!(super::compiler_error(error.as_ref()).0, !framed);
+        assert_eq!(
+            reader.compiler_summary().as_deref(),
+            Some(r#"Report Release transport {"api_get": 1}"#),
+        );
+    }
+}
+
+const SIGNED: &str = "302 Found\r\nLocation: https://release-assets.githubusercontent.com/content";
+
+#[test]
+fn physical_reads_count_api_calls_redirects_cached_payloads_and_delivered_bytes() {
+    let tag = "lean-modules-pinned";
+    let content = r#"{"n":1}"#;
+    let reader = Reader::test_physical(Http::test_reader(response_agent([
+        response("200 OK", "[]", Ending::Complete),
+        response(
+            "200 OK",
+            r#"{"tag_name":"lean-modules-pinned","draft":false,"prerelease":false,"assets":[]}"#,
+            Ending::Complete,
+        ),
+        response(SIGNED, "", Ending::Complete),
+        response("200 OK", content, Ending::Complete),
+        response("200 OK", content, Ending::Complete),
+    ])));
+    assert_eq!(reader.volumes(tag).unwrap(), serde_json::json!([]));
+    assert!(reader.compiler_assets(tag).unwrap().is_empty());
+    let name = "split-a.json";
+    let row = serde_json::json!({
+        "name":name, "state":"uploaded", "id":123, "size":content.len(),
+        "digest":format!("sha256:{:x}", Sha256::digest(content.as_bytes())),
+    });
+    for _ in 0..2 {
+        assert_eq!(reader.compiler_split(tag, name, &row).unwrap()["n"], 1);
+    }
+    assert_eq!(
+        reader.compiler_summary().as_deref(),
+        Some(
+            r#"Report Release transport {"api_get": 2, "asset_bytes_read": 14, "asset_payload_get": 2, "asset_redirect_get": 1}"#
+        ),
+    );
+}
+
+#[test]
+fn physical_eighth_quota_denial_switches_origin_without_counting_quota_retries() {
+    let digest = format!("{:x}", Sha256::digest(b"123456"));
+    for signed in [false, true] {
+        let compiler = CompilerTransport::default();
+        let checkpoint = Asset {
+            compiler: Some(&compiler),
+            ..asset("split-a.json", &digest)
+        };
+        let redirect = || response(SIGNED, "", Ending::Complete);
+        let mut replies = Vec::new();
+        if signed {
+            replies.push(redirect());
+        }
+        replies.extend(
+            (0..8).map(|_| response("403 Forbidden\r\nRetry-After: 1", "", Ending::Complete)),
+        );
+        if signed {
+            replies.push(redirect());
+        }
+        replies.push(response("200 OK", "123456", Ending::Complete));
+        let http = Http::test_reader(response_agent(replies));
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut requests = Vec::new();
+        let mut waits = Vec::new();
+        checkpoint
+            .transfer(
+                &tempfile::tempfile().unwrap(),
+                deadline,
+                |req| {
+                    requests.push((
+                        req.api,
+                        req.refresh,
+                        req.url.contains("githubusercontent.com"),
+                    ));
+                    http.asset_request_with_wait(req, deadline, "Bearer offline-fixture", |delay| {
+                        waits.push(delay.as_secs())
+                    })
+                },
+                |_| panic!("unexpected outer retry"),
+            )
+            .unwrap();
+        assert_eq!(waits, [1; 7]);
+        if signed {
+            assert_eq!(
+                requests,
+                [
+                    (false, false, false),
+                    (false, false, true),
+                    (false, true, false),
+                    (false, false, true),
+                ]
+            );
+            assert_eq!(
+                compiler.summary().as_deref(),
+                Some(
+                    r#"Report Release transport {"asset_bytes_read": 6, "asset_payload_get": 2, "asset_redirect_get": 2}"#
+                ),
+            );
+        } else {
+            assert_eq!(requests, [(false, false, false), (true, false, false)]);
+            assert_eq!(
+                compiler.summary().as_deref(),
+                Some(
+                    r#"Report Release transport {"asset_bytes_read": 6, "asset_redirect_get": 2}"#
+                ),
+            );
+        }
+    }
+}
+
+#[test]
+fn physical_quota_deadline_and_invalid_headers_do_not_switch_origin_or_refresh() {
+    let digest = "d".repeat(64);
+    for (signed, after) in [
+        (false, "1000"),
+        (true, "1000"),
+        (false, "bad"),
+        (true, "bad"),
+    ] {
+        let compiler = CompilerTransport::default();
+        let checkpoint = Asset {
+            compiler: Some(&compiler),
+            ..asset("split-a.json", &digest)
+        };
+        let mut replies = Vec::new();
+        if signed {
+            replies.push(response(SIGNED, "", Ending::Complete));
+        }
+        replies.push(response(
+            &format!("403 Forbidden\r\nRetry-After: {after}"),
+            "",
+            Ending::Complete,
+        ));
+        let http = Http::test_reader(response_agent(replies));
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let failure = checkpoint
+            .transfer(
+                &tempfile::tempfile().unwrap(),
+                deadline,
+                |req| {
+                    http.asset_request_with_wait(req, deadline, "Bearer offline-fixture", |_| {
+                        panic!("unexpected quota wait")
+                    })
+                },
+                |_| panic!("unexpected outer retry"),
+            )
+            .unwrap_err();
+        assert_eq!(failure.status, (after == "1000").then_some(403));
+        assert_eq!(failure.quota_deadline, after == "1000");
+        if after == "bad" {
+            assert_eq!(failure.to_string(), "invalid GitHub rate limit header");
+        }
+    }
+}
+
+#[test]
 fn physical_manifest_exhausted_short_body_cannot_restart_discovery() {
     let sha = "d".repeat(64);
-    let checkpoint = asset("compiler-shard-test.tar.gz", &sha);
     let first = "206 Partial Content\r\nContent-Range: bytes 0-5/6";
     let deadline = Instant::now() + Duration::from_secs(300);
     for ending in [Ending::CleanShort, Ending::Eof] {
+        let compiler = CompilerTransport::default();
+        let checkpoint = Asset {
+            compiler: Some(&compiler),
+            ..asset("compiler-shard-test.tar.gz", &sha)
+        };
         let replies = std::iter::once(response(first, "123", ending))
             .chain((0..4).map(|_| response(PARTIAL, "", ending)));
         let http = Http::test_reader(response_agent(replies));
@@ -350,6 +527,10 @@ fn physical_manifest_exhausted_short_body_cannot_restart_discovery() {
             ]
         );
         assert_eq!(delays, [1, 2, 4, 8]);
+        assert_eq!(
+            compiler.summary().as_deref(),
+            Some(r#"Report Release transport {"asset_bytes_read": 3, "asset_redirect_get": 5}"#),
+        );
         assert_eq!(
             super::compiler_error(&failure),
             (false, "truncated Release asset".to_owned())

@@ -251,6 +251,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             "report-verify-worker",
             "report-inherit",
             "report-worker-baseline",
+            "report-worker-parent",
         ],
     );
     bind("WAVE", r.wave, &["report-wave"]);

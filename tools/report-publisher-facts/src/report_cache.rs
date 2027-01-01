@@ -48,6 +48,8 @@ pub(crate) mod owner_release_tests;
 mod warm;
 pub(crate) mod warm_session;
 pub(crate) mod worker_baseline;
+mod worker_parent;
+pub(crate) mod worker_parent_session;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use inventory::run as inventory;
 mod read;

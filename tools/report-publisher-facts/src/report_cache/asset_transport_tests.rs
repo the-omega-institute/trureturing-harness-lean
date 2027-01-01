@@ -66,7 +66,9 @@ impl Connector for FakeConnector {
             .unwrap()
             .pop_front()
             .expect("unexpected HTTP retry");
-        if details.uri.path() == "/progress" {
+        if details.uri.path() == "/progress"
+            || details.uri.path() == "/repos/the-omega-institute/trureturing/actions/runs/71"
+        {
             assert!(details.config.timeouts().global.unwrap() > Duration::from_secs(120));
         }
         stream.tls = details.needs_tls();
@@ -537,6 +539,20 @@ fn header_probe_resumes_at_streamed_prefix_after_chunk_loss() {
     assert_eq!(ranges, ["bytes=0-74", "bytes=37-74"]);
     assert_eq!(&header[..37], &[b'a'; 37]);
     assert_eq!(&header[37..], &[b'b'; 38]);
+}
+
+#[test]
+fn parent_observation_rejects_truncated_rate_limits_before_retry() {
+    let http = Http::test_reader(response_agent([response(
+        "429 Too Many Requests\r\nRetry-After: 1",
+        "abc",
+        Ending::TruncatedChunk,
+    )]));
+    let error = http
+        .worker_parent(71, "Bearer offline-fixture")
+        .unwrap_err();
+    assert!(error.catalog_framing, "{error:?}");
+    assert_eq!(error.retry_catalog(0), None);
 }
 
 #[test]

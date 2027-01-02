@@ -36,3 +36,11 @@ pub fn use_packaged_ledger(required: bool, installed: bool) -> bool {
 pub fn cache_historical_tools(packaged: bool, host_pin: bool) -> bool {
     !packaged && host_pin
 }
+
+// The caller observes the directory entry without following a final link.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (regular && executable)
+))]
+pub fn usable_companion(regular: bool, executable: bool) -> bool {
+    regular && executable
+}

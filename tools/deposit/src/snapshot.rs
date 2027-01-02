@@ -174,7 +174,7 @@ mod runtime {
     }
 
     fn run_checker(verb: &str, payload: &serde_json::Value) -> Result<()> {
-        let checker = std::env::current_exe()?.with_file_name("trureturing-ci-check");
+        let checker = crate::deposit::companion(crate::deposit::CHECKER)?;
         let mut child = Command::new(checker)
             .arg(verb)
             .stdin(Stdio::piped())

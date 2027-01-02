@@ -181,14 +181,18 @@ fn stopping_a_blocked_heartbeat_reaps_the_writer_without_a_reader() -> Result<()
 #[test]
 fn ordinary_output_drains_every_byte_without_changing_shared_descriptor_flags() -> Result<()> {
     use rustix::fs::fcntl_getfl;
-    let (mut reader, writer) = io::pipe()?;
+    use std::io::Write;
+    let (mut reader, mut writer) = io::pipe()?;
     let consumer = thread::spawn(move || {
         let mut received = Vec::new();
         reader.read_to_end(&mut received).map(|_| received)
     });
-    let data = (0..300_000).map(|n| n as u8).collect::<Vec<_>>();
+    let data = (0..300_001).map(|n| n as u8).collect::<Vec<_>>();
+    // Darwin records FWASWRITTEN after the first write. Prime the pipe
+    // before comparing the complete flag word across the relay.
+    writer.write_all(&data[..1])?;
     let flags = fcntl_getfl(&writer)?;
-    relay(&writer, &data, &AtomicBool::new(false), None)?;
+    relay(&writer, &data[1..], &AtomicBool::new(false), None)?;
     assert_eq!(fcntl_getfl(&writer)?, flags);
     drop(writer);
     assert_eq!(consumer.join().expect("pipe reader")?, data);

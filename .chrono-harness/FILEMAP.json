@@ -19785,6 +19785,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:tools/report-publisher-facts/src/report_cache/restore/archive.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/compiler_install.rs"
         },
         {

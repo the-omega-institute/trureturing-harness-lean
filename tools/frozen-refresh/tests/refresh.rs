@@ -529,6 +529,11 @@ fn shim(tool: &str, args: &[String]) {
             fs::write(state(&root, source), "aligned").unwrap();
         }
     }
+    if batch == 0 && env::var("REDIRECT_AFTER").as_deref() == Ok(step) {
+        let path = PathBuf::from(env::var_os("MEMBER").unwrap());
+        fs::rename(&path, path.with_extension("saved")).unwrap();
+        symlink(root.join("bin").join(path.file_name().unwrap()), path).unwrap();
+    }
 }
 
 fn invoke(root: &Path, cmd: &mut Command, expected: &[&str], status: i32) -> Output {
@@ -663,6 +668,54 @@ fn validation(root: &Path) {
     fs::remove_file(root.join(&source)).unwrap();
     invalid(root, &format!("missing source {source}"));
     fs::remove_file(state(root, &source)).unwrap();
+}
+
+// A successful step can outlive the installation checked at request entry.
+fn changed_members(root: &Path, paths: &[String]) {
+    let packages = root.join("pinned packages");
+    let selector = packages
+        .join(REPORTER)
+        .join("0.1.0-alpha.19.pr.517")
+        .join(READER);
+    let mut sources = paths.to_vec();
+    sources.sort();
+    for member in [
+        packages.join(PREPARE).join("0.1.0-test.921").join(PREPARE),
+        selector.with_file_name("trureturing-compiler-publication"),
+        selector,
+    ] {
+        for step in ["prepare", "align"] {
+            for source in &sources {
+                write(&state(root, source), "original");
+            }
+            let mut cmd = command(root);
+            configured(&mut cmd, root);
+            cmd.env("CASE", "plain")
+                .env("STRATALINT_LEAN_REPORT_LOG_DIR", "retained logs")
+                .env("SOURCES", sources.join("\n"))
+                .env("REDIRECT_AFTER", step)
+                .env("MEMBER", &member);
+            let mut calls = vec!["pin"];
+            calls.extend(BINDINGS);
+            calls.push("prepare");
+            if step == "align" {
+                calls.extend(["report", "align"]);
+            }
+            let result = invoke(root, &mut cmd, &calls, 1);
+            assert_eq!(result.stdout, b"FROZEN_REFRESH_BATCH selectors=1-32/33\n");
+            assert!(String::from_utf8_lossy(&result.stderr)
+                .contains(member.file_name().unwrap().to_str().unwrap()));
+            for (index, source) in sources.iter().enumerate() {
+                let aligned = step == "align" && index < 32;
+                assert_eq!(
+                    fs::read_to_string(state(root, source)).unwrap(),
+                    if aligned { "aligned" } else { "original" }
+                );
+            }
+            fs::remove_file(&member).unwrap();
+            fs::rename(member.with_extension("saved"), &member).unwrap();
+        }
+    }
 }
 
 fn batches(root: &Path, paths: &[String], custom: bool, fail: Option<(usize, &str, i32)>) {
@@ -1062,6 +1115,7 @@ fn main() {
         1,
     );
     fs::remove_file(state(root, &late)).unwrap();
+    changed_members(root, &paths);
     batches(root, &paths, true, Some((1, "prepare", 19)));
     batches(root, &paths, true, None);
     write(&root.join("Meta/lean-report-slot/mise.toml"), "configured");

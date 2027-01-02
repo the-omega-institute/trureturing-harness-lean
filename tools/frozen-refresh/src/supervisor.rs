@@ -194,6 +194,8 @@ fn reserve_marker(marker: &Path) -> io::Result<File> {
 }
 
 fn launch(args: &[OsString], scratch: &Path, marker: &File) -> io::Result<Child> {
+    // Slot admission may have waited since the driver's last check.
+    crate::refresh::physical_member(Path::new(&args[0]))?;
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..])
         .env("TMPDIR", scratch)

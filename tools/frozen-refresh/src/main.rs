@@ -172,19 +172,24 @@ mod refresh {
         Ok(dir)
     }
 
+    // Preserve lookup errors for the supervisor's 126/127 exit contract.
+    pub(super) fn physical_member(path: &Path) -> io::Result<()> {
+        let resolved = path.canonicalize()?;
+        if !crate::policy::installed_member(
+            executable(path),
+            path.as_os_str().as_encoded_bytes(),
+            resolved.as_os_str().as_encoded_bytes(),
+        ) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     fn installed(root: &Path, member: &str) -> io::Result<PathBuf> {
         let path = root.join(member);
-        if !path.canonicalize().is_ok_and(|resolved| {
-            crate::policy::installed_member(
-                executable(&path),
-                path.as_os_str().as_encoded_bytes(),
-                resolved.as_os_str().as_encoded_bytes(),
-            )
-        }) {
-            return Err(io::Error::other(format!(
-                "missing or redirected frozen executable {member}"
-            )));
-        }
+        physical_member(&path).map_err(|_| {
+            io::Error::other(format!("missing or redirected frozen executable {member}"))
+        })?;
         Ok(path)
     }
 
@@ -242,6 +247,17 @@ mod refresh {
             })
         }
 
+        // Pin and resolve once. Recheck those same paths after potentially
+        // long preparation or alignment, without selecting a new installation.
+        fn recheck(&self) -> io::Result<()> {
+            for path in [&self.prepare, &self.selector, &self.publication] {
+                physical_member(path).map_err(|err| {
+                    io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+                })?;
+            }
+            Ok(())
+        }
+
         fn bind(&self, mut command: Command) -> Command {
             command
                 .env("STRATALINT_LEAN_SCOPE_SELECTOR", &self.selector)
@@ -280,6 +296,7 @@ mod refresh {
             batch: &Path,
             slot: Option<&(String, PathBuf)>,
         ) -> io::Result<()> {
+            self.recheck()?;
             let mut command = Self::activate(
                 root,
                 &root.join("Meta/frozen-membership"),
@@ -471,6 +488,7 @@ mod refresh {
                 if let Some((_, directory)) = &slot {
                     installed(directory, SLOT)?;
                 }
+                preparation.recheck()?;
                 let batch = &paths[start..end];
                 let targets = batch
                     .iter()

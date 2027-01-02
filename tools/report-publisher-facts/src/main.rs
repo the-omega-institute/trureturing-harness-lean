@@ -87,6 +87,8 @@ mod operation_budget;
 #[cfg(verus_keep_ghost)]
 mod package;
 // The shared policy also defines workspace-only routes.
+#[path = "../../shared/gzip.rs"]
+mod gzip;
 #[allow(dead_code)]
 #[path = "../../compiled-judge-runtime/src/policy.rs"]
 mod policy;
@@ -183,6 +185,7 @@ fn main() -> std::process::ExitCode {
         ),
         (b"report-restore-base", Entry::Run(final_report::run)),
         (b"report-coordinate", Entry::Run(coordinator::run)),
+        (b"report-reuse", Entry::Run(report_cache::reuse::run)),
         (b"report-final-operand", Entry::Run(final_operand::run)),
         (b"report-final-lane", Entry::Run(final_report::publish)),
         (b"report-save-units", Entry::Run(report_cache::save_units)),

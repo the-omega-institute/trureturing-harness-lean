@@ -97,10 +97,17 @@ fn resolve<E>(hit: bool, release: impl FnOnce() -> Result<(), E>) -> Result<(), 
 // Release and tag reads consume HTTP bodies. Protected tips and rolling
 // markers retain the recoverable command-line metadata contract.
 #[cfg_attr(verus_keep_ghost, verus_spec(framed => ensures
-    framed == (worker && (release || tag || (compiler && volumes))),
+    framed == (worker && (release || tag || ((compiler || reuse) && volumes))),
 ))]
-fn worker_catalog(worker: bool, release: bool, tag: bool, compiler: bool, volumes: bool) -> bool {
-    worker && (release || tag || (compiler && volumes))
+fn worker_catalog(
+    worker: bool,
+    release: bool,
+    tag: bool,
+    compiler: bool,
+    reuse: bool,
+    volumes: bool,
+) -> bool {
+    worker && (release || tag || ((compiler || reuse) && volumes))
 }
 
 // Both cache extraction and Release verification consume the worker budget.
@@ -411,6 +418,8 @@ mod native {
         catalogs: HashMap<String, Catalog>,
         release_ids: HashMap<String, u64>,
         absent: HashSet<String>,
+        refused_parts: HashSet<String>,
+        reuse: bool,
         checked_layout: Option<u64>,
         legacy: Option<((u64, u64, String), Value)>,
     }
@@ -599,22 +608,35 @@ mod native {
                 catalogs: HashMap::new(),
                 release_ids: HashMap::new(),
                 absent: HashSet::new(),
+                refused_parts: HashSet::new(),
+                reuse: false,
                 checked_layout: None,
                 legacy: None,
             }
         }
 
         #[cfg(test)]
-        pub(in crate::report_cache) fn test_physical(http: Http) -> Self {
-            let mut reader = Self::with_http(
+        pub(in crate::report_cache) fn test_worker(http: Http) -> Self {
+            Self::with_http(
                 http,
                 REPORT_RELEASE_REPO.to_owned(),
                 "Bearer offline-fixture".to_owned(),
                 Instant::now() + Duration::from_secs(300),
                 None,
-            );
+            )
+        }
+
+        #[cfg(test)]
+        pub(in crate::report_cache) fn test_physical(http: Http) -> Self {
+            let mut reader = Self::test_worker(http);
             reader.compiler = Some(CompilerTransport::default());
             reader
+        }
+
+        // The protected reuse worker retrieves the current volume list as a
+        // single HTTP document. Other readers retain their own metadata policy.
+        pub(in crate::report_cache) fn reuse_catalogs(&mut self) {
+            self.reuse = true;
         }
 
         #[cfg(test)]
@@ -630,6 +652,7 @@ mod native {
                 release,
                 path.starts_with("git/ref/tags/"),
                 self.compiler.is_some(),
+                self.reuse,
                 path.starts_with("git/matching-refs/tags/"),
             ) {
                 Endpoint::WorkerCatalog
@@ -772,6 +795,45 @@ mod native {
     use super::super::final_group::{Archive, Releases};
 
     impl Reader {
+        fn writable_part<'a>(&self, tag: &'a str) -> Result<Option<&'a str>> {
+            let source = version_source(tag, true, true)?;
+            if self.refused_parts.contains(tag) {
+                return Err("Report part source already rejected".into());
+            }
+            Ok(tag.contains("-part-").then_some(source))
+        }
+
+        fn check_report_tag(&mut self, tag: &str, source: &str, allow_absent: bool) -> Result<()> {
+            if version_source(tag, true, true)? != source {
+                return Err("unexpected Report tag".into());
+            }
+            let result = match self.api(&format!("git/ref/tags/{tag}")) {
+                Err(error) if allow_absent && error.status == Some(404) => Ok(()),
+                Err(error) => Err(error.into()),
+                Ok(row)
+                    if super::owner_ref(
+                        tag.as_bytes(),
+                        source.as_bytes(),
+                        row["ref"].as_str().unwrap_or_default().as_bytes(),
+                        row["object"]["type"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .as_bytes(),
+                        row["object"]["sha"].as_str().unwrap_or_default().as_bytes(),
+                    ) =>
+                {
+                    Ok(())
+                }
+                Ok(_) => Err("early report tag differs from its claimed source".into()),
+            };
+            // A read can cache the catalog before rejecting its ref. A rejected
+            // creation must also stay terminal during lost-response recovery.
+            if result.is_err() && tag.contains("-part-") {
+                self.refused_parts.insert(tag.to_owned());
+            }
+            result
+        }
+
         fn writable(&mut self, tag: &str, page: Value) -> Result<(u64, Catalog)> {
             let id = page["id"]
                 .as_u64()
@@ -785,11 +847,8 @@ mod native {
             self.release_ids.insert(tag.into(), id);
             Ok((id, assets))
         }
-    }
 
-    impl Releases for Reader {
-        fn volume(&mut self, tag: &str, refresh: bool) -> Result<Option<(u64, Catalog)>> {
-            version_source(tag, true, true)?;
+        fn load_volume(&mut self, tag: &str, refresh: bool) -> Result<Option<(u64, Catalog)>> {
             if !refresh {
                 if let (Some(id), Some(rows)) = (self.release_ids.get(tag), self.catalogs.get(tag))
                 {
@@ -811,8 +870,31 @@ mod native {
                 Err(e) => Err(e.into()),
             }
         }
+    }
+
+    impl Releases for Reader {
+        fn volume(&mut self, tag: &str, refresh: bool) -> Result<Option<(u64, Catalog)>> {
+            let source = self.writable_part(tag)?;
+            let volume = self.load_volume(tag, refresh)?;
+            if let (Some(source), Some(_)) = (source, &volume) {
+                evidence::Checkpoints::check_tag(self, tag, source)?;
+            }
+            Ok(volume)
+        }
+
         fn create(&mut self, tag: &str, page: Value) -> Result<(u64, Catalog)> {
+            let source = self.writable_part(tag)?;
+            if let Some(source) = source {
+                if page["tag_name"] != tag || page["target_commitish"] != source {
+                    return Err("unexpected Report part destination".into());
+                }
+                // A tag may already exist without a corresponding Release.
+                self.check_report_tag(tag, source, true)?;
+            }
             let release = self.http.create_report_volume(&self.credential, &page)?;
+            if let Some(source) = source {
+                evidence::Checkpoints::check_tag(self, tag, source)?;
+            }
             self.absent.remove(tag);
             self.writable(tag, release)
         }
@@ -1269,19 +1351,13 @@ mod native {
         }
     }
 
-    impl evidence::Checkpoints for Reader {
-        fn layout(&mut self, version: &str) -> Result<Option<Value>> {
+    impl Reader {
+        fn read_layout(
+            &mut self,
+            version: &str,
+            catalog: Option<Catalog>,
+        ) -> Result<Option<Value>> {
             const LAYOUT: &str = "report-progress-v1.json";
-            version_source(version, true, false)?;
-            let now = crate::poll::monotonic_ns()?;
-            let refresh = super::super::owner_release::needs_refresh(self.checked_layout, now);
-            let catalog = if refresh {
-                let catalog = self.fresh(version)?;
-                self.checked_layout = Some(now);
-                catalog
-            } else {
-                self.wave_catalog(version)?
-            };
             let row = catalog.as_ref().and_then(|assets| assets.get(LAYOUT));
             let Some(row) = row.filter(|r| !(r["state"] == "starter" && r["size"] == 0)) else {
                 self.legacy = None;
@@ -1303,25 +1379,32 @@ mod native {
             self.legacy = Some((address, layout.clone()));
             Ok(Some(layout))
         }
-        fn check_tag(&mut self, tag: &str, source: &str) -> Result<()> {
-            if version_source(tag, true, true)? != source {
-                return Err("unexpected Report tag".into());
-            }
-            let row = self.api(&format!("git/ref/tags/{tag}"))?;
-            if super::owner_ref(
-                tag.as_bytes(),
-                source.as_bytes(),
-                row["ref"].as_str().unwrap_or_default().as_bytes(),
-                row["object"]["type"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .as_bytes(),
-                row["object"]["sha"].as_str().unwrap_or_default().as_bytes(),
-            ) {
-                Ok(())
+    }
+
+    impl evidence::Checkpoints for Reader {
+        fn layout(&mut self, version: &str) -> Result<Option<Value>> {
+            version_source(version, true, false)?;
+            let now = crate::poll::monotonic_ns()?;
+            let refresh = super::super::owner_release::needs_refresh(self.checked_layout, now);
+            let catalog = if refresh {
+                let catalog = self.fresh(version)?;
+                self.checked_layout = Some(now);
+                catalog
             } else {
-                Err("early report tag differs from its claimed source".into())
-            }
+                self.wave_catalog(version)?
+            };
+            self.read_layout(version, catalog)
+        }
+
+        fn assigned_layout(&mut self, version: &str) -> Result<Option<Value>> {
+            // The worker already observed this catalog when binding its owner
+            // or checking the current physical shards. Only waves poll again.
+            version_source(version, true, false)?;
+            let catalog = self.wave_catalog(version)?;
+            self.read_layout(version, catalog)
+        }
+        fn check_tag(&mut self, tag: &str, source: &str) -> Result<()> {
+            self.check_report_tag(tag, source, false)
         }
         fn parts(&mut self, version: &str) -> Result<Vec<String>> {
             candidates(version, self.volumes(version)?)
@@ -1402,6 +1485,182 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::report_cache::{evidence_current, final_group::Destination};
+
+        fn with_volume_reader(
+            replies: Vec<(String, u16, Value)>,
+            check: impl FnOnce(&mut Reader) -> Result<()>,
+        ) -> Result<()> {
+            use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+            use ureq::{
+                http::{Request, Response},
+                middleware::MiddlewareNext,
+                Agent, Body, SendBody,
+            };
+
+            let expected = replies.len();
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&count);
+            let agent = Agent::config_builder()
+                .http_status_as_error(false)
+                .middleware(move |request: Request<SendBody>, _: MiddlewareNext<'_>| {
+                    let (path, code, body) = &replies[calls.fetch_add(1, Relaxed)];
+                    assert_eq!(
+                        request.method(),
+                        if path == "releases" { "POST" } else { "GET" }
+                    );
+                    assert_eq!(
+                        request.uri().to_string(),
+                        format!("https://api.github.com/repos/{REPORT_RELEASE_REPO}/{path}")
+                    );
+                    Ok(Response::builder()
+                        .status(*code)
+                        .body(Body::builder().data(body.to_string().into_bytes()))
+                        .unwrap())
+                })
+                .build()
+                .new_agent();
+            check(&mut Reader::test_physical(Http::test_reader(agent)))?;
+            assert_eq!(count.load(Relaxed), expected);
+            Ok(())
+        }
+
+        fn reference(tag: &str, sha: &str) -> (String, u16, Value) {
+            (
+                format!("git/ref/tags/{tag}"),
+                200,
+                json!({"ref":format!("refs/tags/{tag}"),"object":{"type":"commit","sha":sha}}),
+            )
+        }
+
+        fn release(tag: &str, id: u64, rows: Value) -> Value {
+            json!({"tag_name":tag,"id":id,"draft":false,"prerelease":false,"assets":rows})
+        }
+
+        #[test]
+        fn rejected_evidence_cannot_confirm_the_same_digest_or_upload_to_that_part() -> Result<()> {
+            let source = "a".repeat(40);
+            let version = format!("lean-modules-{source}-report");
+            let part = format!("{version}-part-2");
+            let name = "D5.tar.gz-report";
+            let sha = "b".repeat(64);
+            let rows: Vec<_> = (0..900)
+                .map(|n| json!({"name":format!("full-{n}")}))
+                .collect();
+            let asset =
+                json!({"name":name,"state":"uploaded","size":75,"digest":format!("sha256:{sha}")});
+            with_volume_reader(
+                vec![
+                    reference(&version, &source),
+                    (
+                        format!("git/matching-refs/tags/{version}-part-"),
+                        200,
+                        json!([{"ref":format!("refs/tags/{part}")}]),
+                    ),
+                    (
+                        format!("releases/tags/{version}"),
+                        200,
+                        release(&version, 1, json!(rows)),
+                    ),
+                    (
+                        format!("releases/tags/{part}"),
+                        200,
+                        release(&part, 2, json!([asset])),
+                    ),
+                    reference(&part, &"c".repeat(40)),
+                ],
+                |reader| {
+                    let (found, _) = evidence_current::catalog_rows(
+                        reader,
+                        &version,
+                        &source,
+                        [(name, "D5")].into(),
+                    )?;
+                    assert!(found.is_empty());
+                    assert!(reader.catalogs[&part].contains_key(name));
+                    let dest = Destination {
+                        source,
+                        version,
+                        lane: 0,
+                        width: 1,
+                    };
+                    let mut archive = Archive {
+                        file: tempfile::tempfile()?,
+                        bytes: 75,
+                        sha,
+                    };
+                    for key in [name, "other.tar.gz-report"] {
+                        let planned = json!({"key":key,"asset":key,"artifact_kind":"report"});
+                        let error = dest.save(reader, &planned, &mut archive).unwrap_err();
+                        assert!(error.to_string().contains("source already rejected"));
+                    }
+                    Ok(())
+                },
+            )
+        }
+
+        #[test]
+        fn writable_parts_check_the_ref_on_load_cache_hits_and_refresh() -> Result<()> {
+            let source = "a".repeat(40);
+            let tag = format!("lean-modules-{source}-report-part-2");
+            let page = || {
+                (
+                    format!("releases/tags/{tag}"),
+                    200,
+                    release(&tag, 2, json!([])),
+                )
+            };
+            for refresh in [false, true] {
+                let mut replies = vec![page(), reference(&tag, &source), reference(&tag, &source)];
+                if refresh {
+                    replies.push(page());
+                }
+                replies.push(reference(&tag, &"c".repeat(40)));
+                with_volume_reader(replies, |reader| {
+                    for _ in 0..2 {
+                        assert_eq!(reader.volume(&tag, false)?.unwrap().0, 2);
+                    }
+                    assert!(reader.volume(&tag, refresh).is_err());
+                    assert!(reader.volume(&tag, true).is_err());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn creating_a_part_checks_existing_tags_and_the_final_commit() -> Result<()> {
+            let source = "a".repeat(40);
+            let tag = format!("lean-modules-{source}-report-part-2");
+            let request = json!({"tag_name":tag,"target_commitish":source});
+            let wrong = "c".repeat(40);
+            with_volume_reader(vec![reference(&tag, &wrong)], |reader| {
+                assert!(reader.create(&tag, request.clone()).is_err());
+                assert!(reader.volume(&tag, true).is_err());
+                Ok(())
+            })?;
+            for target in [&source, &wrong] {
+                with_volume_reader(
+                    vec![
+                        (format!("git/ref/tags/{tag}"), 404, json!({})),
+                        ("releases".into(), 201, release(&tag, 2, json!([]))),
+                        reference(&tag, target),
+                    ],
+                    |reader| {
+                        let result = reader.create(&tag, request.clone());
+                        if target == &source {
+                            assert_eq!(result?.0, 2);
+                        } else {
+                            assert!(result.is_err());
+                            assert!(reader.volume(&tag, true).is_err());
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(())
+        }
+
         #[test]
         fn new_compiler_attempt_refreshes_the_current_tag_and_its_parts_only() {
             let current = "a".repeat(40);

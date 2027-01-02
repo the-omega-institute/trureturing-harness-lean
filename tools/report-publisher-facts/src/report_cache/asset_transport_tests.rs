@@ -319,6 +319,30 @@ fn asset<'a>(name: &'a str, digest: &'a str) -> Asset<'a> {
 }
 
 #[test]
+fn current_reuse_rejects_truncated_volume_lists_without_a_compiler_reader() {
+    for ending in [Ending::Eof, Ending::TruncatedChunk] {
+        let mut reader = Reader::test_worker(Http::test_reader(response_agent([response(
+            "200 OK", "[]", ending,
+        )])));
+        reader.reuse_catalogs();
+        let error = reader.volumes("lean-modules-pinned-report").unwrap_err();
+        assert!(error.downcast_ref::<Failure>().unwrap().catalog_framing);
+        assert!(super::reuse_restore::fatal(&*error));
+        assert_eq!(reader.compiler_summary(), None);
+    }
+    let mut reader = Reader::test_worker(Http::test_reader(response_agent([response(
+        "200 OK",
+        "[]",
+        Ending::Complete,
+    )])));
+    reader.reuse_catalogs();
+    assert_eq!(
+        reader.volumes("lean-modules-pinned-report").unwrap(),
+        serde_json::json!([])
+    );
+}
+
+#[test]
 fn physical_matching_refs_check_error_framing_without_a_tag_retry() {
     for (ending, framed) in [(Ending::TruncatedChunk, true), (Ending::Complete, false)] {
         let reader = Reader::test_physical(Http::test_reader(response_agent([response(

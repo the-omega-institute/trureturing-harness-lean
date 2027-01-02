@@ -403,7 +403,7 @@ mod native {
             return Ok(hits);
         }
         // The installer restores a pending signal after the directory drops.
-        let mut installer = Installer::final_lane(root, modules);
+        let mut installer = Installer::protected(root, modules, false);
         let dir = tempfile::tempdir()?;
         let receipts = Batch::facets(dir.path(), keys.keys().copied().collect(), attempt)?;
         for (key, receipt) in receipts

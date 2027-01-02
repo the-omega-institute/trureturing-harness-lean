@@ -10,7 +10,7 @@ fn framed(session: bool, finished: bool, newline: bool, cr: bool, extra: bool) -
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Readers, Remote};
+pub(crate) use native::{supervised, Readers, Remote};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -69,6 +69,21 @@ mod native {
         }
     }
 
+    // Stream the worker's diagnostics directly. It can own a Git or Lake
+    // group, so it must get the same cleanup interval as a reader.
+    pub(crate) fn supervised(mask: &InterruptMask, cmd: &mut Command) -> Result<()> {
+        mask.check()?;
+        mask.restore_in_child(cmd);
+        let child = cmd.stdin(Stdio::null()).process_group(0).spawn()?;
+        let mut pipe = Pipe {
+            child: Some(child),
+            until: None,
+        };
+        pipe.finish(mask, "report-reuse")?;
+        mask.check()?;
+        Ok(())
+    }
+
     impl Pipe {
         fn start(mask: &InterruptMask, cmd: &mut Command, until: Option<Instant>) -> Result<Self> {
             mask.check()?;
@@ -95,6 +110,27 @@ mod native {
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
                 return Err(ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self, mask: &InterruptMask, verb: &str) -> Result<()> {
+            loop {
+                self.check(mask)?;
+                match child_group::group_exited(self.child.as_ref().unwrap()) {
+                    Ok(false) => thread::sleep(PAUSE),
+                    Ok(true) => break,
+                    Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                        // We no longer own this process group.
+                        self.child.take();
+                        return Err(e.into());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let status = child_group::finish_group(&mut self.child.take().unwrap())?;
+            if !status.success() {
+                return Err(format!("{verb} exited with {status}").into());
             }
             Ok(())
         }
@@ -138,14 +174,7 @@ mod native {
                 let child = self.child.as_mut().unwrap();
                 match child.stdout.as_mut().unwrap().read(&mut buffer) {
                     Ok(0) => {
-                        while !child_group::group_exited(self.child.as_ref().unwrap())? {
-                            self.check(mask)?;
-                            thread::sleep(PAUSE);
-                        }
-                        let status = child_group::finish_group(&mut self.child.take().unwrap())?;
-                        if !status.success() {
-                            return Err(format!("{verb} exited with {status}").into());
-                        }
+                        self.finish(mask, verb)?;
                         break;
                     }
                     Ok(n) => {

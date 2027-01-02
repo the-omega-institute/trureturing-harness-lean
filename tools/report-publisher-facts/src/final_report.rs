@@ -309,7 +309,7 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{publish, run};
+pub(crate) use native::{interrupted, publish, restore_download, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -814,6 +814,73 @@ mod native {
         sha256: String,
     }
 
+    impl Shard {
+        fn download(
+            &self,
+            lake: &Path,
+            remote: &mut impl Publications,
+            combined: bool,
+        ) -> Result<fs::File> {
+            let file = tempfile::tempfile_in(lake)?;
+            remote.shard(
+                combined,
+                &self.version,
+                &self.asset,
+                &self.key,
+                &self.sha256,
+                self.bytes,
+                &file,
+            )?;
+            Ok(file)
+        }
+    }
+
+    // The worker has already bound current members to the plan or matched
+    // their keys against a promoted index. Validate the full physical
+    // inventory, even when this lane needs only a subset of the reports.
+    pub(crate) fn restore_download(
+        root: &Path,
+        remote: &mut impl Publications,
+        raw: &Value,
+        modules: Modules,
+        combined: bool,
+        reader: &mut Option<report_trace::Reader>,
+    ) -> Result<Names> {
+        let mut row = Shard::deserialize(raw)?;
+        let fingerprint = match (combined, raw.get("artifact_kind")) {
+            (false, Some(kind)) if kind == "report" => Some(
+                raw["fingerprint"]
+                    .as_str()
+                    .ok_or("missing Report fingerprint")?,
+            ),
+            (true, None) => None,
+            _ => return Err("shard content differs from publication index".into()),
+        };
+        let count = row.members.len();
+        let indexed: Names = std::mem::take(&mut row.members).into_iter().collect();
+        if indexed.len() != count
+            || modules.is_empty()
+            || !modules.keys().all(|name| indexed.contains(name))
+        {
+            return Err("invalid indexed Report shard selection".into());
+        }
+        let selection = Selection {
+            indexed,
+            modules,
+            combined: combined.then_some(raw),
+        };
+        let lake = root.join(".lake");
+        if lake.is_symlink() || lake.join("build").is_symlink() {
+            return Err("unsafe restore destination".into());
+        }
+        fs::create_dir_all(&lake)?;
+        let file = row.download(&lake, remote, combined)?;
+        let installed = selection.install(root, reader, || {
+            downloaded(file, row.bytes, &row.sha256, fingerprint)
+        })?;
+        Ok(serde_json::from_value(installed)?)
+    }
+
     // Ownership is checked for the whole paired index. Decode and check
     // physical metadata only when that group reaches its download turn.
     struct Group {
@@ -1093,7 +1160,7 @@ mod native {
                 prefetch,
                 |(name, members)| {
                     let raw = physical(&name);
-                    let row = Shard::deserialize(raw)?;
+                    let mut row = Shard::deserialize(raw)?;
                     let bindings = members
                         .into_iter()
                         .map(|n| modules.remove_entry(&n).ok_or("missing Report binding"))
@@ -1121,7 +1188,7 @@ mod native {
                         Self::Combined(_) if raw.get("artifact_kind").is_none() => None,
                         _ => return Err("shard content differs from publication index".into()),
                     };
-                    let indexed: Names = row.members.into_iter().collect();
+                    let indexed: Names = std::mem::take(&mut row.members).into_iter().collect();
                     if !bindings.keys().all(|name| indexed.contains(name)) {
                         return Err("requested module is outside the indexed shard".into());
                     }
@@ -1132,16 +1199,7 @@ mod native {
                     };
                     // Discard a failed transfer before draining the verified
                     // prefix, even if it filled the disk.
-                    let file = tempfile::tempfile_in(&lake)?;
-                    remote.shard(
-                        combined,
-                        &row.version,
-                        &row.asset,
-                        &row.key,
-                        &row.sha256,
-                        row.bytes,
-                        &file,
-                    )?;
+                    let file = row.download(&lake, remote, combined)?;
                     let archive = Download::keep(file, row.bytes, prefetch)?;
                     Ok((selection, archive, row.bytes, row.sha256, fingerprint))
                 },
@@ -1170,7 +1228,7 @@ mod native {
         }
     }
 
-    fn interrupted(error: &(dyn std::error::Error + 'static)) -> bool {
+    pub(crate) fn interrupted(error: &(dyn std::error::Error + 'static)) -> bool {
         error
             .downcast_ref::<io::Error>()
             .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)

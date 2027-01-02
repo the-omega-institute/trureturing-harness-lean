@@ -78,6 +78,8 @@ pub(super) fn confirmed(
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(super) use native::run;
+#[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{Archive, Destination, Group, Releases, Worker};
 
 #[cfg(not(verus_keep_ghost))]
@@ -130,13 +132,26 @@ mod native {
     }
 
     impl Archive {
-        fn open(
+        pub(crate) fn open(
             scratch: tempfile::TempDir,
             output: &Path,
             planned: &Value,
             response: Value,
         ) -> Result<Self> {
-            let sha = field(&response, "sha256")?.to_owned();
+            let archive = Self::verified(output, planned, &response, None)?;
+            // The upload owns only the open descriptor. Even a fatal signal
+            // during network I/O cannot leave the packed file on disk.
+            scratch.close()?;
+            Ok(archive)
+        }
+
+        pub(in crate::report_cache) fn verified(
+            output: &Path,
+            planned: &Value,
+            response: &Value,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<Self> {
+            let sha = field(response, "sha256")?.to_owned();
             let bytes = response["bytes"]
                 .as_u64()
                 .ok_or("missing packed Report size")?;
@@ -152,13 +167,25 @@ mod native {
             }
             check_header(&mut file, field(planned, "fingerprint")?)?;
             file.rewind()?;
-            if !verified_reader(&file, bytes, &sha)? {
+            struct Input<'a>(&'a File, Option<std::time::Instant>);
+            impl Read for Input<'_> {
+                fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                    if self
+                        .1
+                        .is_some_and(|until| std::time::Instant::now() >= until)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Release operation deadline exhausted",
+                        ));
+                    }
+                    self.0.read(bytes)
+                }
+            }
+            if !verified_reader(Input(&file, deadline), bytes, &sha)? {
                 return Err("local shard differs from its advertised payload".into());
             }
             file.rewind()?;
-            // The upload owns only the open descriptor. Even a fatal signal
-            // during network I/O cannot leave the packed file on disk.
-            scratch.close()?;
             Ok(Self { file, bytes, sha })
         }
     }
@@ -306,7 +333,7 @@ mod native {
     type Launch<'a> = dyn Fn(&mut Command, Option<File>, Option<&File>, Option<&File>) -> io::Result<ExitStatus>
         + 'a;
 
-    fn run(
+    pub(in crate::report_cache) fn run(
         mask: &InstallMask,
         cmd: &mut Command,
         input: Option<File>,

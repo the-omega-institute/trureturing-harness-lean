@@ -25,9 +25,9 @@ mod native {
     pub fn run() -> Result<(), Box<dyn Error>> {
         let mut input = io::stdin().lock().lines();
         let mut output = io::stdout().lock();
-        let (roots, graph, mut raw, pull, recover): (Names, Graph, Names, bool, bool) =
+        let (roots, graph, raw, pull, recover): (Names, Graph, Names, bool, bool) =
             serde_json::from_str(&input.next().ok_or("missing composition graph")??)?;
-        let mut ask = |op: &str, names: &Names| -> Result<Names, Box<dyn Error>> {
+        let ready = compose(&roots, &graph, raw, pull, recover, |op, names| {
             if names.is_empty() {
                 return Ok(Names::new());
             }
@@ -39,8 +39,19 @@ mod native {
                 return Err("unrequested report in composition reply".into());
             }
             Ok(reply)
-        };
+        })?;
+        writeln!(output, "{}", json!({"ready":ready}))?;
+        Ok(())
+    }
 
+    pub(crate) fn compose(
+        roots: &Names,
+        graph: &Graph,
+        mut raw: Names,
+        pull: bool,
+        recover: bool,
+        mut ask: impl FnMut(&str, &Names) -> Result<Names, Box<dyn Error>>,
+    ) -> Result<Names, Box<dyn Error>> {
         // Only descend through misses. A restored archive can supply raw rows
         // without a usable fact, so recheck the protected key independently.
         let mut pending = roots.clone();
@@ -104,7 +115,6 @@ mod native {
             });
             ready.extend(ask("compose", &wave)?);
         }
-        writeln!(output, "{}", json!({"ready":ready}))?;
-        Ok(())
+        Ok(ready)
     }
 }

@@ -28,7 +28,7 @@ const FIRST_LAYOUT: &str = concat!(
     r#""schema":"report-progress-v1","source":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
 );
 
-fn layout(attempt: u64) -> Value {
+pub(super) fn layout(attempt: u64) -> Value {
     let mut value: Value = serde_json::from_str(FIRST_LAYOUT).unwrap();
     value["compiler_parent"]["attempt"] = json!(attempt);
     value

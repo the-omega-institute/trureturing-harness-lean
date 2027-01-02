@@ -263,6 +263,9 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     bind("ASSIGNED_FACTS", r.assigned, &["report-assigned-facts"]);
     bind("COMPOSER", r.composer, &["report-compose-facts"]);
+    if r.assigned {
+        required.push("report-reuse");
+    }
 
     // Both catalog writers use the existing UNIT_ROW executable.
     if r.owners {

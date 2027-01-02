@@ -78,6 +78,9 @@ mod native {
     }
     pub(crate) trait Checkpoints {
         fn layout(&mut self, version: &str) -> Result<Option<Value>>;
+        fn assigned_layout(&mut self, version: &str) -> Result<Option<Value>> {
+            self.layout(version)
+        }
         fn check_tag(&mut self, tag: &str, source: &str) -> Result<()>;
         fn parts(&mut self, version: &str) -> Result<Vec<String>>;
         fn assets(&mut self, tag: &str) -> Result<Option<Catalog>>;

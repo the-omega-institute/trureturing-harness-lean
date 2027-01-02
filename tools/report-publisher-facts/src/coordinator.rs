@@ -53,7 +53,7 @@ impl<T> Admission<T> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{positive_count, run};
+pub(crate) use native::{positive_count, run, workflow_number};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -225,9 +225,15 @@ mod native {
     // Match int() for positive workflow settings. Both consumers compare
     // against 64, so larger values only need a distinct overflow value.
     pub(crate) fn positive_count(raw: &str) -> Option<usize> {
+        workflow_number(raw)
+            .filter(|n| *n != 0)
+            .map(|n| n.min(255) as usize)
+    }
+
+    pub(crate) fn workflow_number(raw: &str) -> Option<u128> {
         use unicode_general_category::{get_general_category, GeneralCategory::DecimalNumber};
         let raw = raw.trim();
-        let mut number = 0u8;
+        let mut number = 0u128;
         let mut digits = 0;
         let mut after_digit = false;
         for ch in raw.strip_prefix('+').unwrap_or(raw).chars() {
@@ -254,10 +260,10 @@ mod native {
             if digits > 4300 {
                 return None;
             }
-            number = number.saturating_mul(10).saturating_add(digit);
+            number = number.saturating_mul(10).saturating_add(u128::from(digit));
             after_digit = true;
         }
-        (after_digit && number != 0).then_some(usize::from(number))
+        after_digit.then_some(number)
     }
 
     pub(crate) fn run() -> Result<()> {

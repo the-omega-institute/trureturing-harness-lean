@@ -4,6 +4,7 @@
 use super::{
     batch::{self, Batch},
     catalog_policy, request,
+    reuse::Lane,
     unit_install::Installer,
     unit_owners::Owners,
 };
@@ -152,24 +153,79 @@ pub(super) fn restore_lane(
         trusted_report_cache: false,
         projection_receipts: false,
     };
-    let mut installer = Installer::final_lane(root, &request.modules);
+    let hits = protected(root, &request, attempt, environment)?;
+    Ok((hits, request.modules))
+}
+
+// Only the exact addressed hits of the protected worker are trusted.
+// Projection receipts belong to the separate candidate reader.
+fn assigned(lane: &Lane, names: &Names) -> Result<Option<Request>> {
+    let addresses = lane
+        .scope
+        .get("addresses")
+        .ok_or("missing assigned Report addresses")?;
+    let keys = Vec::<&str>::deserialize(&lane.scope["read_units"])?;
+    if keys.is_empty() || names.is_empty() {
+        return Ok(None);
+    }
+    let mut units = Vec::with_capacity(keys.len());
+    for key in keys {
+        let unit = lane.plan["report_units"]
+            .get(key)
+            .ok_or("missing assigned Report unit")?;
+        units.push((key.to_owned(), unit.clone()));
+    }
+    let mut modules = BTreeMap::new();
+    for name in names {
+        let row = &lane.modules[name];
+        let source = row[0].as_str().ok_or("missing assigned Report source")?;
+        modules.insert(name.clone(), (source.to_owned(), row[2].clone()));
+    }
+    Ok(Some(Request {
+        units,
+        modules,
+        wanted: names.clone(),
+        addresses: Some(BTreeMap::deserialize(addresses)?),
+        fact_keys: None,
+        trusted_report_cache: true,
+        projection_receipts: false,
+    }))
+}
+
+pub(super) fn restore_assigned(root: &Path, lane: &Lane, names: &Names) -> Result<Names> {
+    let Some(request) = assigned(lane, names)? else {
+        return Ok(Names::new());
+    };
+    let mut pending = None;
+    protected(
+        root,
+        &request,
+        &mut |args, seconds| batch::final_read(args, seconds, &mut pending),
+        &|key| env::var(key).unwrap_or_default(),
+    )
+}
+
+fn protected(
+    root: &Path,
+    request: &Request,
+    attempt: &mut batch::Attempt<'_>,
+    environment: &impl Fn(&str) -> String,
+) -> Result<Names> {
+    let mut installer = Installer::protected(root, &request.modules, request.trusted_report_cache);
     // Drop the downloads before the installer restores a pending signal.
     let mut downloads = Downloads::new()?;
-    let hits = downloads
+    downloads
         .restore(
-            &request,
+            request,
             attempt,
             environment,
             |file, unit, receipt, names| installer.install(file, unit, receipt, names),
         )
-        .inspect_err(|error| {
-            // Cancellation of a later download can find the previous round's
-            // Lake process idle or stuck, outside the installation guard.
-            if error.is::<super::unit_install::Cancelled>() {
-                installer.stop_reader();
-            }
-        })?;
-    Ok((hits, request.modules))
+        .inspect_err(|_| {
+            // A later download may fail with the previous round's Lake
+            // process still waiting outside the installation guard.
+            installer.stop_reader();
+        })
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -224,6 +280,63 @@ mod tests {
             ],"wanted":["A","B"],"modules":{}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn protected_reads_follow_the_assigned_order_and_cancel_before_a_third_attempt() -> Result<()> {
+        use super::super::unit_install::Cancelled;
+        let [first, next, last] = ["f", "b", "a"].map(|v| v.repeat(64));
+        let mut lane = Lane {
+            source: "s".into(),
+            lane: 0,
+            width: 1,
+            targets: Value::Null,
+            scope: json!({"read_units":["z","y","x"],"addresses":{
+                &first:"first", &next:"next", &last:"last"
+            }}),
+            modules: json!({"A":["A.lean","build",{"key":"utility"}]}),
+            plan: json!({"report_units":{
+                "x":{"id":last,"members":["A"]},
+                "y":{"id":next,"members":["A"]},
+                "z":{"id":first,"members":["A","Outside"]}
+            }}),
+        };
+        let wanted = Names::from(["A".into()]);
+        let root = tempfile::tempdir()?;
+        let request = assigned(&lane, &wanted)?.unwrap();
+        assert!(request.trusted_report_cache);
+        assert!(!request.projection_receipts);
+        assert_eq!(
+            request.modules["A"],
+            ("A.lean".into(), json!({"key":"utility"}))
+        );
+        let mut attempts = Vec::new();
+        let mut directory = std::path::PathBuf::new();
+        let error = protected(
+            root.path(),
+            &request,
+            &mut |args, seconds| {
+                assert_eq!(seconds, 120);
+                assert_eq!(args[0], "get-unit-assigned");
+                attempts.push(serde_json::from_slice::<Value>(&fs::read(&args[1])?)?);
+                directory = args[2].clone().into();
+                if attempts.len() == 1 {
+                    fs::write(directory.join("hits.json"), "{}")?;
+                    return Ok(Outcome::Complete);
+                }
+                Err(Cancelled.into())
+            },
+            &environment,
+        )
+        .unwrap_err();
+        assert!(error.is::<Cancelled>());
+        assert_eq!(attempts, [json!({&first:"first"}), json!({&next:"next"})]);
+        assert!(!directory.exists());
+        lane.scope["addresses"] = Value::Null;
+        assert!(assigned(&lane, &wanted).is_err());
+        lane.scope["read_units"] = json!([]);
+        assert!(assigned(&lane, &wanted)?.is_none());
+        Ok(())
     }
 
     fn seed(remote: &Service, id: &str, bytes: &[u8]) -> String {

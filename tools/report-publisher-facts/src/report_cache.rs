@@ -57,6 +57,11 @@ mod read;
 mod receipt;
 mod release;
 pub(crate) mod request;
+pub(crate) mod reuse;
+mod reuse_groups;
+mod reuse_inputs;
+mod reuse_restore;
+mod reuse_units;
 mod sdk;
 #[cfg(any(test, verus_keep_ghost))]
 mod service_tests;

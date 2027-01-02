@@ -45,147 +45,7 @@ mod runtime {
     const RECORD: usize = 20 * BLOCK;
     const ZEROS: [u8; RECORD] = [0; RECORD];
 
-    // flate2's default encoder and CPython's zlib choose different DEFLATE
-    // blocks. Use the platform zlib with gzip.GzipFile's raw stream settings.
-    mod gzip {
-        use flate2::Crc;
-        use libc::{c_char, c_int, c_uint, c_ulong, c_void};
-        use std::io::{self, Write};
-
-        #[repr(C)]
-        struct Stream {
-            next_in: *const u8,
-            avail_in: c_uint,
-            total_in: c_ulong,
-            next_out: *mut u8,
-            avail_out: c_uint,
-            total_out: c_ulong,
-            msg: *const c_char,
-            state: *mut c_void,
-            zalloc: Option<unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> *mut c_void>,
-            zfree: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
-            opaque: *mut c_void,
-            data_type: c_int,
-            adler: c_ulong,
-            reserved: c_ulong,
-        }
-
-        #[link(name = "z")]
-        unsafe extern "C" {
-            fn zlibVersion() -> *const c_char;
-            fn deflateInit2_(
-                stream: *mut Stream,
-                level: c_int,
-                method: c_int,
-                bits: c_int,
-                mem: c_int,
-                strategy: c_int,
-                version: *const c_char,
-                size: c_int,
-            ) -> c_int;
-            fn deflate(stream: *mut Stream, flush: c_int) -> c_int;
-            fn deflateEnd(stream: *mut Stream) -> c_int;
-        }
-
-        pub(super) struct Encoder<W> {
-            stream: Box<Stream>,
-            buffer: Vec<u8>,
-            output: W,
-            crc: Crc,
-            pub(super) position: u64,
-        }
-
-        impl<W: Write> Encoder<W> {
-            pub(super) fn new(mut output: W) -> io::Result<Self> {
-                // Empty filename, zero timestamp, best compression, unknown OS.
-                output.write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 2, 255])?;
-                // SAFETY: z_stream uses nullable pointers, optional callbacks and
-                // integers. A zeroed stream requests zlib's default allocator.
-                // The Box keeps its address stable through deflateEnd.
-                let mut stream: Box<Stream> = Box::new(unsafe { std::mem::zeroed() });
-                let status = unsafe {
-                    deflateInit2_(
-                        &mut *stream,
-                        9,
-                        8,
-                        -15,
-                        8,
-                        0,
-                        zlibVersion(),
-                        std::mem::size_of::<Stream>() as c_int,
-                    )
-                };
-                if status != 0 {
-                    return Err(io::Error::other(format!(
-                        "zlib initialization failed ({status})"
-                    )));
-                }
-                Ok(Self {
-                    stream,
-                    buffer: vec![0; 65536],
-                    output,
-                    crc: Crc::new(),
-                    position: 0,
-                })
-            }
-
-            fn compress(&mut self, input: &[u8], finish: bool) -> io::Result<()> {
-                let stream = &mut *self.stream;
-                stream.next_in = input.as_ptr();
-                stream.avail_in = input.len() as c_uint;
-                loop {
-                    stream.next_out = self.buffer.as_mut_ptr();
-                    stream.avail_out = self.buffer.len() as c_uint;
-                    // SAFETY: both slices are live for this call. The input is
-                    // bounded by Write::write and Z_FINISH supplies no input.
-                    let status = unsafe { deflate(stream, if finish { 4 } else { 0 }) };
-                    if status != 0 && status != 1 {
-                        return Err(io::Error::other(format!(
-                            "zlib compression failed ({status})"
-                        )));
-                    }
-                    self.output
-                        .write_all(&self.buffer[..self.buffer.len() - stream.avail_out as usize])?;
-                    if status == 1 || (!finish && stream.avail_in == 0) {
-                        return Ok(());
-                    }
-                }
-            }
-
-            pub(super) fn finish(mut self) -> io::Result<()> {
-                self.compress(&[], true)?;
-                self.output.write_all(&self.crc.sum().to_le_bytes())?;
-                self.output
-                    .write_all(&(self.position as u32).to_le_bytes())?;
-                self.output.flush()
-            }
-        }
-
-        impl<W: Write> Write for Encoder<W> {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                let input = &bytes[..bytes.len().min(c_uint::MAX as usize)];
-                if !input.is_empty() {
-                    self.compress(input, false)?;
-                    self.crc.update(input);
-                    self.position += input.len() as u64;
-                }
-                Ok(input.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                self.output.flush()
-            }
-        }
-
-        impl<W> Drop for Encoder<W> {
-            fn drop(&mut self) {
-                // SAFETY: only successfully initialized streams reach Drop.
-                unsafe {
-                    deflateEnd(&mut *self.stream);
-                }
-            }
-        }
-    }
+    use crate::gzip;
 
     fn header(
         out: &mut impl Write,
@@ -337,7 +197,7 @@ mod runtime {
     pub(crate) fn package(payload: &Path, output: &Path) -> Result<()> {
         // A failed scan must not truncate the output or silently omit a subtree.
         let paths = inventory(payload)?;
-        let mut out = gzip::Encoder::new(BufWriter::new(File::create(output)?))?;
+        let mut out = gzip::Encoder::new(BufWriter::new(File::create(output)?), 9)?;
         // GzipFile closes on exceptions, while TarFile writes its terminal
         // blocks only when the traversal succeeded.
         let result = write_tar(payload, paths, &mut out);

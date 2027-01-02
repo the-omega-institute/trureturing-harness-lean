@@ -89,7 +89,7 @@ pub(super) struct Installer<'a> {
     trusted: bool,
     projections: bool,
     reader: Option<report_trace::Reader>,
-    final_lane: bool,
+    guarded: bool,
     // On cancellation the installer outlives the private downloads. Keep
     // the signal pending until those files and the reader have been reaped.
     cancelled: Option<report_shard::InstallMask>,
@@ -111,15 +111,15 @@ impl<'a> Installer<'a> {
             projections,
             reader: None,
             scratch: std::env::temp_dir(),
-            final_lane: false,
+            guarded: false,
             cancelled: None,
         }
     }
 
-    pub(super) fn final_lane(root: &'a Path, modules: &'a Modules) -> Self {
+    pub(super) fn protected(root: &'a Path, modules: &'a Modules, trusted: bool) -> Self {
         Self {
-            final_lane: true,
-            ..Self::new(root, modules, false, false)
+            guarded: true,
+            ..Self::new(root, modules, trusted, false)
         }
     }
 
@@ -151,10 +151,10 @@ impl<'a> Installer<'a> {
             Option<&report_shard::InstallMask>,
         ) -> Result<Value>,
     ) -> Result<Names> {
-        // The final worker owns a single mask through Lake waits, hard links,
+        // Protected workers own a single mask through Lake waits, hard links,
         // rollback and destruction of the stage. Do not mask the download.
         let mask = self
-            .final_lane
+            .guarded
             .then(report_shard::InstallMask::block)
             .transpose()?;
         let result = self.staged(
@@ -548,7 +548,7 @@ mod tests {
             fs::write(root.join("A.lean"), "source")?;
             let modules = Modules::from([("A".into(), ("A.lean".into(), Value::Null))]);
             let wanted = Names::from(["A".into()]);
-            let mut installer = Installer::final_lane(&root, &modules);
+            let mut installer = Installer::protected(&root, &modules, false);
             let downloads = tempfile::Builder::new()
                 .prefix("downloads-")
                 .tempdir_in(&root)?;

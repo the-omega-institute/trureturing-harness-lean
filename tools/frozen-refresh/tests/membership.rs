@@ -15,6 +15,8 @@ const MODULE: &str = "D5/Example.lean";
 
 fn ledger(args: &[String]) {
     assert_eq!(args, ["membership", MODULE]);
+    assert!(env::var_os("GIT_LITERAL_PATHSPECS").is_none());
+    assert_eq!(env::var("GIT_INDEX_FILE").unwrap(), "selected index");
     assert_eq!(
         env::current_dir().unwrap(),
         Path::new(&env::var_os("ROOT").unwrap())
@@ -73,6 +75,8 @@ fn main() {
             .args(["membership", MODULE])
             .current_dir(&root)
             .env_clear()
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_INDEX_FILE", "selected index")
             .env("ROOT", &root)
             .env("PATH", &bin)
             .env("MODE", mode)

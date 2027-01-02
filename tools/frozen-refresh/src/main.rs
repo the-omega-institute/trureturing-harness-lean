@@ -382,6 +382,9 @@ mod refresh {
             .with_file_name("libexec");
         let reader = installed(&libexec, LEDGER)?;
         let output = Command::new(reader)
+            // The reader supplies its own :(literal) prefix. Global literal mode
+            // would include that prefix in the filename and report false absence.
+            .env_remove("GIT_LITERAL_PATHSPECS")
             .arg("membership")
             .arg(module)
             .output()?;

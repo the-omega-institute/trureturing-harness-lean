@@ -22,27 +22,26 @@ mod runtime {
     use serde::Deserialize;
     use std::collections::BTreeMap;
     use std::error::Error;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::path::Path;
     use std::process::{Command, Stdio};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(crate) struct Request {
         pub aggregate: bool,
         pub listed: bool,
         pub installed: Vec<Source>,
     }
 
-    #[derive(Clone, Deserialize)]
+    #[derive(Deserialize)]
+    #[cfg_attr(test, derive(Debug, PartialEq, Clone))]
     pub(crate) struct Source {
         pub path: String,
         pub bytes: Vec<u8>,
     }
 
-    fn index(rows: Vec<Source>) -> Result<BTreeMap<String, Vec<u8>>> {
+    fn index(rows: &[Source]) -> Result<BTreeMap<&str, &[u8]>> {
         let mut sources = BTreeMap::new();
         for Source { path, bytes } in rows {
             if !path.starts_with("tools/lean-inspector-interface/")
@@ -52,26 +51,31 @@ mod runtime {
             {
                 return Err(format!("invalid frozen interface source path: {path}").into());
             }
-            if sources.insert(path.clone(), bytes).is_some() {
+            if sources.insert(path.as_str(), bytes.as_slice()).is_some() {
                 return Err(format!("duplicate frozen interface source: {path}").into());
             }
         }
         Ok(sources)
     }
 
-    // The caller applies the hang budget to the whole process tree.
-    fn inventory(tool: &Path) -> Result<Vec<u8>> {
+    fn inventory_command(tool: &Path) -> Result<Command> {
         if !tool.is_absolute() {
             return Err(
                 "the frozen interface inventory requires an absolute executable path".into(),
             );
         }
-        let mut child = Command::new(tool)
+        let mut command = Command::new(tool);
+        command
             .arg("--ledger-sources")
             .arg(std::env::current_dir()?)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
+            .stdout(Stdio::piped());
+        Ok(command)
+    }
+
+    // The caller applies the hang budget to the whole process tree.
+    fn inventory(tool: &Path) -> Result<Vec<u8>> {
+        let mut child = inventory_command(tool)?.spawn()?;
         const LIMIT: u64 = 16 * 1024 * 1024;
         let mut bytes = vec![];
         let read = child
@@ -92,32 +96,26 @@ mod runtime {
         Ok(bytes)
     }
 
-    fn select(request: Request, load: impl FnOnce() -> Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
-        let local = index(request.installed)?;
+    fn select(request: Request, load: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<Source>> {
+        let local = index(&request.installed)?;
         let present = !local.is_empty();
         if !needs_inventory(request.aggregate, request.listed, present) {
-            return Ok(None);
+            return Ok(request.installed);
         }
-        let bytes = load()?;
-        let issued = index(serde_json::from_slice(&bytes)?)?;
+        let rows: Vec<Source> = serde_json::from_slice(&load()?)?;
+        let issued = index(&rows)?;
         if issued.is_empty() {
             return Err("the frozen interface inventory returned no sources".into());
         }
-        Ok(use_issued(request.aggregate, present, local == issued).then_some(bytes))
-    }
-
-    pub(crate) fn sources(request: Request, tool: &Path) -> Result<Vec<Source>> {
-        let local = request.installed.clone();
-        match select(request, || inventory(tool))? {
-            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            None => Ok(local),
+        if use_issued(request.aggregate, present, local == issued) {
+            Ok(rows)
+        } else {
+            Ok(request.installed)
         }
     }
 
-    pub fn snapshot(reader: impl Read, mut output: impl Write, tool: &Path) -> Result<()> {
-        let selected = select(serde_json::from_reader(reader)?, || inventory(tool))?;
-        output.write_all(selected.as_deref().unwrap_or(b"null"))?;
-        Ok(())
+    pub(crate) fn sources(request: Request, tool: &Path) -> Result<Vec<Source>> {
+        select(request, || inventory(tool))
     }
 
     #[cfg(test)]
@@ -145,9 +143,15 @@ mod runtime {
                 input(false, false, vec![row("A", 1)]),
                 input(false, true, vec![]),
             ] {
-                assert!(select(request, || panic!("unexpected inventory"))
-                    .unwrap()
-                    .is_none());
+                let expected = if request.listed {
+                    vec![]
+                } else {
+                    vec![row("A", 1)]
+                };
+                assert_eq!(
+                    select(request, || panic!("unexpected inventory")).unwrap(),
+                    expected
+                );
             }
         }
 
@@ -160,15 +164,29 @@ mod runtime {
                 input(true, true, vec![]),
                 input(true, false, vec![row("A", 1)]),
             ] {
-                assert_eq!(select(request, load).unwrap().unwrap(), bytes);
+                assert_eq!(select(request, load).unwrap(), [row("A", 1)]);
             }
             for rows in [
                 vec![row("A", 2)],
                 vec![row("B", 1)],
                 vec![row("A", 1), row("B", 1)],
             ] {
-                assert!(select(input(true, true, rows), load).unwrap().is_none());
+                let expected = rows.clone();
+                assert_eq!(select(input(true, true, rows), load).unwrap(), expected);
             }
+        }
+
+        #[test]
+        fn inventory_uses_the_invoking_directory_and_propagates_failure() {
+            let path = Path::new("/private/issued inventory");
+            assert!(inventory_command(Path::new("untrusted")).is_err());
+            let cmd = inventory_command(path).unwrap();
+            assert_eq!(cmd.get_program(), path);
+            assert!(cmd.get_args().eq([
+                Path::new("--ledger-sources"),
+                std::env::current_dir().unwrap().as_path()
+            ]));
+            assert!(select(input(false, false, vec![]), || Err("reader failed".into())).is_err());
         }
 
         #[test]
@@ -191,4 +209,4 @@ mod runtime {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::{snapshot, sources, Request, Source};
+pub(crate) use runtime::{sources, Request, Source};

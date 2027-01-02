@@ -40,10 +40,7 @@ fn classify(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use stream::{check, report};
-
-#[cfg(not(verus_keep_ghost))]
-pub(crate) use stream::{parse, Report, ReportModule};
+pub(crate) use stream::{check, parse, Report, ReportModule};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
     result == (module_order && import_order && error_order && declarations)
@@ -117,12 +114,6 @@ mod stream {
         names.windows(2).all(|pair| before(&pair[0], &pair[1]))
     }
 
-    pub fn report(mut reader: impl BufRead) -> Result<usize, String> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        Ok(parse(&bytes)?.modules.len())
-    }
-
     pub(crate) fn parse(bytes: &[u8]) -> Result<Report, String> {
         if !crate::canonical::check(bytes) {
             return Err("Raw Lean report bytes are not canonical JSON.".into());
@@ -168,23 +159,13 @@ mod stream {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Declaration<Id> {
+    struct Declaration {
         name: String,
         name_key: String,
         kind: String,
         type_sha256: String,
-        statement_id: Id,
+        statement_id: Option<String>,
         axioms: Vec<String>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Module {
-        path: String,
-        present: bool,
-        read: bool,
-        imports: Vec<String>,
-        declarations: Vec<Declaration<String>>,
     }
 
     // A full publication iterates source paths, including ones with no report row.
@@ -201,7 +182,7 @@ mod stream {
     #[serde(deny_unknown_fields)]
     struct PublicationReport {
         imports: Vec<String>,
-        declarations: Vec<Declaration<Option<String>>>,
+        declarations: Vec<Declaration>,
     }
 
     impl ReportModule {
@@ -233,51 +214,29 @@ mod stream {
         !value.trim().is_empty()
     }
 
-    fn valid<Id>(row: &Declaration<Id>, statement: Option<&str>) -> bool {
+    fn valid(row: &Declaration) -> bool {
         populated(&row.name)
             && populated(&row.name_key)
             && populated(&row.kind)
             && address(&row.type_sha256)
-            && statement.is_none_or(address)
+            && row.statement_id.as_deref().is_none_or(address)
             && row.axioms.iter().all(|name| populated(name))
     }
 
-    pub fn check(reader: impl BufRead, publication: bool) -> Result<usize, String> {
+    pub fn check(reader: impl BufRead) -> Result<usize, String> {
         let mut count = 0;
         for line in reader.lines() {
             let line = line.map_err(|e| e.to_string())?;
-            let (path, verdict) = if publication {
-                let row: Publication = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                let report = row.report.as_ref();
-                (
-                    row.path,
-                    classify(
-                        row.present,
-                        report.is_some(),
-                        row.read,
-                        report.is_some_and(|r| r.imports.iter().all(|name| populated(name))),
-                        report.is_some_and(|r| {
-                            r.declarations
-                                .iter()
-                                .all(|d| valid(d, d.statement_id.as_deref()))
-                        }),
-                    ),
-                )
-            } else {
-                let row: Module = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-                (
-                    row.path,
-                    classify(
-                        row.present,
-                        true,
-                        row.read,
-                        row.imports.iter().all(|name| populated(name)),
-                        row.declarations
-                            .iter()
-                            .all(|d| valid(d, Some(&d.statement_id))),
-                    ),
-                )
-            };
+            let row: Publication = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+            let path = row.path;
+            let report = row.report.as_ref();
+            let verdict = classify(
+                row.present,
+                report.is_some(),
+                row.read,
+                report.is_some_and(|r| r.imports.iter().all(|name| populated(name))),
+                report.is_some_and(|r| r.declarations.iter().all(valid)),
+            );
             match verdict {
                 Verdict::Missing => {
                     return Err(format!(
@@ -297,5 +256,93 @@ mod stream {
             }
         }
         Ok(count)
+    }
+
+    #[test]
+    fn scoped_reports_require_exact_fields_valid_addresses_and_ordinal_order() {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let declaration = format!(
+            r#"{{"axioms": ["a", "z"], "include_in_statement": true, "kind": "theorem", "name": "x", "name_key": "\uD800\uDC00", "statement_id": "{hash}", "type_sha256": "{hash}"}}"#
+        );
+        let later = declaration.replace(r"\uD800\uDC00", r"\uE000");
+        let first = format!(
+            r#"{{"declarations": [{declaration}, {later}], "imports": ["Init"], "module": "D5.A", "source_path": "D5/A.lean", "source_sha256": "{hash}"}}"#
+        );
+        let last = format!(
+            r#"{{"declarations": [], "imports": ["Init"], "information_registration_errors": ["a"], "information_templates": {{}}, "module": "D5.B", "source_path": "D5/B.lean", "source_sha256": "{hash}"}}"#
+        );
+        let doc = format!("{{\"modules\": [{first}, {last}], \"schema\": \"stratalint-scoped-lean-report-v2\"}}\n");
+        for schema in [
+            "stratalint-scoped-lean-report-v2",
+            "stratalint-scoped-lean-report-facts-v1",
+        ] {
+            let input = doc.replace("stratalint-scoped-lean-report-v2", schema);
+            let report = parse(input.as_bytes()).unwrap();
+            assert_eq!(report.modules.len(), 2);
+            for row in report.modules {
+                row.validate_closure().unwrap();
+            }
+        }
+        for invalid in [
+            doc.replace(
+                "stratalint-scoped-lean-report-v2",
+                "stratalint-raw-lean-report-v4",
+            ),
+            doc.replace(&last, &first),
+            doc.replace(&format!("{first}, {last}"), &format!("{last}, {first}")),
+            doc.replace(r#"["Init"]"#, r#"["z", "a"]"#),
+            doc.replace(r#"["a"]"#, r#"["a", "a"]"#),
+            doc.replace(
+                &first,
+                &format!("{}, \"unknown\": null}}", first.trim_end_matches('}')),
+            ),
+            doc.replace(
+                &format!("{declaration}, {later}"),
+                &format!("{later}, {declaration}"),
+            ),
+            doc.replace(&later, &declaration),
+            doc.replace(r#""include_in_statement": true, "#, ""),
+            doc.replace(&format!("\"statement_id\": \"{hash}\", "), ""),
+            doc.replace(
+                &declaration,
+                &format!(r#"["x", "theorem", true, "key", "{hash}", "{hash}", []]"#),
+            ),
+            doc.replace(r#""theorem""#, "1"),
+            doc.replace(
+                &declaration,
+                &format!("{}, \"unknown\": null}}", declaration.trim_end_matches('}')),
+            ),
+            doc.replace(
+                &format!("\"type_sha256\": \"{hash}\""),
+                &format!("\"type_sha256\": \"{}\"", hash.to_uppercase()),
+            ),
+            doc.replace(
+                &format!("\"statement_id\": \"{hash}\""),
+                &format!("\"statement_id\": \"{}\"", &hash[..70]),
+            ),
+            doc.replace(r#"["a", "z"]"#, r#"["z", "a"]"#),
+            doc.replace(r#"["a", "z"]"#, r#"["a", "a"]"#),
+        ] {
+            assert!(crate::canonical::check(invalid.as_bytes()), "{invalid}");
+            assert!(parse(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+        for (key, value) in [
+            ("imports", serde_json::json!(["\u{a0}"])),
+            ("name", serde_json::json!("")),
+            ("kind", serde_json::json!(" ")),
+            ("name_key", serde_json::json!("\t")),
+            ("axioms", serde_json::json!(["\u{2003}"])),
+        ] {
+            let mut row: serde_json::Value = serde_json::from_str(&first).unwrap();
+            if key == "imports" {
+                row[key] = value;
+            } else {
+                row["declarations"][0][key] = value;
+            }
+            assert!(serde_json::from_value::<ReportModule>(row)
+                .unwrap()
+                .validate_closure()
+                .is_err());
+        }
     }
 }

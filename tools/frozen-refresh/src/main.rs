@@ -62,6 +62,64 @@ mod refresh {
         Ok(())
     }
 
+    // The disk remains the authority for membership. A tracked deletion
+    // (H) is allowed, but skip-worktree (S) can hide a whole subtree.
+    // Do not pass --sparse: we need individual paths even in a sparse index.
+    fn check_index(selected: &[String]) -> io::Result<()> {
+        if env::var_os("GIT_DIR").is_none() && env::var_os("GIT_INDEX_FILE").is_none() {
+            match fs::symlink_metadata(".git") {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+                Ok(_) => (),
+            }
+        }
+        let result = Command::new("git")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env_remove("GIT_LITERAL_PATHSPECS")
+            .env_remove("GIT_GLOB_PATHSPECS")
+            .env_remove("GIT_NOGLOB_PATHSPECS")
+            .env_remove("GIT_ICASE_PATHSPECS")
+            .args([
+                "--no-optional-locks",
+                "ls-files",
+                "-t",
+                "-z",
+                "--full-name",
+                "--",
+                STATE,
+            ])
+            .output()
+            .map_err(|e| io::Error::other(format!("FROZEN_REFRESH_INVALID Git index: {e}")))?;
+        let malformed = || io::Error::other("FROZEN_REFRESH_INVALID malformed Git index listing");
+        let mut entries = Vec::new();
+        for row in result.stdout.split_inclusive(|&b| b == 0) {
+            let [tag @ (b'H' | b'M' | b'S'), b' ', path @ .., 0] = row else {
+                return Err(malformed());
+            };
+            let record = path
+                .strip_prefix(STATE.as_bytes())
+                .and_then(|p| p.strip_prefix(b"/"))
+                .filter(|p| !p.is_empty())
+                .ok_or_else(malformed)?;
+            let skipped = *tag == b'S';
+            let present = skipped
+                && record.strip_suffix(b".json").is_some_and(|source| {
+                    selected
+                        .binary_search_by(|s| s.as_bytes().cmp(source))
+                        .is_ok()
+                });
+            entries.push((skipped, present));
+        }
+        if !crate::policy::complete_index(result.status.success(), &entries) {
+            return Err(io::Error::other(if result.status.success() {
+                "FROZEN_REFRESH_INVALID missing skip-worktree record under Golden/Frozen/state"
+            } else {
+                "FROZEN_REFRESH_INVALID cannot read Git index"
+            }));
+        }
+        Ok(())
+    }
+
     fn execute(cmd: &mut Command) -> io::Result<()> {
         let status = cmd.status()?;
         if status.success() {
@@ -443,6 +501,7 @@ mod refresh {
             Err(error) => return Err(error),
         }
         paths.sort();
+        check_index(&paths)?;
         let mut end = batch_end(0, paths.len());
         if end > 0 {
             // The writer is selected independently of the silent membership

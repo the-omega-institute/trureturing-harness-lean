@@ -1,6 +1,31 @@
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
+/// Git status and decoded (skip-worktree, selected) observations come
+/// from the index listing and the sorted disk walk, before any batch.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (success && forall|i: int| 0 <= i < entries.len() ==>
+        (#[trigger] entries@[i]).0 ==> entries@[i].1),
+))]
+pub fn complete_index(success: bool, entries: &[(bool, bool)]) -> bool {
+    if !success {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= entries.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] entries@[j]).0 ==> entries@[j].1,
+        decreases entries.len() - i,
+    ))]
+    while i < entries.len() {
+        if entries[i].0 && !entries[i].1 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Resolve a writer only for a nonempty first batch. Subsequent batches
 /// start at the previous successful end, with no gap or overlap.
 #[cfg_attr(verus_keep_ghost, verus_spec(end => requires

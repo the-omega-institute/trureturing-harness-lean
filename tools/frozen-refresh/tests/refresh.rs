@@ -413,6 +413,34 @@ fn shim(tool: &str, args: &[String]) {
     let profile = root.join(PROFILE);
     let failure = env::var("FAIL").unwrap();
     let calls = fs::read_to_string("calls").unwrap();
+    if tool == "git" {
+        assert!(calls.is_empty());
+        assert_eq!(
+            args,
+            [
+                "--no-optional-locks",
+                "ls-files",
+                "-t",
+                "-z",
+                "--full-name",
+                "--",
+                STATE
+            ]
+        );
+        assert_eq!(env::var("GIT_NO_LAZY_FETCH").unwrap(), "1");
+        for name in ["LITERAL", "GLOB", "NOGLOB", "ICASE"] {
+            assert!(env::var_os(format!("GIT_{name}_PATHSPECS")).is_none());
+        }
+        let index = env::var_os("GIT_INDEX_FILE").unwrap_or_else(|| "index".into());
+        let data = fs::read(index).unwrap();
+        trace("index");
+        io::stdout().write_all(&data).unwrap();
+        if failure == "index" {
+            process::exit(17);
+        }
+        return;
+    }
+    let calls = calls.strip_prefix("index\n").unwrap_or(&calls);
     if tool == "mise" && args.first().is_some_and(|arg| arg == "--quiet") {
         if !calls.is_empty() {
             return binding(&root, calls.lines().count() - 1, args, &failure);
@@ -613,6 +641,76 @@ fn empty(root: &Path) {
     assert!(result.stderr.is_empty());
 }
 
+fn check_index(root: &Path, cmd: &mut Command, valid_empty: bool) {
+    let result = invoke(root, cmd, &["index"], i32::from(!valid_empty));
+    if valid_empty {
+        assert_eq!(result.stdout, b"FROZEN_REFRESH_OK selectors=0\n");
+        assert!(result.stderr.is_empty());
+    } else {
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr.starts_with(b"FROZEN_REFRESH_INVALID "));
+    }
+}
+
+fn index_cases(root: &Path) {
+    let index = root.join("index");
+    let marker = root.join(".git");
+    let record = format!("{STATE}/D5/A32.lean.json");
+    let skipped = format!("S {record}\0");
+    write(&index, &skipped);
+    fs::create_dir(&marker).unwrap();
+    check_index(root, &mut command(root), false);
+    fs::remove_dir(&marker).unwrap();
+    check_index(root, command(root).env("GIT_DIR", "private git"), false);
+    check_index(root, command(root).env("GIT_INDEX_FILE", &index), false);
+    write(&marker, "gitdir: private git\n");
+    let alternate = root.join("alternate index");
+    write(&alternate, "");
+    check_index(root, command(root).env("GIT_INDEX_FILE", alternate), true);
+    for data in [
+        format!("H {record}"),
+        format!("H {record}\0\0"),
+        format!("X {record}\0"),
+        "S other/path\0".into(),
+        "S Golden/Frozen/state/D5/\0".into(),
+    ] {
+        write(&index, &data);
+        check_index(root, &mut command(root), false);
+    }
+    write(&index, &format!("H {record}\0"));
+    check_index(root, command(root).env("FAIL", "index"), false);
+    check_index(root, &mut command(root), true);
+    fs::remove_file(marker).unwrap();
+}
+
+// Omission beyond the first 32 must block even the first lookup. On
+// recovery the other 32 records remain selected despite being untracked.
+fn sparse_batch(root: &Path, paths: &[String]) {
+    let marker = root.join(".git");
+    write(&marker, "gitdir: private git\n");
+    write(
+        &root.join("index"),
+        &format!("H {STATE}/D5/Gone.lean.json\0S {STATE}/D5/A32.lean.json\0"),
+    );
+    let mut cmd = command(root);
+    for name in ["LITERAL", "GLOB", "NOGLOB", "ICASE"] {
+        cmd.env(format!("GIT_{name}_PATHSPECS"), "1");
+    }
+    check_index(root, &mut cmd, false);
+    for source in paths {
+        assert_eq!(fs::read(state(root, source)).unwrap(), b"original");
+    }
+    let mut all = paths.to_vec();
+    let last = select(root, "D5/A32");
+    all.push(last.clone());
+    batches(root, &all, false, None);
+    fs::remove_file(state(root, &last)).unwrap();
+    fs::remove_file(marker).unwrap();
+    for source in paths {
+        write(&state(root, source), "original");
+    }
+}
+
 fn validation(root: &Path) {
     empty(root);
     for missing in ["lakefile.toml", "lean-toolchain", ""] {
@@ -753,6 +851,9 @@ fn route_batches(
         cmd.env("NOISY", "1");
     }
     let mut calls = vec!["pin"];
+    if root.join(".git").exists() {
+        calls.insert(0, "index");
+    }
     configured(&mut cmd, root);
     calls.extend(BINDINGS);
     if route != "plain" {
@@ -973,7 +1074,7 @@ fn main() {
         trace(tool);
         process::exit(71);
     }
-    if matches!(tool, "mise" | "python3" | "bash" | "dotnet") {
+    if matches!(tool, "git" | "mise" | "python3" | "bash" | "dotnet") {
         return shim(tool, &args[1..]);
     }
     let temp = tempfile::Builder::new()
@@ -987,10 +1088,11 @@ fn main() {
     for name in ["lakefile.toml", "lean-toolchain"] {
         write(&root.join(name), "");
     }
-    for name in ["python3", "bash", "mise", "dotnet", "ps"] {
+    for name in ["python3", "bash", "mise", "dotnet", "ps", "git"] {
         symlink(env::current_exe().unwrap(), root.join("bin").join(name)).unwrap();
     }
     validation(root);
+    index_cases(root);
     invoke(root, command(root).env(RUNTIME, ""), &[], 0);
     write(
         &root.join(PROFILE).join("mise.toml"),
@@ -1103,6 +1205,7 @@ fn main() {
     for source in &paths {
         write(&state(root, source), "original");
     }
+    sparse_batch(root, &paths);
     paths.push(select(root, "D5/A32"));
     // A late invalid selector must stop the entire request before the pin.
     let late = select(root, "D5/ZMissing");

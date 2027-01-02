@@ -43,6 +43,18 @@ pub fn exact_oid(revision: &[u8]) -> (valid: bool)
     true
 }
 
+/// Git indexes its inherited configuration with signed integers. Reserve one
+/// additional slot without reusing any of the caller's entries.
+#[allow(dead_code)]
+pub fn next_git_count(count: u32) -> (next: Option<u32>)
+    ensures
+        count < i32::MAX ==> next == Some((count + 1) as u32),
+        count >= i32::MAX ==> next == None::<u32>,
+        next matches Some(n) ==> count < n && n <= i32::MAX,
+{
+    if count < i32::MAX as u32 { Some(count + 1) } else { None }
+}
+
 /// Lake supplies the ordered, independently requested set. Accept exactly one matching row per entry.
 pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: bool)
     ensures accepted == (request.len() > 0 && request.len() == observed.len()
@@ -60,4 +72,31 @@ pub fn complete_scope(request: &[Vec<u8>], observed: &[Vec<u8>]) -> (accepted: b
     }
     true
 }
+/// A revision cannot authorize the selector or variables of another release.
+#[allow(dead_code)]
+pub fn paired_inspector(source: &[u8], original: &[u8], reissued: &[u8],
+    original_bound: bool, reissued_bound: bool) -> (ok: bool)
+    ensures ok == ((source@ == original@ && original_bound)
+        || (source@ == reissued@ && reissued_bound)),
+{
+    (same_bytes(source, original) && original_bound)
+        || (same_bytes(source, reissued) && reissued_bound)
+}
+
+/// A projected interface must have one supported, declared source and the matching release identity.
+#[allow(dead_code)]
+pub fn authenticated_interface(legacy: bool, certified_git: bool, pinned: bool) -> (ok: bool)
+    ensures ok == (pinned && ((legacy && !certified_git) || (certified_git && !legacy))),
+{
+    pinned && (legacy != certified_git)
+}
+
+/// A local Git checkout must always go through the live Git and Lake checks.
+#[allow(dead_code)]
+pub fn use_released_ledger(known_git: bool, absent: bool, overlay: bool) -> (use_release: bool)
+    ensures use_release == (known_git && absent && !overlay),
+{
+    known_git && absent && !overlay
+}
+
 }

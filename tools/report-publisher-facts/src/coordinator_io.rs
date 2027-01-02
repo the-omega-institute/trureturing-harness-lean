@@ -9,6 +9,21 @@ fn framed(session: bool, finished: bool, newline: bool, cr: bool, extra: bool) -
     !extra && finished != session && (!session || (newline && !cr))
 }
 
+// The Inspector drains for at most 500 ms. Source workers through #1305
+// force-stop the supervisor after one second, including on script launch.
+// Keep the final quarter second for reaping and releasing the scratch tree.
+#[cfg_attr(verus_keep_ghost, verus_spec(ms => ensures
+    ordinary ==> 500 < ms < 1000,
+    !ordinary ==> ms == 5000,
+))]
+fn cleanup_ms(ordinary: bool) -> u64 {
+    if ordinary {
+        750
+    } else {
+        5000
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{supervised, Readers, Remote};
 
@@ -49,6 +64,7 @@ mod native {
     struct Pipe {
         child: Option<Child>,
         until: Option<Instant>,
+        grace: Duration,
     }
 
     impl Drop for Pipe {
@@ -58,7 +74,7 @@ mod native {
                 let _ = kill_process_group(pid, Signal::TERM);
                 // A stopped reader must resume to reap its private request group.
                 let _ = kill_process_group(pid, Signal::CONT);
-                let until = Instant::now() + Duration::from_secs(5);
+                let until = Instant::now() + self.grace;
                 while Instant::now() < until
                     && matches!(child_group::group_exited(&child), Ok(false))
                 {
@@ -69,8 +85,8 @@ mod native {
         }
     }
 
-    // Stream the worker's diagnostics directly. It can own a Git or Lake
-    // group, so it must get the same cleanup interval as a reader.
+    // Stream the worker's diagnostics directly. Its group must stop before
+    // the enclosing source launcher can kill this supervisor.
     pub(crate) fn supervised(mask: &InterruptMask, cmd: &mut Command, verb: &str) -> Result<()> {
         mask.check()?;
         mask.restore_in_child(cmd);
@@ -78,6 +94,7 @@ mod native {
         let mut pipe = Pipe {
             child: Some(child),
             until: None,
+            grace: Duration::from_millis(super::cleanup_ms(verb == "report-publish")),
         };
         pipe.finish(mask, verb)?;
         mask.check()?;
@@ -96,6 +113,7 @@ mod native {
             let pipe = Self {
                 child: Some(child),
                 until,
+                grace: Duration::from_millis(super::cleanup_ms(false)),
             };
             let child = pipe.child.as_ref().unwrap();
             fcntl_setfl(child.stdin.as_ref().unwrap(), OFlags::NONBLOCK)?;
@@ -456,6 +474,31 @@ mod native {
         use super::*;
         use rustix::process::{getpid, kill_process, waitid, WaitId, WaitIdOptions};
         use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+        #[test]
+        fn ordinary_group_ignoring_term_stops_before_source_worker_escalation() -> Result<()> {
+            use rustix::process::test_kill_process;
+            let mut child = Command::new("sh")
+                .args(["-c", "trap '' TERM; printf R; exec sleep 30"])
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let pid = Pid::from_child(&child);
+            let mut output = child.stdout.take().unwrap();
+            let pipe = Pipe {
+                child: Some(child),
+                until: None,
+                grace: Duration::from_millis(super::super::cleanup_ms(true)),
+            };
+            let mut ready = [0];
+            output.read_exact(&mut ready)?;
+            assert_eq!(ready, *b"R");
+            let start = Instant::now();
+            drop(pipe);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
+            Ok(())
+        }
 
         #[test]
         fn broken_session_input_reports_the_reader_exit_before_the_pipe_error() -> Result<()> {

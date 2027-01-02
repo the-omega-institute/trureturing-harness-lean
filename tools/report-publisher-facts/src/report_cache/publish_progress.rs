@@ -144,28 +144,11 @@ mod native {
         inspection: Option<Batch>,
         restored: Names,
         generated: Names,
-        cache: Names,
-        release: Names,
     }
 
     impl State {
         fn cached(&mut self, count: usize) {
             self.cached = Some(self.cached.unwrap_or_default().max(count));
-        }
-
-        fn observe(&mut self, kind: &str, names: &Names) -> Result<bool> {
-            let seen = match kind {
-                "generated" => &mut self.generated,
-                "restored" => &mut self.restored,
-                "cache" => &mut self.cache,
-                "release" => &mut self.release,
-                _ => return Err("unknown Report observation".into()),
-            };
-            let first = record(&self.owned, seen, names.iter().cloned().collect());
-            if matches!(kind, "restored" | "cache") {
-                self.cached(self.restored.union(&self.cache).count());
-            }
-            Ok(first)
         }
 
         fn render(&mut self, phase: &str, force: bool, now: Instant) -> io::Result<Option<String>> {
@@ -185,7 +168,7 @@ mod native {
                 None => format!("readiness unchecked {waiting}"),
             };
             let mut line = format!(
-                "Early report lane {} {phase} | verified published modules [{}{}] {}/{total} ({}.{}%) | recovered {} | {readiness} | deferred conflicts 0 | deferred compiler inputs 0",
+                "Early report lane {} {phase} | verified published modules [{}{}] {}/{total} ({}.{}%) | recovered {} | {readiness}",
                 self.lane, "#".repeat(filled), "-".repeat(20 - filled), self.published,
                 fraction / 10, fraction % 10, self.recovered,
             );
@@ -214,8 +197,9 @@ mod native {
                     }
                 }
                 line.push_str(&format!(
-                    " | restored module cache hits {} | Inspector-generated ZIPs {} | upload-confirmed modules {} | reused Release reports {}",
-                    self.restored.len(), self.generated.len(), self.cache.len(), self.release.len(),
+                    " | restored module cache hits {} | Inspector-generated ZIPs {}",
+                    self.restored.len(),
+                    self.generated.len(),
                 ));
             }
             line.push('\n');
@@ -414,8 +398,17 @@ mod native {
             Ok(())
         }
 
-        pub(in crate::report_cache) fn observe(&self, kind: &str, names: &Names) -> Result<()> {
-            let first = self.shared.state().observe(kind, names)?;
+        pub(in crate::report_cache) fn restored(&self, names: &Names) -> Result<()> {
+            let first = {
+                let mut state = self.shared.state();
+                let State {
+                    owned, restored, ..
+                } = &mut *state;
+                let first = record(owned, restored, names.iter().cloned().collect());
+                let count = restored.len();
+                state.cached(count);
+                first
+            };
             Ok(self.shared.emit("progress", first)?)
         }
 
@@ -532,17 +525,20 @@ mod native {
 
     impl Inspection<'_> {
         pub(in crate::report_cache) fn complete(self) -> Result<()> {
-            let changed = self
-                .0
-                .shared
-                .state()
-                .inspection
-                .as_ref()
-                .ok_or("missing active Report inspection")?
-                .changed()
-                .cloned()
-                .collect();
-            self.0.observe("generated", &changed)
+            let first = {
+                let mut state = self.0.shared.state();
+                let State {
+                    inspection,
+                    owned,
+                    generated,
+                    ..
+                } = &mut *state;
+                let batch = inspection
+                    .as_ref()
+                    .ok_or("missing active Report inspection")?;
+                record(owned, generated, batch.changed().cloned().collect())
+            };
+            Ok(self.0.shared.emit("progress", first)?)
         }
     }
 

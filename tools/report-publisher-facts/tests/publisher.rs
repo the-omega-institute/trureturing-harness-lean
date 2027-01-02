@@ -650,9 +650,9 @@ mod cases {
                      report-conflicts report-traces report-fingerprint report-source report-install \
                      report-row report-hash-stream report-index report-owners report-projections";
         let reuse = (
-            "UNIT_ROW UNIT_WRITES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE FINGERPRINT \
+            "UNIT_ROW PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE FINGERPRINT \
              SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS WORKER_OWNER ASSIGNED_FACTS COMPOSER",
-            "BACKFILL_UNITS LANES OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WAVE READY_WAVE",
+            "UNIT_WRITES BACKFILL_UNITS LANES OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WAVE READY_WAVE",
         );
         let without_repair = (
             "UNIT_ROW PUBLICATION",
@@ -688,26 +688,26 @@ mod cases {
             ),
             (
                 "publish",
-                format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers {facts} report-worker-owner \
+                format!("report-unit-row report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers {facts} report-worker-owner \
                          report-verify-worker report-compose-facts report-select-units report-publish report-publish-operand"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
                 false,
                 (
-                    "UNIT_ROW UNIT_WRITES LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
+                    "UNIT_ROW LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
                      FINGERPRINT SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS WORKER_OWNER COMPOSER",
-                    "BACKFILL_UNITS OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WAVE READY_WAVE ASSIGNED_FACTS",
+                    "UNIT_WRITES BACKFILL_UNITS OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WAVE READY_WAVE ASSIGNED_FACTS",
                 ),
                 (
-                    "UNIT_ROW UNIT_WRITES LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
+                    "UNIT_ROW LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
                      FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS PROJECTIONS \
                      WORKER_OWNER COMPOSER",
-                    "BACKFILL_UNITS OWNER_LANES REPAIR DISPATCH PHASE PLAN SESSION WAVE READY_WAVE ASSIGNED_FACTS",
+                    "UNIT_WRITES BACKFILL_UNITS OWNER_LANES REPAIR DISPATCH PHASE PLAN SESSION WAVE READY_WAVE ASSIGNED_FACTS",
                 ),
             ),
             (
                 "reuse",
-                format!("report-unit-row report-unit-writes {facts} report-worker-owner \
+                format!("report-unit-row {facts} report-worker-owner \
                          report-verify-worker report-assigned-facts report-compose-facts report-reuse"),
                 "",
                 ([false, false], [true, true]),
@@ -717,21 +717,21 @@ mod cases {
             ),
             (
                 "backfill",
-                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers report-owner-lanes report-ensure-owners report-cache-listing {facts} \
+                format!("report-unit-row report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers report-owner-lanes report-ensure-owners report-cache-listing {facts} \
                          report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, false], [true, true]),
                 true,
                 (
-                    "UNIT_ROW BACKFILL_UNITS LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
+                    "UNIT_ROW LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
                      CONFLICTS TRACE FINGERPRINT SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS COMPOSER",
-                    "UNIT_WRITES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
+                    "UNIT_WRITES BACKFILL_UNITS REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
                 ),
                 (
-                    "UNIT_ROW BACKFILL_UNITS LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
+                    "UNIT_ROW LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
                      CONFLICTS TRACE FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS \
                      PROJECTIONS COMPOSER",
-                    "UNIT_WRITES REPAIR DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
+                    "UNIT_WRITES BACKFILL_UNITS REPAIR DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
                 ),
             ),
             (

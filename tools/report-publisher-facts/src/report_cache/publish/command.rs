@@ -1,5 +1,132 @@
-#![cfg(not(verus_keep_ghost))]
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+pub(super) enum Parent {
+    Handoff,
+    Continue(Option<String>),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (run > 0 && attempt > 0 && same),
+))]
+fn assigned_parent(run: u64, attempt: u64, same: bool) -> bool {
+    run > 0 && attempt > 0 && same
+}
+
+// Only the second observation supplies the terminal status to verify.
+// Returning None is a handoff. No checkout, inventory or publication
+// callback may substitute for either observation.
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires
+        first.requires(()), checkout.requires(()), second.requires(()), inventory.requires(()),
+        forall|s:String| #[trigger] verify.requires((s,)),
+        forall|c:C,i:I| #[trigger] publish.requires((c,i)),
+    ensures
+        result == Ok::<Option<bool>,E>(None) ==>
+            first.ensures((),Ok(Parent::Handoff)) ||
+            ((exists|s:Option<String>| #[trigger] first.ensures((),Ok(Parent::Continue(s)))) &&
+             (exists|c:C| #[trigger] checkout.ensures((),Ok(c))) &&
+             second.ensures((),Ok(Parent::Handoff))),
+        result is Ok && (result->Ok_0) is Some ==> {
+            &&& exists|s:Option<String>| #[trigger] first.ensures((),Ok(Parent::Continue(s)))
+            &&& second.ensures((),Ok(Parent::Continue(None))) ||
+                exists|s:String| #[trigger] second.ensures((),Ok(Parent::Continue(Some(s)))) &&
+                    verify.ensures((s,),Ok(()))
+            &&& exists|c:C,i:I| #[trigger] checkout.ensures((),Ok(c)) &&
+                    #[trigger] inventory.ensures((),Ok(i)) &&
+                    publish.ensures((c,i),Ok((result->Ok_0).unwrap()))
+        },
+        result is Err ==> {
+            let e = result->Err_0;
+            ||| first.ensures((),Err(e))
+            ||| checkout.ensures((),Err(e))
+            ||| second.ensures((),Err(e))
+            ||| inventory.ensures((),Err(e))
+            ||| exists|s:String| #[trigger] verify.ensures((s,),Err(e))
+            ||| exists|c:C,i:I| #[trigger] publish.ensures((c,i),Err(e))
+        },
+))]
+pub(super) fn drive<C, I, E>(
+    first: impl FnOnce() -> Result<Parent, E>,
+    checkout: impl FnOnce() -> Result<C, E>,
+    second: impl FnOnce() -> Result<Parent, E>,
+    inventory: impl FnOnce() -> Result<I, E>,
+    verify: impl FnOnce(String) -> Result<(), E>,
+    publish: impl FnOnce(C, I) -> Result<bool, E>,
+) -> Result<Option<bool>, E> {
+    let Parent::Continue(_initial) = first()? else {
+        return Ok(None);
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(first.ensures((),Ok(Parent::Continue(_initial)))); }
+    let inputs = checkout()?;
+    let Parent::Continue(recheck) = second()? else {
+        return Ok(None);
+    };
+    let observed = inventory()?;
+    if let Some(status) = recheck {
+        verify(status)?;
+    }
+    Ok(Some(publish(inputs, observed)?))
+}
+
+#[cfg_attr(test, derive(Clone, Copy, Debug, PartialEq, Eq))]
+pub(super) enum Phase {
+    Handoff,
+    Complete,
+    Incomplete,
+    Failed,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Phase::Handoff => "handoff to final publication",
+            Phase::Complete => "complete",
+            Phase::Incomplete => "incomplete wave",
+            Phase::Failed => "failed",
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires
+        forall|s:Phase| #[trigger] finish.requires((s,)),
+        incomplete.requires(()),
+    ensures
+        result is Ok ==> (
+            (outcome == Ok::<Option<bool>,E>(None) && finish.ensures((Phase::Handoff,),result)) ||
+            (outcome == Ok::<Option<bool>,E>(Some(true)) && finish.ensures((Phase::Complete,),result))
+        ),
+        outcome == Ok::<Option<bool>,E>(Some(false)) ==> result is Err &&
+            (finish.ensures((Phase::Incomplete,),result) ||
+             (finish.ensures((Phase::Incomplete,),Ok(())) && incomplete.ensures((),result->Err_0))),
+        outcome is Err ==> result is Err && (finish.ensures((Phase::Failed,),result) ||
+            (finish.ensures((Phase::Failed,),Ok(())) && outcome->Err_0 == result->Err_0)),
+))]
+pub(super) fn conclude<E>(
+    outcome: Result<Option<bool>, E>,
+    finish: impl FnOnce(Phase) -> Result<(), E>,
+    incomplete: impl FnOnce() -> E,
+) -> Result<(), E> {
+    match outcome {
+        Ok(None) => return finish(Phase::Handoff),
+        Ok(Some(true)) => return finish(Phase::Complete),
+        Ok(Some(false)) => {
+            finish(Phase::Incomplete)?;
+            Err(incomplete())
+        }
+        Err(e) => {
+            finish(Phase::Failed)?;
+            Err(e)
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::lane;
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     checkout, checkout_request, layout_check, operation_budget, poll,
     publish_operand::{self, Protocol},
@@ -9,13 +136,16 @@ use crate::{
         publish_progress::{line, Progress},
         release::CompilerTransport,
         request,
-        reuse::{self, Names, Result},
+        reuse::{self, Names, Result as IoResult},
         reuse_restore::Sources,
         worker_parent,
     },
 };
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{json, value::RawValue, Value};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -23,13 +153,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) enum Inspector {
     Worker(PathBuf),
     Script(PathBuf, PathBuf),
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Inspector {
-    fn stage(root: &Path) -> Result<(PathBuf, PathBuf)> {
+    fn stage(root: &Path) -> IoResult<(PathBuf, PathBuf)> {
         let worker = PathBuf::from(env::var("TRURETURING_REPORT_WORKER_RUNTIME")?);
         let runtime = worker.canonicalize()?;
         let stage = env::split_paths(&env::var_os("PATH").ok_or("missing Report path")?)
@@ -55,7 +187,7 @@ impl Inspector {
         Ok((worker, stage))
     }
 
-    fn installed(root: &Path) -> Result<Self> {
+    fn installed(root: &Path) -> IoResult<Self> {
         let (worker, _) = Self::stage(root)?;
         let script = env::var_os("TRURETURING_REPORT_PUBLISH_SCRIPT").map(PathBuf::from);
         match (publish_operand::protocol(&worker)?, script) {
@@ -94,6 +226,7 @@ impl Inspector {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Job<'a> {
     pub root: &'a Path,
     pub temp: &'a Path,
@@ -103,12 +236,17 @@ pub(super) struct Job<'a> {
     pub inspector: Inspector,
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn assignment(
     execution: &Value,
     index: usize,
     (run, attempt): (u64, u64),
-) -> Result<Names> {
-    if run == 0 || attempt == 0 || execution["parent"] != json!({"run":run,"attempt":attempt}) {
+) -> IoResult<Names> {
+    if !assigned_parent(
+        run,
+        attempt,
+        execution["parent"] == json!({"run":run,"attempt":attempt}),
+    ) {
         return Err("report worker assignment belongs to another compiler attempt".into());
     }
     let lanes = execution["lanes"]
@@ -150,15 +288,16 @@ pub(super) fn assignment(
     Ok(Names::deserialize(&scope["modules"])?)
 }
 
-enum Parent {
-    Handoff,
-    Continue(Option<String>),
-}
-
+#[cfg(not(verus_keep_ghost))]
 impl Job<'_> {
     // Each observation gets its own transport. In particular a missing
     // publication marker may appear between checkout and inventory.
-    fn parent(&self, compiler: &Value, deadline: Instant, recheck: Option<&str>) -> Result<Parent> {
+    fn parent(
+        &self,
+        compiler: &Value,
+        deadline: Instant,
+        recheck: Option<&str>,
+    ) -> IoResult<Parent> {
         let version = compiler["version"]
             .as_str()
             .ok_or("missing compiler version")?;
@@ -203,7 +342,7 @@ impl Job<'_> {
         execution: &Value,
         compiler: &Value,
         original: Option<&RawValue>,
-    ) -> Result<()> {
+    ) -> IoResult<()> {
         let timeout = env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS");
         let seconds =
             operation_budget::operation_timeout(timeout.as_ref().map(|s| s.as_encoded_bytes()))
@@ -226,79 +365,79 @@ impl Job<'_> {
         );
         progress.assign(&label, &owned);
         progress.activity("validate pinned checkout and report plan", "")?;
-        let result = (|| -> Result<&'static str> {
-            if let Parent::Handoff = self.parent(compiler, compiler_deadline, None)? {
-                return Ok("handoff to final publication");
-            }
-            let layout = &execution["layout"];
-            if layout["source"] != self.source {
-                return Err("report checkout differs from its pinned source".into());
-            }
-            checkout_request::verify_plan(
-                self.root.to_str().ok_or("invalid Report root")?,
-                self.source,
-                compiler,
-            )?;
-            let checkout = catalog_checkout::ordinary(self.root)?;
-            let targets = &checkout["targets"];
-            if !checkout::matches(&compiler["targets"], targets) {
-                return Err(checkout_request::INPUTS.into());
-            }
-            layout_check::validate(
-                layout,
-                &compiler["source"],
-                &compiler["mathlib"],
-                targets,
-                None,
-            )?;
-            let tag = format!("lean-modules-{}-report", self.source);
-            let reports = &mut Reader::physical(report_deadline, true, counts.sibling())?;
-            reports.reuse_catalogs();
-            reuse::matches_layout(reports, &tag, layout, original)?;
-            let Parent::Continue(status) = self.parent(compiler, compiler_deadline, None)? else {
-                return Ok("handoff to final publication");
-            };
-            progress.activity(
-                "read compiler inventory",
-                "checking warm, physical and unit receipts",
-            )?;
-            let mut reader = Reader::physical(compiler_deadline, true, counts.sibling())?;
-            let snapshot = prepared.snapshot();
-            let inventory = prepared.inventory(compiler, &mut reader)?;
-            if status.is_some() {
-                self.parent(compiler, compiler_deadline, status.as_deref())?;
-            }
-            let mut sources = Sources {
-                reports,
-                compiler: &mut reader,
-                compiler_deadline,
-                report_deadline,
-            };
-            let wave = lane::Wave {
-                job: self,
-                pending: &mut pending,
-                progress: &progress,
-                owned: &owned,
-                checkout: &checkout,
-                snapshot,
-            };
-            Ok(
-                if wave.publish(execution, compiler, &tag, inventory, &mut sources)? {
-                    "complete"
-                } else {
-                    "incomplete wave"
-                },
-            )
-        })();
-        progress.finish(result.as_ref().copied().unwrap_or("failed"))?;
-        if result? == "incomplete wave" {
-            return Err("report wave still has unconfirmed assignments".into());
-        }
-        Ok(())
+        let result = drive(
+            || self.parent(compiler, compiler_deadline, None),
+            || {
+                let layout = &execution["layout"];
+                if layout["source"] != self.source {
+                    return Err("report checkout differs from its pinned source".into());
+                }
+                checkout_request::verify_plan(
+                    self.root.to_str().ok_or("invalid Report root")?,
+                    self.source,
+                    compiler,
+                )?;
+                let checkout = catalog_checkout::ordinary(self.root)?;
+                let targets = &checkout["targets"];
+                if !checkout::matches(&compiler["targets"], targets) {
+                    return Err(checkout_request::INPUTS.into());
+                }
+                layout_check::validate(
+                    layout,
+                    &compiler["source"],
+                    &compiler["mathlib"],
+                    targets,
+                    None,
+                )?;
+                let tag = format!("lean-modules-{}-report", self.source);
+                let mut reports = Reader::physical(report_deadline, true, counts.sibling())?;
+                reports.reuse_catalogs();
+                reuse::matches_layout(&mut reports, &tag, layout, original)?;
+                Ok((checkout, tag, reports))
+            },
+            || self.parent(compiler, compiler_deadline, None),
+            || {
+                progress.activity(
+                    "read compiler inventory",
+                    "checking warm, physical and unit receipts",
+                )?;
+                let mut reader = Reader::physical(compiler_deadline, true, counts.sibling())?;
+                let snapshot = prepared.snapshot();
+                let inventory = prepared.inventory(compiler, &mut reader)?;
+                Ok((snapshot, inventory, reader))
+            },
+            |status| {
+                self.parent(compiler, compiler_deadline, Some(&status))
+                    .map(|_| ())
+            },
+            |(checkout, tag, mut reports), (snapshot, inventory, mut reader)| {
+                let mut sources = Sources {
+                    reports: &mut reports,
+                    compiler: &mut reader,
+                    compiler_deadline,
+                    report_deadline,
+                };
+                let wave = lane::Wave {
+                    job: self,
+                    pending: &mut pending,
+                    progress: &progress,
+                    owned: &owned,
+                    checkout: &checkout,
+                    snapshot,
+                };
+                wave.publish(execution, compiler, &tag, inventory, &mut sources)
+            },
+        );
+        conclude(
+            result,
+            |phase| progress.finish(phase.label()),
+            || "report wave still has unconfirmed assignments".into(),
+        )
     }
 }
 
-fn protected() -> Result<(String, PathBuf, fs::File)> {
+#[cfg(not(verus_keep_ghost))]
+fn protected() -> IoResult<(String, PathBuf, fs::File)> {
     let get = |k: &str| env::var(k).unwrap_or_default();
     let source = env::var("SOURCE")?;
     if !super::authorized(
@@ -331,7 +470,8 @@ fn protected() -> Result<(String, PathBuf, fs::File)> {
     Ok((source, root, lock))
 }
 
-fn worker() -> Result<()> {
+#[cfg(not(verus_keep_ghost))]
+fn worker() -> IoResult<()> {
     let (source, root, _lock) = protected()?;
     let temp = PathBuf::from(env::var("RUNNER_TEMP")?);
     let dir = temp.join("report-progress");
@@ -363,7 +503,8 @@ fn worker() -> Result<()> {
     job.process(&execution, &compiler, original.as_deref())
 }
 
-pub(crate) fn run() -> Result<()> {
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn run() -> IoResult<()> {
     reuse::supervised(
         "TRURETURING_REPORT_PUBLISH_PARENT",
         "report-publish",
@@ -375,6 +516,7 @@ pub(crate) fn run() -> Result<()> {
 // Older launchers wait for Python in their own process group. The runner
 // terminates that group on cancellation, so the launcher cannot drop its
 // TempDir. Pin that one directory before starting the supervised child.
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct LegacyStage {
     path: PathBuf,
     directory: fs::File,
@@ -382,8 +524,9 @@ pub(super) struct LegacyStage {
     names: Vec<&'static str>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl LegacyStage {
-    pub(super) fn open(path: PathBuf, runtime: PathBuf) -> Result<Self> {
+    pub(super) fn open(path: PathBuf, runtime: PathBuf) -> IoResult<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let directory = fs::File::options()
             .read(true)
@@ -403,7 +546,7 @@ impl LegacyStage {
         Ok(stage)
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> IoResult<()> {
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
         let expected = self.directory.metadata()?;
         let current = fs::symlink_metadata(&self.path)?;
@@ -422,7 +565,7 @@ impl LegacyStage {
         Ok(())
     }
 
-    pub(super) fn cleanup(self) -> Result<()> {
+    pub(super) fn cleanup(self) -> IoResult<()> {
         self.validate()?;
         for name in self.names {
             rustix::fs::unlinkat(&self.directory, name, rustix::fs::AtFlags::empty())?;
@@ -432,7 +575,8 @@ impl LegacyStage {
     }
 }
 
-fn cancelled() -> Result<impl FnOnce() -> Result<()>> {
+#[cfg(not(verus_keep_ghost))]
+fn cancelled() -> IoResult<impl FnOnce() -> IoResult<()>> {
     let legacy = if env::var_os("TRURETURING_REPORT_PUBLISH_SCRIPT").is_some() {
         let (_, root, guard) = protected()?;
         let (worker, path) = Inspector::stage(&root)?;

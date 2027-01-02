@@ -182,8 +182,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Preserve the action's order, including the order within a multi-command reader.
     bind("UNIT_ROW", true, &["report-unit-row"]);
-    bind("UNIT_WRITES", r.worker, &["report-unit-writes"]);
-    bind("BACKFILL_UNITS", r.backfill, &["report-backfill-units"]);
+    // All writers now invoke the unit planner internally. Clear both legacy
+    // variables in the versioned binding protocol, even in a reused job.
+    bind("UNIT_WRITES", false, &[]);
+    bind("BACKFILL_UNITS", false, &[]);
     bind(
         "LANES",
         r.lanes,

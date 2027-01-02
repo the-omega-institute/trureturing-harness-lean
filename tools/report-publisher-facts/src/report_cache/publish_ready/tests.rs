@@ -235,6 +235,36 @@ fn an_eviction_does_not_shift_later_batches_and_the_retry_limit_is_tight() -> Re
 }
 
 #[test]
+fn a_nested_failure_preserves_only_previous_work_and_successful_retries() {
+    use super::{generate_batch, Attempt, Driver};
+    use std::collections::BTreeSet;
+
+    struct Script;
+    impl Driver<u8, &'static str> for Script {
+        fn attempt(
+            &mut self,
+            batch: &[u8],
+        ) -> std::result::Result<Attempt<u8, &'static str>, &'static str> {
+            match batch {
+                [0, 1, 2, 3, 4, 5, 6, 7] | [4, 5, 6, 7] => Ok(Attempt::PrebuiltMiss),
+                [0, 1, 2, 3] => Ok(Attempt::Evicted(BTreeSet::from([2]), "lost")),
+                [0, 1, 3] => Ok(Attempt::Built),
+                [4, 5] => Err("cancelled"),
+                _ => panic!("unexpected retry or attempted work after failure: {batch:?}"),
+            }
+        }
+    }
+
+    let mut built = BTreeSet::from([9]);
+    let batch = [0, 1, 2, 3, 4, 5, 6, 7];
+    assert_eq!(
+        generate_batch(&mut Script, &batch, &mut built),
+        Some(Err("cancelled"))
+    );
+    assert_eq!(built, BTreeSet::from([0, 1, 3, 9]));
+}
+
+#[test]
 fn the_driver_is_never_started_for_empty_or_oversized_requests() {
     struct NoLaunch;
     impl super::Driver<u8, ()> for NoLaunch {

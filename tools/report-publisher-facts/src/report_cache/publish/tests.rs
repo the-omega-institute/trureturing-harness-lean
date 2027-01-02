@@ -152,3 +152,131 @@ fn legacy_cancellation_never_removes_new_links_files_or_other_stages() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn losing_a_unit_receipt_cannot_be_hidden_by_a_confirmed_physical_shard() -> Result<()> {
+    use super::lane::{obligations, Receipts};
+    let input = json!({"owners":["A.tar.gz"],"unit_ids":{"required":"unit-id"}});
+    let original = obligations(&input)?;
+    let owned = Names::from(["A".into()]);
+    for (receipt, published, done) in [
+        (None, true, false),
+        (Some("stale-id"), true, false),
+        (Some("unit-id"), false, false),
+        (Some("unit-id"), true, true),
+    ] {
+        let rows = receipt
+            .into_iter()
+            .map(|id| ("required".into(), json!({"id":id,"members":["A"]})))
+            .collect();
+        let completed = original.execute(|owed| -> Result<_> {
+            let selected = writes(&input, &rows, &owned)?.unwrap();
+            assert_eq!(owed.units.len(), 1);
+            let saved = selected.keys().cloned().collect();
+            let published = if published {
+                owed.owners.clone()
+            } else {
+                Names::new()
+            };
+            Ok(Some(Receipts { saved, published }))
+        })?;
+        assert_eq!(completed, done);
+    }
+    assert!(!original.execute(|owed| -> Result<_> {
+        Ok(Some(Receipts {
+            saved: Names::from(["other".into()]),
+            published: owed.owners.clone(),
+        }))
+    })?);
+    Ok(())
+}
+
+#[test]
+fn parent_handoff_rechecks_and_publication_preserve_their_order() {
+    use super::command::{conclude, drive, Parent, Phase};
+    use std::cell::RefCell;
+    for (case, trace, phase, expected) in [
+        ("early", "1", Phase::Handoff, Ok(())),
+        ("changed", "1C2", Phase::Handoff, Ok(())),
+        ("checkout", "1C", Phase::Failed, Err("checkout")),
+        ("inventory", "1C2I", Phase::Failed, Err("inventory")),
+        ("attempt", "1C2IV", Phase::Failed, Err("changed attempt")),
+        ("failed", "1C2IVP", Phase::Complete, Ok(())),
+        ("running", "1C2IP", Phase::Complete, Ok(())),
+        ("missing", "1C2IP", Phase::Incomplete, Err("unconfirmed")),
+        ("write", "1C2IP", Phase::Failed, Err("write")),
+    ] {
+        let events = RefCell::new(String::new());
+        let record = |c| events.borrow_mut().push(c);
+        let result = drive(
+            || {
+                record('1');
+                Ok(if case == "early" {
+                    Parent::Handoff
+                } else {
+                    Parent::Continue(Some("stale".into()))
+                })
+            },
+            || {
+                record('C');
+                if case == "checkout" {
+                    Err("checkout")
+                } else {
+                    Ok(17)
+                }
+            },
+            || {
+                record('2');
+                Ok(match case {
+                    "changed" => Parent::Handoff,
+                    "attempt" | "failed" => Parent::Continue(Some("failed".into())),
+                    _ => Parent::Continue(None),
+                })
+            },
+            || {
+                record('I');
+                if case == "inventory" {
+                    Err("inventory")
+                } else {
+                    Ok(23)
+                }
+            },
+            |status| {
+                record('V');
+                assert_eq!(status, "failed");
+                if case == "attempt" {
+                    Err("changed attempt")
+                } else {
+                    Ok(())
+                }
+            },
+            |checkout, inventory| {
+                record('P');
+                assert_eq!((checkout, inventory), (17, 23));
+                if case == "write" {
+                    Err("write")
+                } else {
+                    Ok(case != "missing")
+                }
+            },
+        );
+        let mut observed = None;
+        let exit = conclude(
+            result,
+            |p| {
+                observed = Some(p);
+                Ok(())
+            },
+            || "unconfirmed",
+        );
+        assert_eq!(&*events.borrow(), trace, "{case}");
+        assert_eq!(observed, Some(phase), "{case}");
+        assert_eq!(exit, expected, "{case}");
+    }
+    for status in [Ok(None), Ok(Some(true)), Ok(Some(false)), Err("original")] {
+        assert_eq!(
+            conclude(status, |_| Err("summary"), || "unconfirmed"),
+            Err("summary")
+        );
+    }
+}

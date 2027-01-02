@@ -78,6 +78,58 @@ trait Driver<K, E> {
     fn attempt(&mut self, batch: &[K]) -> Result<Attempt<K, E>, E>;
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    // An execution consumes the exact attempts made for this batch. Only a
+    // Built leaf adds reports. A failed left subtree has no right sibling.
+    type History<K, E> = Seq<(Seq<K>, Result<Attempt<K, E>, E>)>;
+    type State<K, E> = (History<K, E>, Set<K>);
+
+    spec fn extends<K, E>(start: State<K, E>, end: State<K, E>) -> bool {
+        start.0.len() < end.0.len() && start.0.is_prefix_of(end.0) && start.1.subset_of(end.1)
+    }
+
+    spec fn processed<K, E>(
+        batch: Seq<K>, start: State<K, E>, end: State<K, E>, result: Result<(), E>,
+    ) -> bool
+        decreases batch.len(),
+    {
+        &&& start.0.len() < end.0.len()
+        &&& {
+            let (reports, answer) = end.0[start.0.len() as int];
+            let next = start.0.push((batch, answer));
+            &&& reports == batch
+            &&& next.is_prefix_of(end.0)
+            &&& match answer {
+                Err(e) => end == (next, start.1) && result == Err::<(), E>(e),
+                Ok(Attempt::Built) =>
+                    end == (next, start.1 + batch.to_set()) && result == Ok::<(), E>(()),
+                Ok(Attempt::Evicted(blocked, error)) => {
+                    let keep = batch.filter(|k: K| !blocked@.contains(k));
+                    if keep.len() >= batch.len() {
+                        end == (next, start.1) && result == Err::<(), E>(error)
+                    } else if keep.len() == 0 {
+                        end == (next, start.1) && result == Ok::<(), E>(())
+                    } else {
+                        processed(keep, (next, start.1), end, result)
+                    }
+                },
+                Ok(Attempt::PrebuiltMiss) => if batch.len() <= 1 {
+                    end == (next, start.1) && result == Ok::<(), E>(())
+                } else {
+                    let left = batch.take(batch.len() as int / 2);
+                    let right = batch.skip(batch.len() as int / 2);
+                    ||| result.is_err() && processed(left, (next, start.1), end, result)
+                    ||| exists|middle: State<K, E>|
+                        #[trigger] extends(middle, end)
+                            && processed(left, (next, start.1), middle, Ok(()))
+                            && processed(right, middle, end, result)
+                },
+            }
+        }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(keep =>
     requires obeys_cmp::<K>(),
     ensures keep@ == batch@.filter(|k:K| !blocked@.contains(k)),
@@ -114,14 +166,13 @@ fn siblings<K: Copy + Ord>(batch: &[K], blocked: &BTreeSet<K>) -> Vec<K> {
 }
 
 // Each batch starts with at most 64 reports. Eviction drops at least one,
-// and the two halves of a split share the same budget. Each actual attempt
-// consumes one of at most 2n - 1 calls, including unsuccessful attempts.
+// and a split partitions the rest. Count every driver call in the proof,
+// including failed ones, without maintaining a second runtime counter.
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires obeys_cmp::<K>(), 1 <= batch.len() <= 64,
-        2 * batch.len() - 1 <= *old(remaining),
-    ensures *remaining < *old(remaining),
-        *old(remaining) <= *remaining + 2 * batch.len() - 1,
-        old(built)@.subset_of(built@),
+    ensures history@.len() <= old(history)@.len() + 2 * batch.len() - 1,
+        extends((old(history)@, old(built)@), (history@, built@)),
+        processed(batch@, (old(history)@, old(built)@), (history@, built@), result),
         built@.subset_of(old(built)@ + batch@.to_set()),
     decreases batch.len(),
 ))]
@@ -129,10 +180,12 @@ fn extract<K: Copy + Ord, E>(
     driver: &mut impl Driver<K, E>,
     batch: &[K],
     built: &mut BTreeSet<K>,
-    remaining: &mut u8,
+    #[cfg(verus_keep_ghost)] history: &mut Ghost<History<K, E>>,
 ) -> Result<(), E> {
-    *remaining -= 1;
-    match driver.attempt(batch)? {
+    let attempt = driver.attempt(batch);
+    #[cfg(verus_keep_ghost)]
+    proof! { history@ = history@.push((batch@, attempt)); }
+    match attempt? {
         Attempt::Built => {
             let mut i = 0;
             #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -150,6 +203,8 @@ fn extract<K: Copy + Ord, E>(
                 built.insert(batch[i]);
                 i += 1;
             }
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(batch@.take(i as int) =~= batch@); }
         }
         Attempt::PrebuiltMiss => {
             if batch.len() > 1 {
@@ -159,8 +214,28 @@ fn extract<K: Copy + Ord, E>(
                     assert(batch@ =~= left@ + right@);
                     assert(batch@.to_set() =~= left@.to_set() + right@.to_set());
                 }
-                extract(driver, left, built, remaining)?;
-                extract(driver, right, built, remaining)?;
+                let first = extract(
+                    driver,
+                    left,
+                    built,
+                    #[cfg(verus_keep_ghost)]
+                    history,
+                );
+                #[cfg(verus_keep_ghost)]
+                proof! { history@.lemma_prefix_index_eq(old(history)@.push((batch@, attempt))); }
+                first?;
+                let result = extract(
+                    driver,
+                    right,
+                    built,
+                    #[cfg(verus_keep_ghost)]
+                    history,
+                );
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(old(history)@.push((batch@, attempt)).is_prefix_of(history@));
+                }
+                return result;
             }
         }
         Attempt::Evicted(blocked, error) => {
@@ -169,7 +244,13 @@ fn extract<K: Copy + Ord, E>(
                 return Err(error);
             }
             if !keep.is_empty() {
-                extract(driver, &keep, built, remaining)?;
+                return extract(
+                    driver,
+                    &keep,
+                    built,
+                    #[cfg(verus_keep_ghost)]
+                    history,
+                );
             }
         }
     }
@@ -182,7 +263,15 @@ fn extract<K: Copy + Ord, E>(
     requires obeys_cmp::<K>(),
     ensures
         result.is_none() <==> batch.len() > 64,
-        batch.len() > 64 || batch.len() == 0 ==> old(built)@ == built@,
+        (batch.len() > 64 || batch.len() == 0) ==>
+            old(built)@ == built@ && old(history)@ == history@,
+        batch.len() == 0 ==> result == Some(Ok::<(), E>(())),
+        1 <= batch.len() <= 64 ==> {
+            &&& history@.len() <= old(history)@.len() + 2 * batch.len() - 1
+            &&& extends((old(history)@, old(built)@), (history@, built@))
+            &&& processed(batch@, (old(history)@, old(built)@),
+                          (history@, built@), result.unwrap())
+        },
         old(built)@.subset_of(built@),
         built@.subset_of(old(built)@ + batch@.to_set()),
 ))]
@@ -190,6 +279,7 @@ fn generate_batch<K: Copy + Ord, E>(
     driver: &mut impl Driver<K, E>,
     batch: &[K],
     built: &mut BTreeSet<K>,
+    #[cfg(verus_keep_ghost)] history: &mut Ghost<History<K, E>>,
 ) -> Option<Result<(), E>> {
     if batch.len() > 64 {
         return None;
@@ -197,8 +287,13 @@ fn generate_batch<K: Copy + Ord, E>(
     if batch.is_empty() {
         return Some(Ok(()));
     }
-    let mut remaining = (2 * batch.len() - 1) as u8;
-    Some(extract(driver, batch, built, &mut remaining))
+    Some(extract(
+        driver,
+        batch,
+        built,
+        #[cfg(verus_keep_ghost)]
+        history,
+    ))
 }
 
 #[cfg(not(verus_keep_ghost))]

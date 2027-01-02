@@ -49,11 +49,10 @@ fn only_owned_observations_force_output_and_the_summary_appends_the_final_line()
     log.assign("ready batch", &owned);
     log.activity("validate", "")?;
     log.activity("validate", "still waiting")?;
-    log.observe("restored", &names(&["other"]))?;
-    log.observe("restored", &names(&["A", "other"]))?;
-    log.observe("restored", &names(&["A"]))?;
-    log.observe("cache", &names(&["A", "B", "other"]))?;
-    log.observe("cache", &names(&["B"]))?;
+    log.restored(&names(&["other"]))?;
+    log.restored(&names(&["A", "other"]))?;
+    log.restored(&names(&["A"]))?;
+    log.cached(2);
     log.cached(1);
     log.recover(1)?;
     log.inventory(2)?;
@@ -61,22 +60,20 @@ fn only_owned_observations_force_output_and_the_summary_appends_the_final_line()
     log.finish("incomplete wave")?;
 
     let output: Vec<_> = lines.into_iter().collect();
-    assert_eq!(output.len(), 4);
+    assert_eq!(output.len(), 3);
     assert!(output[0].contains("readiness unchecked 3"));
     assert!(!output[0].contains("confirmed Actions Cache"));
     assert!(output[1].contains("confirmed Actions Cache modules 1/3"));
-    assert!(output[2].contains("confirmed Actions Cache modules 2/3"));
-    let last = &output[3];
+    let last = &output[2];
     assert!(last.starts_with(concat!(
         "Early report lane 2 incomplete wave | verified published modules [#############-------] ",
-        "2/3 (66.6%) | recovered 1 | ready 1 | awaiting physical report shard 0 | deferred conflicts 0 | ",
-        "deferred compiler inputs 0 | confirmed Actions Cache modules 2/3 | batch ready batch ",
+        "2/3 (66.6%) | recovered 1 | ready 1 | awaiting physical report shard 0 | ",
+        "confirmed Actions Cache modules 2/3 | batch ready batch ",
         "(3 reports including A, B) | stage validate ("
     )));
-    assert!(last.ends_with(concat!(
-        "s) | still waiting | restored module cache hits 1 | Inspector-generated ZIPs 0 | ",
-        "upload-confirmed modules 2 | reused Release reports 0\n"
-    )));
+    assert!(last.ends_with(
+        "s) | still waiting | restored module cache hits 1 | Inspector-generated ZIPs 0\n"
+    ));
     assert_eq!(
         fs::read_to_string(path)?,
         format!("earlier\n### Early report lane 2\n\n```text\n{last}```\n")
@@ -133,13 +130,12 @@ fn invalid_counts_and_failed_summary_open_cannot_claim_success() -> Result<()> {
     assert!(log.inventory(1).is_err());
     assert!(log.settled(0).is_err());
     assert!(log.inspection(dir.path(), &Names::new(), 0).is_err());
-    assert!(log.observe("bad", &Names::new()).is_err());
     log.inventory(0)?;
     assert!(log.settled(1).is_err());
     assert!(log.finish("failed").is_err());
     assert_eq!(lines.recv()?, concat!(
         "Early report lane 2 failed | verified published modules [--------------------] 0/0 (0.0%) | ",
-        "recovered 0 | ready 0 | awaiting physical report shard 0 | deferred conflicts 0 | deferred compiler inputs 0\n"
+        "recovered 0 | ready 0 | awaiting physical report shard 0\n"
     ));
     Ok(())
 }

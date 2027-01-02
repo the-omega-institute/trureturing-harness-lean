@@ -1,7 +1,146 @@
-#![cfg(not(verus_keep_ghost))]
 //! Reconstruct the writable subset from the observed compiler inventory.
 //! Keep the full assignment separately for exact settlement.
+use std::collections::BTreeSet;
+#[cfg(verus_keep_ghost)]
+use vstd::{laws_cmp::obeys_cmp, prelude::*};
+
+// The immutable assignment is read before any filtering. Selection can remove
+// work from the current attempt, never from the receipts needed to settle it.
+pub(super) struct Assignment {
+    pub(super) units: BTreeSet<String>,
+    pub(super) owners: BTreeSet<String>,
+}
+
+pub(super) struct Receipts {
+    pub(super) saved: BTreeSet<String>,
+    pub(super) published: BTreeSet<String>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires obeys_cmp::<String>(),
+    ensures ok == (left@ <= right@),
+))]
+fn subset(left: &BTreeSet<String>, right: &BTreeSet<String>) -> bool {
+    let mut entries = left.iter();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            obeys_cmp::<String>(),
+            0 <= entries@.0 <= entries@.1.len(),
+            entries@.1.to_set() == left@,
+            forall|j:int| 0 <= j < entries@.0 ==>
+                right@.contains(#[trigger] entries@.1[j]),
+        decreases entries@.1.len() - entries@.0,
+    ))]
+    loop {
+        let Some(name) = entries.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|v:String| left@.contains(v) implies right@.contains(v) by {
+                    let j = choose|j:int| 0 <= j < entries@.1.len() && entries@.1[j] == v;
+                }
+            }
+            return true;
+        };
+        if !right.contains(name) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(entries@.1[entries@.0 - 1] == *name);
+                assert(entries@.1.contains(*name));
+                assert(left@.contains(*name));
+            }
+            return false;
+        }
+    }
+}
+
+impl Assignment {
+    #[cfg_attr(verus_keep_ghost, verus_spec(done =>
+        requires obeys_cmp::<String>(),
+        ensures done == (self.units@ == confirmed.saved@ && self.owners@ == confirmed.published@),
+    ))]
+    pub(super) fn settled(&self, confirmed: &Receipts) -> bool {
+        let done = subset(&self.units, &confirmed.saved)
+            && subset(&confirmed.saved, &self.units)
+            && subset(&self.owners, &confirmed.published)
+            && subset(&confirmed.published, &self.owners);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if done {
+                assert(self.units@ =~= confirmed.saved@);
+                assert(self.owners@ =~= confirmed.published@);
+            }
+        }
+        done
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        requires obeys_cmp::<String>(), run.requires((self,)),
+        ensures
+            result is Err ==> run.ensures((self,),Err(result->Err_0)),
+            result == Ok::<bool,E>(true) ==>
+                exists|r:Receipts| #[trigger] run.ensures((self,),Ok(Some(r))) &&
+                    self.units@ == r.saved@ && self.owners@ == r.published@,
+            result == Ok::<bool,E>(false) ==>
+                run.ensures((self,), Ok(None)) ||
+                exists|r:Receipts| #[trigger] run.ensures((self,),Ok(Some(r))) &&
+                    (self.units@ != r.saved@ || self.owners@ != r.published@),
+    ))]
+    pub(super) fn execute<E>(
+        &self,
+        run: impl FnOnce(&Assignment) -> Result<Option<Receipts>, E>,
+    ) -> Result<bool, E> {
+        match run(self)? {
+            None => Ok(false),
+            Some(receipts) => Ok(self.settled(&receipts)),
+        }
+    }
+}
+
+enum Unit {
+    Skip,
+    Write,
+    Outside,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
+    action == Unit::Outside <==> selected && !owned,
+    action == Unit::Write <==> selected && owned,
+    action == Unit::Skip <==> !selected,
+))]
+fn writable(selected: bool, owned: bool) -> Unit {
+    if !selected {
+        Unit::Skip
+    } else if owned {
+        Unit::Write
+    } else {
+        Unit::Outside
+    }
+}
+
+enum Shard {
+    Recovered,
+    Publish,
+    Waiting,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == Shard::Recovered <==> confirmed,
+    result == Shard::Publish <==> !confirmed && restored,
+    result == Shard::Waiting <==> !confirmed && !restored,
+))]
+fn shard(confirmed: bool, restored: bool) -> Shard {
+    if confirmed {
+        Shard::Recovered
+    } else if restored {
+        Shard::Publish
+    } else {
+        Shard::Waiting
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 use super::command::{Inspector, Job};
+#[cfg(not(verus_keep_ghost))]
 use crate::{
     coordinator_wave, owner_layout, paired,
     report_cache::{
@@ -11,19 +150,24 @@ use crate::{
         publish_inventory::Inventory,
         publish_progress::{line, Progress},
         publish_ready::{Builder, Inspection, Plan},
-        reuse::{self, Lane, Names, Result},
+        reuse::{self, Lane, Names, Result as IoResult},
         reuse_groups,
         reuse_restore::Sources,
         reuse_units,
         unit_restore::Downloads,
     },
 };
+#[cfg(not(verus_keep_ghost))]
 use serde::Deserialize;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{json, Map, Value};
+#[cfg(not(verus_keep_ghost))]
 use std::{collections::BTreeMap, fs, path::Path};
 
+#[cfg(not(verus_keep_ghost))]
 type Units = Vec<(String, Value)>;
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) struct Wave<'a> {
     pub job: &'a Job<'a>,
     pub progress: &'a Progress,
@@ -33,13 +177,14 @@ pub(super) struct Wave<'a> {
     pub pending: &'a mut Option<crate::report_shard::InstallMask>,
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn resume(
     root: &Path,
     temp: &Path,
     tag: &str,
     targets: &Value,
     owned: &Names,
-) -> Result<Names> {
+) -> IoResult<Names> {
     let path = temp.join("local-report-reuse.json");
     let mut seeded = Names::new();
     if !path.is_file() {
@@ -73,29 +218,33 @@ pub(super) fn resume(
     Ok(seeded)
 }
 
+#[cfg(not(verus_keep_ghost))]
 pub(super) fn writes(
     scope: &Value,
     units: &Units,
     owned: &Names,
-) -> Result<Option<Map<String, Value>>> {
+) -> IoResult<Option<Map<String, Value>>> {
     let ids = scope["unit_ids"]
         .as_object()
         .ok_or("missing assigned Report unit IDs")?;
     let mut result = Map::new();
     for (key, unit) in units {
-        if ids.get(key) != Some(&unit["id"]) {
-            continue;
+        let selected = ids.get(key) == Some(&unit["id"]);
+        let contained = selected
+            && reuse_units::complete(&Vec::<String>::deserialize(&unit["members"])?, owned);
+        match writable(selected, contained) {
+            Unit::Outside => return Ok(None),
+            Unit::Skip => continue,
+            Unit::Write => {
+                result.insert(key.clone(), unit.clone());
+            }
         }
-        let members = Vec::<String>::deserialize(&unit["members"])?;
-        if !reuse_units::complete(&members, owned) {
-            return Ok(None);
-        }
-        result.insert(key.clone(), unit.clone());
     }
     Ok(Some(result))
 }
 
-fn select(rows: &BTreeMap<String, &Value>, names: &Value) -> Result<Units> {
+#[cfg(not(verus_keep_ghost))]
+fn select(rows: &BTreeMap<String, &Value>, names: &Value) -> IoResult<Units> {
     let keys = Vec::<&str>::deserialize(names)?;
     Ok(keys
         .into_iter()
@@ -103,13 +252,14 @@ fn select(rows: &BTreeMap<String, &Value>, names: &Value) -> Result<Units> {
         .collect())
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn paired_rows(
     compiler: &Value,
     targets: &Value,
     physical: Units,
     owned: &Names,
     available: &Value,
-) -> Result<BTreeMap<String, Value>> {
+) -> IoResult<BTreeMap<String, Value>> {
     let mut hashes = Map::new();
     for (name, row) in available.as_object().ok_or("invalid compiler inventory")? {
         if !row.is_object() {
@@ -129,6 +279,7 @@ fn paired_rows(
         .collect())
 }
 
+#[cfg(not(verus_keep_ghost))]
 struct Build<'a, 'b> {
     inputs: &'a Inputs<'b>,
     external: Option<&'b Value>,
@@ -137,8 +288,9 @@ struct Build<'a, 'b> {
     compiler: &'a mut Reader,
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Builder for Build<'_, '_> {
-    fn prepare(&mut self, dependencies: &Names, reports: usize) -> Result<()> {
+    fn prepare(&mut self, dependencies: &Names, reports: usize) -> IoResult<()> {
         self.inputs.progress.activity(
             "restore verified compiler inputs",
             &format!("{} inputs for {reports} reports", dependencies.len()),
@@ -150,12 +302,12 @@ impl Builder for Build<'_, '_> {
         available: &Value,
         dependencies: &Names,
         reports: &Names,
-    ) -> Result<Option<String>> {
+    ) -> IoResult<Option<String>> {
         self.inputs.progress.assign("independently ready", reports);
         self.inputs
             .install(available, dependencies, self.installed, self.compiler)
     }
-    fn materialize(&mut self, reports: &Names, inputs: &Names) -> Result<Inspection> {
+    fn materialize(&mut self, reports: &Names, inputs: &Names) -> IoResult<Inspection> {
         let root = self.inputs.root;
         publish_inspector::materialize(
             root,
@@ -167,6 +319,20 @@ impl Builder for Build<'_, '_> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn obligations(original: &Value) -> IoResult<Assignment> {
+    Ok(Assignment {
+        units: original["unit_ids"]
+            .as_object()
+            .ok_or("missing Report unit IDs")?
+            .keys()
+            .cloned()
+            .collect(),
+        owners: Names::deserialize(&original["owners"])?,
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Wave<'_> {
     pub(super) fn publish(
         self,
@@ -175,7 +341,23 @@ impl Wave<'_> {
         tag: &str,
         inventory: Inventory,
         sources: &mut Sources<'_, Reader>,
-    ) -> Result<bool> {
+    ) -> IoResult<bool> {
+        let original = &execution["lanes"][self.job.index];
+        obligations(original)?.execute(|owed| {
+            self.attempt(original, owed, execution, compiler, tag, inventory, sources)
+        })
+    }
+
+    fn attempt(
+        self,
+        original: &Value,
+        owed: &Assignment,
+        execution: &Value,
+        compiler: &Value,
+        tag: &str,
+        inventory: Inventory,
+        sources: &mut Sources<'_, Reader>,
+    ) -> IoResult<Option<Receipts>> {
         let Inventory {
             mut available,
             rows,
@@ -184,14 +366,7 @@ impl Wave<'_> {
         } = inventory;
         let root = self.job.root;
         let targets = &self.checkout["targets"];
-        let mut scope = execution["lanes"][self.job.index].clone();
-        let assigned: Names = scope["unit_ids"]
-            .as_object()
-            .ok_or("missing Report unit IDs")?
-            .keys()
-            .cloned()
-            .collect();
-        let expected = Names::deserialize(&scope["owners"])?;
+        let mut scope = original.clone();
         let report_keys = owner_layout::keys(targets)?;
         let graph = coordinator_wave::fact_graph(root, targets, &report_keys)?;
         let units = coordinator_wave::select(compiler, targets, &receipts, &graph.0)?
@@ -199,7 +374,7 @@ impl Wave<'_> {
             .map(serde_json::from_value)
             .collect::<serde_json::Result<Units>>()?;
         let Some(writes) = writes(&scope, &units, self.owned)? else {
-            return Ok(false);
+            return Ok(None);
         };
         scope["unit_ids"]
             .as_object_mut()
@@ -207,7 +382,7 @@ impl Wave<'_> {
             .retain(|k, _| writes.contains_key(k));
         let paired = paired_rows(compiler, targets, physical, self.owned, &available)?;
         let mut owners = Map::new();
-        for name in &expected {
+        for name in &owed.owners {
             if let Some(row) = paired.get(name) {
                 if reuse_units::complete(&Vec::<String>::deserialize(&row["members"])?, self.owned)
                 {
@@ -253,7 +428,7 @@ impl Wave<'_> {
             true,
             self.pending,
         )?;
-        self.progress.observe("restored", &cached)?;
+        self.progress.restored(&cached)?;
         seeded.extend(cached.iter().cloned());
         let mut state = sources.ordinary(root, &lane, self.owned, seeded, self.progress)?;
         let plan = Plan::new(targets)?;
@@ -312,10 +487,17 @@ impl Wave<'_> {
         let mut pending = BTreeMap::new();
         for (name, row) in owners {
             let members = Names::deserialize(&row["members"])?;
-            if members.is_subset(&state.confirmed) {
-                state.published.insert(name);
-            } else if members.is_subset(&state.restored) {
-                pending.insert(name, members.difference(&state.confirmed).count());
+            match shard(
+                subset(&members, &state.confirmed),
+                subset(&members, &state.restored),
+            ) {
+                Shard::Recovered => {
+                    state.published.insert(name);
+                }
+                Shard::Publish => {
+                    pending.insert(name, members.difference(&state.confirmed).count());
+                }
+                Shard::Waiting => (),
             }
         }
         self.progress.inventory(pending.values().sum())?;
@@ -337,20 +519,13 @@ impl Wave<'_> {
         line(&format!(
             "Report worker confirmed {}/{} compiler units and {}/{} physical Report shards.",
             saved.len(),
-            assigned.len(),
+            owed.units.len(),
             state.published.len(),
-            expected.len()
+            owed.owners.len()
         ))?;
-        fn keys(set: &Names) -> Vec<&str> {
-            set.iter().map(String::as_str).collect()
-        }
-        Ok(reuse::settlement(
-            &keys(&saved),
-            &keys(&assigned),
-            &keys(&state.published),
-            &keys(&expected),
-            false,
-        )
-        .0)
+        Ok(Some(Receipts {
+            saved,
+            published: state.published,
+        }))
     }
 }

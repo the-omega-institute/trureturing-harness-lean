@@ -415,15 +415,9 @@ mod reader {
     enum Request {
         Snapshot,
         Poll,
-        Get([String; 4]),
     }
 
-    fn serve(
-        service: &impl Pages,
-        input: impl BufRead,
-        mut out: impl Write,
-        mut download: impl FnMut([String; 4]) -> io::Result<u8>,
-    ) -> Result<()> {
+    fn serve(service: &impl Pages, input: impl BufRead, mut out: impl Write) -> Result<()> {
         let mut lines = input.lines();
         let first = lines
             .next()
@@ -438,7 +432,6 @@ mod reader {
             {
                 Request::Snapshot => reader.snapshot(service, &mut out)?,
                 Request::Poll => reader.poll_assignment(service, &mut out)?,
-                Request::Get(address) => emit(&mut out, &download(address)?)?,
             }
         }
         Ok(())
@@ -458,12 +451,7 @@ mod reader {
             http: Http::new(),
             deadline: Instant::now() + Duration::from_secs(seconds.into()),
         };
-        serve(
-            &service,
-            io::stdin().lock(),
-            io::stdout().lock(),
-            super::super::compiler_input::download,
-        )?;
+        serve(&service, io::stdin().lock(), io::stdout().lock())?;
         Ok(())
     }
 
@@ -759,7 +747,6 @@ mod reader {
                 &s,
                 &b"null\n\"poll\"\n\"snapshot\"\n\"snapshot\"\n"[..],
                 &mut out,
-                |_| panic!("unexpected download"),
             )
             .unwrap();
             let answers: Vec<Value> = serde_json::Deserializer::from_slice(&out)
@@ -776,25 +763,7 @@ mod reader {
                 ]
             );
             assert_eq!(*s.requested.borrow(), [1]);
-            assert!(serve(&s, &b"{}\n"[..], &mut out, |_| panic!()).is_err());
-        }
-
-        #[test]
-        fn compiler_read_reports_a_miss_without_refreshing_the_assignment() {
-            let s = Source::default();
-            let mut out = Vec::new();
-            serve(
-                &s,
-                &b"null\n{\"get\":[\"id\",\"sha\",\"11\",\"/unit\"]}\n\"poll\"\n"[..],
-                &mut out,
-                |args| {
-                    assert_eq!(args, ["id", "sha", "11", "/unit"]);
-                    Ok(4)
-                },
-            )
-            .unwrap();
-            assert_eq!(out, b"true\n4\n{\"entries\":{}}\n");
-            assert!(s.requested.borrow().is_empty());
+            assert!(serve(&s, &b"{}\n"[..], &mut out).is_err());
         }
     }
 }

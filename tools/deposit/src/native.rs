@@ -217,7 +217,7 @@ mod runtime {
             writeln!(input)?;
         }
         input.rewind()?;
-        let verifier = std::env::current_exe()?.with_file_name("trureturing-scoped-report");
+        let verifier = crate::deposit::companion(crate::deposit::VERIFIER)?;
         let result = Command::new(verifier)
             .arg("--verify-identities")
             .stdin(input)
@@ -240,12 +240,7 @@ mod runtime {
     }
 
     pub fn prepare(path: &Path, targets: &[&str], mode: state::Mode) -> Result<Vec<u8>> {
-        if !std::env::current_exe()?
-            .with_file_name("trureturing-scoped-report")
-            .is_file()
-        {
-            return Err("missing installed Golden report verifier".into());
-        }
+        crate::deposit::companion(crate::deposit::VERIFIER)?;
         let mut scope = collect(targets.iter().map(|s| s.to_string()).collect(), None)?;
         let targets = scope.targets.iter().cloned().collect();
         let (report, _) = archive::verified(path, &targets)?;

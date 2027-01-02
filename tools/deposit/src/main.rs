@@ -122,6 +122,36 @@ mod deposit {
         Ok(())
     }
 
+    pub(super) const CHECKER: &str = "trureturing-ci-check";
+    pub(super) const VERIFIER: &str = "trureturing-scoped-report";
+
+    // A dangling link is a broken package, not an unpackaged invocation.
+    fn present(path: &Path) -> io::Result<bool> {
+        match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn available(path: &Path) -> bool {
+        use rustix::fs::{access, Access};
+        let regular = path.symlink_metadata().is_ok_and(|m| m.is_file());
+        crate::policy::usable_companion(regular, regular && access(path, Access::EXEC_OK).is_ok())
+    }
+
+    pub(super) fn companion(name: &str) -> io::Result<PathBuf> {
+        let path = env::current_exe()?.canonicalize()?.with_file_name(name);
+        if !available(&path) {
+            return Err(io::Error::other(if name == VERIFIER {
+                "missing installed Golden report verifier"
+            } else {
+                "missing installed FILEMAP policy checker"
+            }));
+        }
+        Ok(path)
+    }
+
     fn valid_repin(args: &[OsString]) -> bool {
         let (pairs, []) = args.as_chunks::<2>() else {
             return false;
@@ -508,12 +538,11 @@ mod deposit {
             eprintln!("PLAYBOOK_INVALID GID does not resolve to a Lean module: {gid}");
             return Err(Failure(2));
         };
-        let exe = env::current_exe()?;
-        let checker = exe.with_file_name("trureturing-ci-check");
-        let verifier = exe.with_file_name("trureturing-scoped-report");
-        let packaged =
-            use_packaged_ledger(required, checker.try_exists()? || verifier.try_exists()?);
-        if packaged && (!checker.is_file() || !verifier.is_file()) {
+        let exe = env::current_exe()?.canonicalize()?;
+        let checker = exe.with_file_name(CHECKER);
+        let verifier = exe.with_file_name(VERIFIER);
+        let packaged = use_packaged_ledger(required, present(&checker)? || present(&verifier)?);
+        if packaged && (!available(&checker) || !available(&verifier)) {
             eprintln!("PLAYBOOK_INVALID missing packaged policy checker or report verifier");
             return Err(Failure(2));
         }
@@ -531,6 +560,34 @@ mod deposit {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn companions_must_be_physical_executables() {
+            use std::fs::{self, Permissions};
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let dir = tempfile::tempdir().unwrap();
+            let other = dir.path().join("other");
+            fs::write(&other, b"").unwrap();
+            fs::set_permissions(&other, Permissions::from_mode(0o700)).unwrap();
+            for name in [CHECKER, VERIFIER] {
+                let path = dir.path().join(name);
+                assert!(!present(&path).unwrap());
+                assert!(!available(&path));
+                symlink("absent", &path).unwrap();
+                assert!(present(&path).unwrap());
+                assert!(!available(&path));
+                fs::remove_file(&path).unwrap();
+                symlink(&other, &path).unwrap();
+                assert!(!available(&path), "redirected {name}");
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, b"").unwrap();
+                fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+                assert!(!available(&path), "disabled {name}");
+                fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+                assert!(available(&path), "restored {name}");
+            }
+        }
 
         fn command(args: &[&str]) -> Result<(PathBuf, Vec<String>, Mode), Failure> {
             let args: Vec<_> = args.iter().map(OsString::from).collect();

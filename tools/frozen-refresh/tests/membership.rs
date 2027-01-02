@@ -56,6 +56,29 @@ fn git(args: &[String]) {
         return;
     }
     assert!(env::var_os("GIT_LITERAL_PATHSPECS").is_none());
+    if args
+        == [
+            "--no-optional-locks",
+            "check-ignore",
+            "--quiet",
+            "--",
+            STATE,
+        ]
+    {
+        for key in [
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            assert!(env::var_os(key).is_none());
+        }
+        process::exit(match mode.as_str() {
+            "ignored" => 0,
+            "incomplete" | "unlisted" => 1,
+            "ignore failed" => 128,
+            _ => panic!("unexpected ignore check for {mode}"),
+        });
+    }
     let literal = format!(":(literal){STATE}");
     assert_eq!(
         &args[..4],
@@ -64,12 +87,25 @@ fn git(args: &[String]) {
     assert_eq!(&args[args.len() - 2..], ["--", &literal]);
     match &args[4..args.len() - 2] {
         flags if flags == ["--stage"] => match mode.as_str() {
-            "tracked" | "failed others" => print!("100644 object 0\t{STATE}\0"),
+            "tracked" | "failed others" | "failed with row" | "skip" | "index check failed"
+            | "wrong entry" | "tracked warning" => print!("100644 object 0\t{STATE}\0"),
             "unmerged" => print!("100644 object 2\t{STATE}\0"),
             "failed index" => process::exit(1),
             _ => (),
         },
+        flags if flags == ["-t"] => match mode.as_str() {
+            "tracked" => print!("H {STATE}\0"),
+            "skip" => print!("S {STATE}\0"),
+            "failed with row" => {
+                print!("H {STATE}\0");
+                process::exit(1);
+            }
+            "wrong entry" => print!("H {STATE}.other\0"),
+            "index check failed" => process::exit(1),
+            _ => panic!("unexpected deletion check for {mode}"),
+        },
         flags if flags == ["--others", "--exclude-standard"] => match mode.as_str() {
+            "incomplete" | "tracked warning" => eprintln!("cannot enumerate the state directory"),
             "untracked" => print!("{STATE}\0"),
             "failed others" => process::exit(1),
             _ => (),
@@ -95,6 +131,9 @@ fn installed_pair(root: &Path, bin: &Path, driver: &Path, reader: &Path) {
             .env("PATH", bin)
             .env("GIT_INDEX_FILE", "selected index")
             .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_GLOB_PATHSPECS", "1")
+            .env("GIT_NOGLOB_PATHSPECS", "0")
+            .env("GIT_ICASE_PATHSPECS", "1")
             .env("MODE", mode)
             .output()
             .unwrap();
@@ -125,6 +164,11 @@ fn installed_pair(root: &Path, bin: &Path, driver: &Path, reader: &Path) {
     for (mode, code) in [
         ("outside repository", 2),
         ("ignored", 1),
+        ("incomplete", 2),
+        ("unlisted", 2),
+        ("ignore failed", 2),
+        ("tracked warning", 0),
+        ("skip", 0),
         ("tracked", 0),
         ("untracked", 0),
         ("unmerged", 2),
@@ -142,7 +186,19 @@ fn installed_pair(root: &Path, bin: &Path, driver: &Path, reader: &Path) {
         check(driver, &args, "tracked", 2);
     }
     fs::remove_file(&state).unwrap();
+    check(driver, &args, "absent", 1);
     check(driver, &args, "tracked", 1);
+    for mode in [
+        "skip",
+        "index check failed",
+        "failed with row",
+        "wrong entry",
+    ] {
+        check(driver, &args, mode, 2);
+    }
+    fs::write(&state, &record).unwrap();
+    check(driver, &args, "tracked", 0);
+    fs::remove_file(&state).unwrap();
     let target = root.join("target");
     symlink(&target, &state).unwrap();
     check(driver, &args, "untracked", 2);

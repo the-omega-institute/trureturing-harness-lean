@@ -43,31 +43,26 @@ fn explicit_measurer(path: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{check_batch, measure};
-#[cfg(not(verus_keep_ghost))]
 pub(super) use runtime::{run, Official, Report};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::super::reader::{Declaration, Measurement};
-    use serde::{Deserialize, Deserializer, Serialize};
+    use serde::{Deserialize, Deserializer};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
-    use std::io::{Read, Write};
     use std::path::Path;
     use std::process::{Command, Stdio};
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub(crate) struct Report {
+    #[cfg_attr(test, derive(Deserialize), serde(rename_all = "camelCase"))]
+    pub(in crate::state) struct Report {
         pub module: String,
         pub imports: Vec<String>,
         pub declarations: Vec<Official>,
     }
 
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub(crate) struct Official {
+    #[cfg_attr(test, derive(Deserialize), serde(rename_all = "camelCase"))]
+    pub(in crate::state) struct Official {
         pub name_key: String,
         pub kind: String,
         pub include_in_statement: bool,
@@ -114,7 +109,6 @@ mod runtime {
         strict: Option<Measurement>,
     }
 
-    #[derive(Serialize)]
     pub(in crate::state) struct Checked {
         pub module: String,
         pub mathlib_only: bool,
@@ -245,17 +239,6 @@ mod runtime {
         Ok(output)
     }
 
-    pub fn measure(
-        input: impl Read,
-        output: impl Write,
-        tool: &Path,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let reports: Vec<Report> = serde_json::from_reader(input)?;
-        let checked = run(reports, tool)?;
-        serde_json::to_writer(output, &checked)?;
-        Ok(())
-    }
-
     pub(in crate::state) fn run(
         reports: Vec<Report>,
         tool: &Path,
@@ -295,17 +278,6 @@ mod runtime {
         Ok(batch(reports, responses)?)
     }
 
-    pub fn check_batch(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        let reports = serde_json::from_slice(&fs::read(directory.join("official.json"))?)?;
-        let responses = serde_json::from_slice(&fs::read(directory.join("response.json"))?)?;
-        let checked = batch(reports, responses)?;
-        fs::write(
-            directory.join("checked.json"),
-            serde_json::to_vec(&checked)?,
-        )?;
-        Ok(())
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -329,6 +301,24 @@ mod runtime {
                 serde_json::from_value(reports).unwrap(),
                 serde_json::from_value(responses).map_err(|e| e.to_string())?,
             )
+        }
+
+        #[test]
+        fn invalid_requests_stop_before_tool_selection() {
+            for count in [0, 2, 17] {
+                let reports = (0..count)
+                    .map(|i| Report {
+                        module: format!("D5.M{}", if count == 2 { 0 } else { i }),
+                        imports: vec![],
+                        declarations: vec![],
+                    })
+                    .collect();
+                let error = run(reports, Path::new("")).err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "expected 1 to 16 distinct measurement modules"
+                );
+            }
         }
 
         #[test]

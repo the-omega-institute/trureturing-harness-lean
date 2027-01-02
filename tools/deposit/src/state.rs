@@ -18,9 +18,7 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
 mod measurement;
 mod planning;
 #[cfg(not(verus_keep_ghost))]
-pub use measurement::{check_batch, measure};
-#[cfg(not(verus_keep_ghost))]
-pub use planning::{plans, prepare, Mode};
+pub use planning::{plans, Mode};
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use reader::{address, relative_path, standard_axiom};
 #[cfg(not(verus_keep_ghost))]

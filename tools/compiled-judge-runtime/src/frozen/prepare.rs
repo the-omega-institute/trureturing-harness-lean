@@ -369,13 +369,7 @@ mod native {
 
     pub(in crate::frozen) fn sources(r: &Reader, dir: &Path, spec: &[&str]) -> Result<Sources> {
         let bytes = r.call(
-            // These internal patterns rely on Git's default recursive, case-sensitive
-            // matching. Caller pathspec modes can silently drop nested Lean sources.
             clean(dir, "git")
-                .env_remove("GIT_LITERAL_PATHSPECS")
-                .env_remove("GIT_GLOB_PATHSPECS")
-                .env_remove("GIT_NOGLOB_PATHSPECS")
-                .env_remove("GIT_ICASE_PATHSPECS")
                 .args(["ls-files", "-co", "--exclude-standard", "-z", "--"])
                 .args(spec),
         )?;

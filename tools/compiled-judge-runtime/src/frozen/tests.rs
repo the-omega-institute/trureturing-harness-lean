@@ -554,6 +554,20 @@ mod controls {
             let r = self.root;
             let pkg = r.join(PKG);
             let fault = self.fault;
+            if matches!(program, "git" | "lake" | "trureturing-interface-inventory") {
+                for mode in [
+                    "GIT_LITERAL_PATHSPECS",
+                    "GIT_GLOB_PATHSPECS",
+                    "GIT_NOGLOB_PATHSPECS",
+                    "GIT_ICASE_PATHSPECS",
+                ] {
+                    assert!(
+                        cmd.get_envs()
+                            .any(|(key, value)| key == mode && value.is_none()),
+                        "{program} inherited {mode}"
+                    );
+                }
+            }
             if program == "lake" {
                 if args.contains(&"--no-build") {
                     assert_eq!(env("LAKE_ARTIFACT_CACHE"), Some("false".into()));
@@ -630,18 +644,6 @@ mod controls {
                         args[..5],
                         ["ls-files", "-co", "--exclude-standard", "-z", "--"]
                     );
-                    for mode in [
-                        "GIT_LITERAL_PATHSPECS",
-                        "GIT_GLOB_PATHSPECS",
-                        "GIT_NOGLOB_PATHSPECS",
-                        "GIT_ICASE_PATHSPECS",
-                    ] {
-                        assert!(
-                            cmd.get_envs()
-                                .any(|(key, value)| key == mode && value.is_none()),
-                            "{mode}"
-                        );
-                    }
                     let list = if cwd == r {
                         HOST
                     } else if args.contains(&"src/OmegaInit.lean") {

@@ -5188,6 +5188,116 @@
       }
     },
     {
+      "path": "tools/shared/frozen_path.rs",
+      "owner": "deposit-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/shared/frozen_membership.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/membership_reader.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit/src/main.rs",
+            "operation": "verify.deposit-policy"
+          },
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tools/shared/frozen_membership.rs",
+      "owner": "deposit-policy",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/deposit.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:deposit-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit/src/state.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit/src/state/planning.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/deposit/src/state/measurement.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/membership_reader.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/deposit/src/main.rs",
+            "operation": "verify.deposit-policy"
+          },
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
+      }
+    },
+    {
       "path": "tools/deposit/src/state.rs",
       "owner": "deposit-policy",
       "surface": "product",
@@ -5434,6 +5544,39 @@
       "verification": {
         "role": "data",
         "roots": []
+      }
+    },
+    {
+      "path": "tools/frozen-refresh/src/membership_reader.rs",
+      "owner": "frozen-refresh",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/main.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/tests/membership.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
+          }
+        ]
       }
     },
     {
@@ -7701,6 +7844,22 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/lib.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/shared/frozen_membership.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/frozen-refresh/src/membership_reader.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/frozen-refresh.yml"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:frozen-refresh-policy"
         }
       ],
       "verification": {
@@ -7717,6 +7876,10 @@
           {
             "path": "compiler-cache/src/bin/trureturing-report-companion.rs",
             "operation": "verify.compiler-cache-companion"
+          },
+          {
+            "path": "tools/frozen-refresh/src/main.rs",
+            "operation": "verify.frozen-refresh-policy"
           }
         ]
       }

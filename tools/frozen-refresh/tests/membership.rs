@@ -1,4 +1,4 @@
-//! Exercise the installed launcher with only a Rust double available as the ledger.
+//! Exercise the driver and its private reader, replacing each external command in turn.
 #![cfg(not(verus_keep_ghost))]
 
 use rustix::process::{getpid, kill_process, Signal};
@@ -42,8 +42,107 @@ fn ledger(args: &[String]) {
     }
 }
 
+const STATE: &str = "Golden/Frozen/state/D5/Example.lean.json";
+
+fn git(args: &[String]) {
+    assert_eq!(env::var("GIT_INDEX_FILE").unwrap(), "selected index");
+    assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    if args == ["rev-parse", "--show-prefix"] {
+        println!();
+        return;
+    }
+    assert!(env::var_os("GIT_LITERAL_PATHSPECS").is_none());
+    let literal = format!(":(literal){STATE}");
+    assert_eq!(
+        &args[..4],
+        ["--no-optional-locks", "ls-files", "-z", "--full-name"]
+    );
+    assert_eq!(&args[args.len() - 2..], ["--", &literal]);
+    let mode = env::var("MODE").unwrap();
+    match &args[4..args.len() - 2] {
+        flags if flags == ["--stage"] => match mode.as_str() {
+            "tracked" | "failed others" => print!("100644 object 0\t{STATE}\0"),
+            "unmerged" => print!("100644 object 2\t{STATE}\0"),
+            "failed index" => process::exit(1),
+            _ => (),
+        },
+        flags if flags == ["--others", "--exclude-standard"] => match mode.as_str() {
+            "untracked" => print!("{STATE}\0"),
+            "failed others" => process::exit(1),
+            _ => (),
+        },
+        _ => panic!("unexpected Git call {args:?}"),
+    }
+}
+
+fn private_reader(root: &Path, bin: &Path, reader: &Path) {
+    symlink(env::current_exe().unwrap(), bin.join("git")).unwrap();
+    let state = root.join(STATE);
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let record = format!(
+        "{{\"statement_id\":\"sha256:{}\",\"declarations\":[]}}\n",
+        "a".repeat(64)
+    );
+    fs::write(&state, &record).unwrap();
+    let check = |args: &[&str], mode: &str, code: i32| {
+        let result = Command::new(reader)
+            .args(args)
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", bin)
+            .env("GIT_INDEX_FILE", "selected index")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("MODE", mode)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{args:?} {mode}: {result:?}"
+        );
+        assert!(result.stdout.is_empty(), "{args:?} {mode}: {result:?}");
+        assert_eq!(
+            result.stderr.is_empty(),
+            code != 2,
+            "{args:?} {mode}: {result:?}"
+        );
+    };
+    for args in [
+        &["project-frozen"][..],
+        &["check-materials"],
+        &["ledger-align"],
+        &["membership"],
+        &["membership", MODULE, "extra"],
+        &["membership", "../D5/Example.lean"],
+    ] {
+        check(args, "tracked", 2);
+    }
+    let args = ["membership", MODULE];
+    for (mode, code) in [
+        ("ignored", 1),
+        ("tracked", 0),
+        ("untracked", 0),
+        ("unmerged", 2),
+        ("failed index", 2),
+        ("failed others", 2),
+    ] {
+        check(&args, mode, code);
+    }
+    assert_eq!(fs::read_to_string(&state).unwrap(), record);
+    fs::write(&state, record.trim_end()).unwrap();
+    check(&args, "tracked", 2);
+    fs::remove_file(&state).unwrap();
+    check(&args, "tracked", 1);
+    fs::write(&state, &record).unwrap();
+    check(&args, "tracked", 0);
+    assert_eq!(fs::read_to_string(&state).unwrap(), record);
+}
+
 fn main() {
     let args: Vec<_> = env::args().collect();
+    if Path::new(&args[0]).ends_with("git") {
+        return git(&args[1..]);
+    }
     if Path::new(&args[0]).ends_with(LEDGER) {
         return ledger(&args[1..]);
     }
@@ -131,5 +230,9 @@ fn main() {
     fs::rename(&other, &libexec).unwrap();
     check("present", 0, b"", true);
     check("absent", 1, b"", true);
+    let installed = env::var_os("FROZEN_MEMBERSHIP_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-frozen-membership").into());
+    fs::copy(installed, &reader).unwrap();
+    private_reader(&root, &bin, &reader);
     println!("membership command cases passed");
 }

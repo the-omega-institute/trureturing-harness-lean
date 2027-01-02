@@ -1,5 +1,9 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+#[path = "../../shared/frozen_path.rs"]
+mod frozen_path;
+#[cfg(verus_keep_ghost)]
+mod membership_reader;
 mod observation;
 mod policy;
 mod slots;
@@ -8,7 +12,8 @@ mod supervisor;
 mod unique_json;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
-    use crate::policy::{batch_end, module_segment, preparer};
+    use crate::frozen_path::module_segment;
+    use crate::policy::{batch_end, preparer};
     use std::env;
     use std::fs;
     use std::io;
@@ -659,7 +664,7 @@ mod admission_tests {
         ] {
             for name in inputs {
                 assert_eq!(
-                    super::policy::module_segment(name.as_bytes()),
+                    super::frozen_path::module_segment(name.as_bytes()),
                     expected,
                     "{name}"
                 );

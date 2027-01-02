@@ -1,10 +1,10 @@
 name: Frozen Lean dependency refresh
 on:
   pull_request:
-    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', 'tools/shared/unique_json.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', 'compiler-cache/src/git_inventory.rs', 'tools/shared/unique_json.rs', 'tools/shared/frozen_membership.rs', 'tools/shared/frozen_path.rs', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', 'tools/shared/unique_json.rs', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/frozen-refresh.yml', 'tools/frozen-refresh/**', 'compiler-cache/src/git_inventory.rs', 'tools/shared/unique_json.rs', 'tools/shared/frozen_membership.rs', 'tools/shared/frozen_path.rs', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:
@@ -14,19 +14,16 @@ jobs:
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
-            reader_sha256: 15c50d1d912e043320673d14f589cce87e12239b2c9768067817a262f424b92c
           - runner: ubuntu-24.04-arm
             platform: linux-aarch64
-            reader_sha256: def49af4cd65d88674b566de19fc32c5a6335a91724adf0ff894089fff97c338
           - runner: macos-15
             platform: macos-aarch64
-            reader_sha256: cbcf056b177323b8b1b260b85c632acf18a8b2ed0be62db7b8d6994b6d53dd8b
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build the refresh driver
+      - name: Build the refresh driver and membership reader
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/refresh-target
         run: |
@@ -34,11 +31,10 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --component rustfmt
           cargo +1.95.0 fmt --manifest-path tools/frozen-refresh/Cargo.toml --check
           cargo +1.95.0 build --locked --release --manifest-path tools/frozen-refresh/Cargo.toml
-      - name: Package the driver with its pinned membership reader
+      - name: Package the driver and its read-only membership command
         shell: sh
         env:
           PLATFORM: ${{ matrix.platform }}
-          READER_SHA256: ${{ matrix.reader_sha256 }}
         run: |
           set -eu
           driver=trureturing-frozen-refresh
@@ -48,10 +44,7 @@ jobs:
           installed="$RUNNER_TEMP/installed"
           mkdir -p "$stage/libexec" "$installed"
           install -m 755 "$RUNNER_TEMP/refresh-target/release/$driver" "$stage/$driver"
-          curl --fail --location --retry 3 --output "$stage/$reader" \
-            "https://github.com/the-omega-institute/trureturing-harness-lean/releases/download/deposit-v0.1.0-alpha.40.pr.521/trureturing-lean-deposit-$PLATFORM"
-          printf '%s  %s\n' "$READER_SHA256" "$stage/$reader" | shasum -a 256 -c -
-          chmod 755 "$stage/$reader"
+          install -m 755 "$RUNNER_TEMP/refresh-target/release/trureturing-frozen-membership" "$stage/$reader"
           TZ=UTC touch -t 197001010000 "$stage/$driver" "$stage/$reader"
           # Normalize archive metadata with the runner's native tar.
           if [ "$RUNNER_OS" = macOS ]; then
@@ -76,7 +69,6 @@ jobs:
           state="Golden/Frozen/state/$module.json"
           mkdir -p Golden/Frozen/state/D5
           printf '{"statement_id":"sha256:%064d","declarations":[]}\n' 0 > "$state"
-          git add -- "$state"
           check_membership() {
             rc=0
             "$installed/$driver" membership "$1" >stdout 2>stderr || rc=$?
@@ -89,6 +81,18 @@ jobs:
               test ! -s stderr
             fi
           }
+          # A complete deposit writer would accept this publication command.
+          rc=0
+          "$installed/$reader" project-frozen </dev/null >stdout 2>stderr || rc=$?
+          test "$rc" -eq 2
+          test ! -s stdout
+          test -s stderr
+          printf '/Golden/\n' > .git/info/exclude
+          check_membership "$module" 1
+          export GIT_INDEX_FILE="$RUNNER_TEMP/selected index"
+          git add -f -- "$state"
+          cp "$GIT_INDEX_FILE" "$RUNNER_TEMP/original index"
+          export GIT_LITERAL_PATHSPECS=1
           check_membership "$module" 0
           check_membership D5/Absent.lean 1
           # Only genuine absence permits editing. Both failures must be reversible.
@@ -100,11 +104,15 @@ jobs:
           check_membership "$module" 2
           mv "$RUNNER_TEMP/withdrawn-reader" "$installed/$reader"
           check_membership "$module" 0
-      - name: Exercise the unpacked refresh driver
+          cmp "$GIT_INDEX_FILE" "$RUNNER_TEMP/original index"
+          git show ":$state" > "$RUNNER_TEMP/original record"
+          cmp "$state" "$RUNNER_TEMP/original record"
+      - name: Exercise the unpacked refresh driver and reader
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/refresh-target
           FROZEN_REFRESH_BINARY: ${{ runner.temp }}/installed/trureturing-frozen-refresh
-        run: cargo +1.95.0 test --locked --release --manifest-path tools/frozen-refresh/Cargo.toml --bin trureturing-frozen-refresh --test measurement --test membership --test refresh --test supervisor
+          FROZEN_MEMBERSHIP_BINARY: ${{ runner.temp }}/installed/libexec/trureturing-lean-deposit
+        run: cargo +1.95.0 test --locked --release --manifest-path tools/frozen-refresh/Cargo.toml --bins --test measurement --test membership --test refresh --test supervisor
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
         if: matrix.platform != 'linux-aarch64'
         with:

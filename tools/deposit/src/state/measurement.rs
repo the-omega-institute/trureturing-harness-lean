@@ -47,7 +47,7 @@ pub(super) use runtime::{run, Official, Report};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::super::reader::{Declaration, Measurement};
+    use crate::frozen_membership::record::{Declaration, Measurement};
     use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
     use serde::{Deserialize, Deserializer};
     use std::collections::{BTreeMap, BTreeSet};

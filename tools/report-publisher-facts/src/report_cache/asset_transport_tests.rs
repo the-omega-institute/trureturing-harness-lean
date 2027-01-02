@@ -67,6 +67,9 @@ impl Connector for FakeConnector {
             .unwrap()
             .pop_front()
             .expect("unexpected HTTP retry");
+        if let Some(expected) = &stream.expected {
+            assert_eq!(details.uri.path_and_query().unwrap().as_str(), expected);
+        }
         if details.uri.path() == "/progress"
             || details.uri.path() == "/repos/the-omega-institute/trureturing/actions/runs/71"
         {
@@ -79,6 +82,7 @@ impl Connector for FakeConnector {
 
 #[derive(Debug)]
 struct FakeTransport {
+    expected: Option<String>,
     buffers: LazyBuffers,
     reply: Option<String>,
     ending: Ending,
@@ -125,6 +129,7 @@ fn response(status: &str, prefix: &str, ending: Ending) -> FakeTransport {
         }
     };
     FakeTransport {
+        expected: None,
         buffers: LazyBuffers::new(32 * 1024, 4096),
         reply: Some(reply),
         ending,
@@ -179,6 +184,33 @@ fn response_agent(replies: impl IntoIterator<Item = FakeTransport>) -> Agent {
     let connector = FakeConnector {
         replies: Arc::new(Mutex::new(replies.into_iter().collect())),
     };
+    agent(connector)
+}
+
+pub(super) fn scripted(
+    replies: impl IntoIterator<Item = (String, &'static str, serde_json::Value)>,
+) -> (Reader, impl FnOnce()) {
+    let replies = replies
+        .into_iter()
+        .map(|(path, status, payload)| {
+            let mut stream = response(status, &payload.to_string(), Ending::Complete);
+            stream.expected = Some(format!("/repos/{REPORT_RELEASE_REPO}/{path}"));
+            stream
+        })
+        .collect();
+    let replies = Arc::new(Mutex::new(replies));
+    let http = Http::test_reader(agent(FakeConnector {
+        replies: Arc::clone(&replies),
+    }));
+    (Reader::test_physical(http), move || {
+        assert!(
+            replies.lock().unwrap().is_empty(),
+            "unconsumed compiler requests"
+        )
+    })
+}
+
+fn agent(connector: FakeConnector) -> Agent {
     Agent::with_parts(
         Agent::config_builder()
             .proxy(None)
@@ -373,7 +405,7 @@ fn physical_reads_count_api_calls_redirects_cached_payloads_and_delivered_bytes(
         response("200 OK", "[]", Ending::Complete),
         response(
             "200 OK",
-            r#"{"tag_name":"lean-modules-pinned","draft":false,"prerelease":false,"assets":[]}"#,
+            r#"{"id":7,"tag_name":"lean-modules-pinned","draft":false,"prerelease":false,"assets":[]}"#,
             Ending::Complete,
         ),
         response(SIGNED, "", Ending::Complete),

@@ -37,19 +37,53 @@ struct Request {
 
 // A completed miss belongs to the same request session as a completed download.
 // Neither the download directory nor its receipts come from the caller.
-struct Downloads {
+pub(super) struct Downloads {
     directory: tempfile::TempDir,
     entries: BTreeMap<String, Option<Value>>,
 }
 
 impl Downloads {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         Ok(Self {
             directory: tempfile::Builder::new()
                 .prefix("report-unit-read-")
                 .tempdir()?,
             entries: BTreeMap::new(),
         })
+    }
+
+    // The ordinary worker reuses this download session across all ancestor
+    // waves. A verified miss and a downloaded archive have the same lifetime.
+    pub(super) fn reports(
+        &mut self,
+        root: &Path,
+        lane: &Lane,
+        rows: &[(String, Value)],
+        names: &Names,
+        assigned: bool,
+        pending: &mut Option<crate::report_shard::InstallMask>,
+    ) -> Result<Names> {
+        if names.is_empty() || rows.is_empty() {
+            return Ok(Names::new());
+        }
+        let request = report_request(
+            lane,
+            rows.to_vec(),
+            names,
+            if assigned {
+                lane.scope.get("addresses").filter(|v| !v.is_null())
+            } else {
+                None
+            },
+        )?;
+        let mut installer = Installer::protected(root, &request.modules, true);
+        self.restore(
+            &request,
+            &mut |args, seconds| batch::final_read(args, seconds, pending),
+            &|key| env::var(key).unwrap_or_default(),
+            |file, unit, receipt, names| installer.install(file, unit, receipt, names),
+        )
+        .inspect_err(|_| installer.stop_reader())
     }
 
     fn restore(
@@ -175,21 +209,30 @@ fn assigned(lane: &Lane, names: &Names) -> Result<Option<Request>> {
             .ok_or("missing assigned Report unit")?;
         units.push((key.to_owned(), unit.clone()));
     }
+    Ok(Some(report_request(lane, units, names, Some(addresses))?))
+}
+
+fn report_request(
+    lane: &Lane,
+    units: Vec<(String, Value)>,
+    names: &Names,
+    addresses: Option<&Value>,
+) -> Result<Request> {
     let mut modules = BTreeMap::new();
     for name in names {
         let row = &lane.modules[name];
         let source = row[0].as_str().ok_or("missing assigned Report source")?;
         modules.insert(name.clone(), (source.to_owned(), row[2].clone()));
     }
-    Ok(Some(Request {
+    Ok(Request {
         units,
         modules,
         wanted: names.clone(),
-        addresses: Some(BTreeMap::deserialize(addresses)?),
+        addresses: addresses.map(BTreeMap::deserialize).transpose()?,
         fact_keys: None,
         trusted_report_cache: true,
         projection_receipts: false,
-    }))
+    })
 }
 
 pub(super) fn restore_assigned(root: &Path, lane: &Lane, names: &Names) -> Result<Names> {

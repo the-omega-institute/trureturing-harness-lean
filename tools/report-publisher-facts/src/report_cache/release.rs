@@ -126,6 +126,12 @@ const DEADLINE: &str = "Release operation deadline exhausted";
 #[derive(Default)]
 pub(super) struct CompilerTransport {
     redirects: std::sync::Mutex<std::collections::HashMap<u64, String>>,
+    counts: std::sync::Arc<Counts>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Default)]
+struct Counts {
     api_get: AtomicU64,
     asset_bytes_read: AtomicU64,
     asset_payload_get: AtomicU64,
@@ -135,10 +141,27 @@ pub(super) struct CompilerTransport {
 #[cfg(not(verus_keep_ghost))]
 impl CompilerTransport {
     pub(super) fn api_get(&self) {
-        self.api_get.fetch_add(1, Relaxed);
+        self.counts.api_get.fetch_add(1, Relaxed);
     }
 
+    // Each Remote keeps its own signed URLs. The worker emits a single
+    // transport summary after the last progress line, including on failure.
+    pub(super) fn sibling(&self) -> Self {
+        Self {
+            redirects: Default::default(),
+            counts: self.counts.clone(),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn summary(&self) -> Option<String> {
+        self.counts.summary()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Counts {
+    fn summary(&self) -> Option<String> {
         let fields: Vec<_> = [
             ("api_get", &self.api_get),
             ("asset_bytes_read", &self.asset_bytes_read),
@@ -156,7 +179,7 @@ impl CompilerTransport {
 }
 
 #[cfg(not(verus_keep_ghost))]
-impl Drop for CompilerTransport {
+impl Drop for Counts {
     fn drop(&mut self) {
         if let Some(line) = self.summary() {
             // Diagnostics cannot replace the result of the protected read.
@@ -411,9 +434,9 @@ impl Asset<'_> {
                 });
                 if let Some(compiler) = self.compiler {
                     if cdn {
-                        compiler.asset_payload_get.fetch_add(1, Relaxed);
+                        compiler.counts.asset_payload_get.fetch_add(1, Relaxed);
                     } else {
-                        compiler.asset_redirect_get.fetch_add(1, Relaxed);
+                        compiler.counts.asset_redirect_get.fetch_add(1, Relaxed);
                     }
                 }
                 let reply = send(Request {
@@ -616,7 +639,10 @@ impl Asset<'_> {
                 return Err(Failure::invalid("Release asset exceeded requested length"));
             }
             if let Some(compiler) = self.compiler {
-                compiler.asset_bytes_read.fetch_add(n as u64, Relaxed);
+                compiler
+                    .counts
+                    .asset_bytes_read
+                    .fetch_add(n as u64, Relaxed);
             }
             // A partial local write can advance the file without advancing
             // the digest or request cursor. Only the input is resumable.

@@ -2,7 +2,9 @@
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::run;
 #[cfg(not(verus_keep_ghost))]
-pub(super) use native::{Lane, Names, Recovery, Result};
+pub(super) use native::{
+    local_hashes, matches_layout, parent_answer, supervised, Lane, Names, Recovery, Result,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -60,6 +62,15 @@ mod native {
         original: Option<&RawValue>,
     ) -> Result<()> {
         remote.check_source(tag, source, false)?;
+        matches_layout(remote, tag, layout, original)
+    }
+
+    pub(in crate::report_cache) fn matches_layout(
+        remote: &mut impl OwnerStore,
+        tag: &str,
+        layout: &Value,
+        original: Option<&RawValue>,
+    ) -> Result<()> {
         let (_, rows) = remote.volume(tag, false)?.ok_or("missing Report Release")?;
         let asset = rows
             .get(REPORT_OWNERS_ASSET)
@@ -89,7 +100,7 @@ mod native {
         Ok(())
     }
 
-    fn local_hashes(root: &Path, name: &str) -> Result<Value> {
+    pub(in crate::report_cache) fn local_hashes(root: &Path, name: &str) -> Result<Value> {
         let mut dir = root.to_owned();
         for part in [".lake", "build", "lean-inspector", "modules"] {
             dir.push(part);
@@ -212,12 +223,12 @@ mod native {
             report_deadline,
             compiler_deadline,
         )?;
-        reuse_groups::publish(root, lane, &mut state, reports, report_deadline)?;
+        reuse_groups::publish(root, lane, &mut state, reports, report_deadline, None)?;
         let saved = reuse_units::save(root, lane, &state.restored)?;
         settle(root, temp, lane, &mut state, &saved)
     }
 
-    fn result(reply: &Value, recover: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    pub(in crate::report_cache) fn parent_answer(reply: &Value) -> Option<bool> {
         let action = reply["action"].as_str().unwrap_or_default();
         let field = if action == "handoff" {
             "status"
@@ -226,12 +237,16 @@ mod native {
         };
         let count = reply.as_object().map_or(0, serde_json::Map::len);
         let status = reply[field].as_str().unwrap_or_default();
-        match super::handoff(
+        super::handoff(
             count,
             action.as_bytes(),
             status.as_bytes(),
             reply.get(field) == Some(&Value::Null),
-        ) {
+        )
+    }
+
+    fn result(reply: &Value, recover: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        match parent_answer(reply) {
             Some(true) => Ok(true),
             Some(false) => match recover() {
                 Ok(done) => Ok(done),
@@ -281,7 +296,7 @@ mod native {
             lane,
             |tag, layout| durable(reports, &source, tag, layout, original),
         )?;
-        let bound = super::super::worker_parent_session::parent()?;
+        let bound = super::super::worker_parent::parent()?;
         if bound != (run, attempt) {
             return Err("changed Report worker parent".into());
         }
@@ -313,28 +328,49 @@ mod native {
     // The supervisor owns the scratch tree across the entire lane, including
     // uninterruptible network reads and the waits between cache attempts.
     // Its child must perform every authority and assignment check itself.
-    const PARENT: &str = "TRURETURING_REPORT_REUSE_PARENT";
-
-    fn supervise(command: &mut std::process::Command) -> Result<()> {
+    pub(in crate::report_cache) fn supervised<F: FnOnce() -> Result<()>>(
+        marker: &str,
+        verb: &str,
+        child: impl FnOnce() -> Result<()>,
+        on_cancel: impl FnOnce() -> Result<F>,
+    ) -> Result<()> {
+        if let Some(id) = env::var_os(marker) {
+            let parent = rustix::process::getppid().ok_or("missing Report supervisor")?;
+            if id != std::ffi::OsStr::new(&parent.as_raw_nonzero().get().to_string()) {
+                return Err("changed Report supervisor".into());
+            }
+            return child();
+        }
         let mask = crate::report_shard::InstallMask::block()?;
-        let scratch = tempfile::Builder::new().prefix("report-reuse-").tempdir()?;
+        let cleanup = on_cancel()?;
+        let scratch = tempfile::Builder::new()
+            .prefix(&format!("{verb}-"))
+            .tempdir()?;
+        let mut command = std::process::Command::new(env::current_exe()?);
         command
-            .env(PARENT, std::process::id().to_string())
+            .args(env::args_os().skip(1))
+            .env(marker, std::process::id().to_string())
             .env("TMPDIR", scratch.path().canonicalize()?);
-        crate::coordinator_io::supervised(&mask, command)?;
+        let result = crate::coordinator_io::supervised(&mask, &mut command, verb);
+        if mask.pending()?.is_some() {
+            cleanup()?;
+        }
         scratch.close()?;
+        result?;
         mask.check()?;
         Ok(())
     }
 
     pub(crate) fn run() -> Result<()> {
-        let Some(id) = env::var_os(PARENT) else {
-            return supervise(std::process::Command::new(env::current_exe()?).arg("report-reuse"));
-        };
-        let parent = rustix::process::getppid().ok_or("missing reuse supervisor")?;
-        if id != std::ffi::OsStr::new(&parent.as_raw_nonzero().get().to_string()) {
-            return Err("changed Report reuse supervisor".into());
-        }
+        supervised(
+            "TRURETURING_REPORT_REUSE_PARENT",
+            "report-reuse",
+            publish_result,
+            || Ok(|| Ok(())),
+        )
+    }
+
+    fn publish_result() -> Result<()> {
         let done = worker()?;
         let mut out = OpenOptions::new()
             .append(true)
@@ -549,7 +585,7 @@ fn identical(uploaded: bool, size: u64, bytes: u64, matches: bool) -> bool {
 // cannot distinguish a missing receipt from a receipt for a different lane.
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn matches_all(actual: Seq<&str>, expected: Seq<&str>) -> bool {
+    pub(super) open spec fn matches_all(actual: Seq<&str>, expected: Seq<&str>) -> bool {
         actual.len() == expected.len() &&
             forall|i:int| 0 <= i < actual.len() ==>
                 #[trigger] actual[i].spec_bytes() == expected[i].spec_bytes()
@@ -583,7 +619,7 @@ fn confirmed(actual: &[&str], expected: &[&str]) -> bool {
     r.0 == (matches_all(saved@,writes@) && matches_all(published@,owners@)),
     r.1 == (installed && !r.0),
 ))]
-fn settlement(
+pub(super) fn settlement(
     saved: &[&str],
     writes: &[&str],
     published: &[&str],

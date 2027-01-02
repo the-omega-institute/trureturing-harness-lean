@@ -50,6 +50,7 @@ mod native {
     };
     use serde_json::{json, Map, Value};
     use std::{
+        borrow::BorrowMut,
         collections::{BTreeMap, BTreeSet},
         sync::atomic::{AtomicUsize, Ordering},
         thread,
@@ -59,8 +60,8 @@ mod native {
     type Rows = BTreeMap<String, Value>;
     type Asset = (String, Value);
 
-    pub(crate) struct Physical {
-        reader: Reader,
+    pub(crate) struct Physical<R = Reader> {
+        reader: R,
         source: String,
         origins: Map<String, Value>,
     }
@@ -191,6 +192,23 @@ mod native {
                 origins: Map::new(),
             })
         }
+    }
+
+    impl<R: BorrowMut<Reader>> Physical<R> {
+        pub(in crate::report_cache) fn assigned(
+            reader: R,
+            source: &str,
+            origins: Map<String, Value>,
+        ) -> Result<Self> {
+            if !commit_id(source.as_bytes()) {
+                return Err("invalid compiler checkpoint source".into());
+            }
+            Ok(Self {
+                reader,
+                source: source.to_owned(),
+                origins,
+            })
+        }
 
         pub(crate) fn origins(&self) -> Value {
             Value::Object(self.origins.clone())
@@ -201,13 +219,13 @@ mod native {
             if plan["source"] != self.source || version != format!("lean-modules-{}", self.source) {
                 return Err("compiler checkpoint plan belongs to another source".into());
             }
-            self.reader.parts(version)
+            self.reader.borrow_mut().parts(version)
         }
 
-        fn scan(&mut self, plan: &Value) -> Result<Vec<Value>> {
+        pub(in crate::report_cache) fn scan(&mut self, plan: &Value) -> Result<Vec<Value>> {
             let mut candidates = Vec::new();
             for tag in self.tags(plan)? {
-                for row in self.reader.compiler_assets(&tag)? {
+                for row in self.reader.borrow_mut().compiler_assets(&tag)? {
                     if field(&row, "name")?.starts_with("compiler-shard-")
                         && field(&row, "state")? == "uploaded"
                     {
@@ -219,7 +237,7 @@ mod native {
                 plan,
                 &mut self.origins,
                 candidates,
-                self.reader.origin_reader(),
+                self.reader.borrow_mut().origin_reader(),
             )
         }
 
@@ -231,9 +249,9 @@ mod native {
             let wanted = split_files(ready)?;
             let mut result = Rows::new();
             for tag in self.tags(ready)? {
-                let rows = self.reader.compiler_assets(&tag)?;
+                let rows = self.reader.borrow_mut().compiler_assets(&tag)?;
                 select_splits(ready, &wanted, &mut result, &rows, |name, row| {
-                    self.reader.compiler_split(&tag, name, row)
+                    self.reader.borrow_mut().compiler_split(&tag, name, row)
                 })?;
             }
             Ok(result)
@@ -246,12 +264,12 @@ mod native {
             let mut result = Rows::new();
             // Partials are a second, fresh observation after split discovery.
             for tag in self.tags(&scoped)? {
-                for row in self.reader.compiler_assets(&tag)? {
+                for row in self.reader.borrow_mut().compiler_assets(&tag)? {
                     let name = field(&row, "name")?;
                     let Some((group, shard)) = expected.get(name) else {
                         continue;
                     };
-                    let Some(sha) = self.reader.compiler_partial(
+                    let Some(sha) = self.reader.borrow_mut().compiler_partial(
                         &tag,
                         name,
                         &row,

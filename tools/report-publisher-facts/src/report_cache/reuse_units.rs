@@ -32,7 +32,10 @@ pub(super) fn complete<K: Ord>(members: &[K], restored: &BTreeSet<K>) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use native::save;
+pub(super) use native::{save, save_with_parents};
+#[cfg(not(verus_keep_ghost))]
+type Restore<'a> =
+    dyn FnMut(bool, &super::reuse::Names) -> super::reuse::Result<super::reuse::Names> + 'a;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -49,6 +52,15 @@ mod native {
     use std::{collections::BTreeMap, env, path::Path, thread};
 
     fn prepare(root: &Path, lane: &Lane, restored: &Names) -> Result<Request> {
+        request(root, lane, &mut restored.clone(), None)
+    }
+
+    fn request(
+        root: &Path,
+        lane: &Lane,
+        restored: &mut Names,
+        parents: Option<&mut super::Restore<'_>>,
+    ) -> Result<Request> {
         let slots = lane.scope["unit_ids"]
             .as_object()
             .ok_or("missing Report unit assignment")?;
@@ -71,6 +83,18 @@ mod native {
                     );
                 }
             }
+            units.push((slot.clone(), unit.clone()));
+        }
+        let prepared_facts = match lane.plan.get("fact_graph") {
+            Some(graph) if !pending.is_empty() => {
+                facts::compose(root, &pending, graph, restored, parents)?
+            }
+            _ => Names::new(),
+        };
+        // An ancestor requested during composition may itself be a member
+        // of another assigned unit. Prepare its packing metadata afterwards.
+        for (_, unit) in &units {
+            let names = Vec::<String>::deserialize(&unit["members"])?;
             for name in names {
                 if !restored.contains(&name) || modules.contains_key(&name) {
                     continue;
@@ -89,12 +113,7 @@ mod native {
                     }),
                 );
             }
-            units.push((slot.clone(), unit.clone()));
         }
-        let prepared_facts = match lane.plan.get("fact_graph") {
-            Some(graph) if !pending.is_empty() => facts::prepare(root, &pending, graph, restored)?,
-            _ => Names::new(),
-        };
         Ok(Request {
             source: lane.source.clone(),
             units,
@@ -109,7 +128,19 @@ mod native {
         lane: &Lane,
         restored: &Names,
     ) -> Result<Names> {
-        let request = prepare(root, lane, restored)?;
+        write(root, prepare(root, lane, restored)?)
+    }
+
+    pub(in crate::report_cache) fn save_with_parents(
+        root: &Path,
+        lane: &Lane,
+        restored: &mut Names,
+        restore: &mut super::Restore<'_>,
+    ) -> Result<Names> {
+        write(root, request(root, lane, restored, Some(restore))?)
+    }
+
+    fn write(root: &Path, request: Request) -> Result<Names> {
         // Keep an interrupt pending until the writer drops its batch directory.
         let mut pack_signal = None;
         let mut upload_signal = None;

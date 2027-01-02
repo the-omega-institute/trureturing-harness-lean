@@ -535,10 +535,18 @@ mod native {
         }
 
         pub(crate) fn for_physical(deadline: Instant) -> Result<Self> {
-            let mut reader = Self::connect(deadline, false)?;
+            Self::physical(deadline, false, CompilerTransport::default())
+        }
+
+        pub(in crate::report_cache) fn physical(
+            deadline: Instant,
+            probe_codec: bool,
+            transport: CompilerTransport,
+        ) -> Result<Self> {
+            let mut reader = Self::connect(deadline, probe_codec)?;
             reader.require_owner_repository()?;
             reader.http.preserve_resets();
-            reader.compiler = Some(CompilerTransport::default());
+            reader.compiler = Some(transport);
             Ok(reader)
         }
 
@@ -1037,7 +1045,25 @@ mod native {
         // index space. Refresh even a regular tag on every pass.
         pub(crate) fn compiler_assets(&self, tag: &str) -> Result<Vec<Value>> {
             match self.api(&format!("releases/tags/{tag}")) {
-                Ok(page) => Ok(release_rows(page, tag, false)?.0),
+                Ok(page) => {
+                    // The source-pinned compiler catalog requires a Release
+                    // ID and indexes by asset name before filtering state.
+                    // A later duplicate replaces the first row in place.
+                    page.get("id").ok_or("missing compiler Release ID")?;
+                    let (rows, _) = release_rows(page, tag, false)?;
+                    let mut positions = std::collections::BTreeMap::new();
+                    let mut assets = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let name = row["name"].as_str().ok_or("invalid Release asset")?;
+                        super::super::unit_owners::record(
+                            &mut positions,
+                            &mut assets,
+                            name.to_owned(),
+                            row,
+                        );
+                    }
+                    Ok(assets)
+                }
                 Err(e) if e.status == Some(404) => Ok(Vec::new()),
                 Err(e) => Err(e.into()),
             }

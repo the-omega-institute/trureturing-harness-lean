@@ -173,7 +173,7 @@ impl Stream {
                         .iter()
                         .position(|b| *b == b'\n')
                         .map_or(src.len(), |i| i + 1);
-                    if !super::worker_baseline::line_fits(line.len(), n) {
+                    if !super::line_fits(line.len(), n) {
                         return Err(Error::BodyStalled);
                     }
                     line.extend_from_slice(&src[..n]);

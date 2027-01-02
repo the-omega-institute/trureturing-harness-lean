@@ -48,9 +48,11 @@ fn fact_name(name: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(in crate::report_cache) use native::fatal;
+pub(super) use native::compose;
 #[cfg(not(verus_keep_ghost))]
-pub(super) use native::prepare;
+pub(in crate::report_cache) use native::fatal;
+#[cfg(all(test, not(verus_keep_ghost)))]
+use native::prepare;
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -598,11 +600,22 @@ mod native {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::report_cache::reuse_units) fn prepare(
         root: &Path,
         pending: &Names,
         graph: &Value,
         restored: &Names,
+    ) -> Result<Names> {
+        compose(root, pending, graph, &mut restored.clone(), None)
+    }
+
+    pub(in crate::report_cache::reuse_units) fn compose(
+        root: &Path,
+        pending: &Names,
+        graph: &Value,
+        restored: &mut Names,
+        mut recover: Option<&mut super::super::Restore<'_>>,
     ) -> Result<Names> {
         let (keys, parents) = <(Keys, Graph)>::deserialize(graph)?;
         let store = Store {
@@ -614,9 +627,17 @@ mod native {
             pending,
             &store.parents,
             restored.clone(),
-            false,
-            false,
+            recover.is_some(),
+            recover.is_some(),
             |op, names| {
+                if matches!(op, "parents" | "raw") {
+                    let found = recover.as_mut().ok_or("unexpected parent Report request")?(
+                        op == "parents",
+                        names,
+                    )?;
+                    restored.extend(found.iter().cloned());
+                    return Ok(found);
+                }
                 let mut ready = Names::new();
                 for name in names {
                     let hit = match op {

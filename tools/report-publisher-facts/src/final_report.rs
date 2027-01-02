@@ -309,7 +309,7 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{interrupted, publish, restore_download, run};
+pub(crate) use native::{interrupted, prerequisite_error, publish, restore_download, run};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -1346,7 +1346,9 @@ mod native {
         Ok(data)
     }
 
-    fn prerequisite_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    pub(crate) fn prerequisite_error(
+        error: Box<dyn std::error::Error>,
+    ) -> Box<dyn std::error::Error> {
         use crate::compiler_install::runtime::ArtifactError;
         match error.downcast_ref::<ArtifactError>() {
             Some(ArtifactError::UnsafeLink(path)) => {

@@ -8,6 +8,8 @@ mod asset_policy;
 mod assignment;
 mod availability;
 mod bindings;
+#[path = "../../compiled-judge-runtime/src/byte_match.rs"]
+mod byte_match;
 mod cache;
 mod catalog;
 #[path = "../../../compiler-cache/src/catalog_rate.rs"]
@@ -26,6 +28,8 @@ mod child_group;
 mod compiler_install;
 #[path = "../../../compiler-cache/src/compiler_paths.rs"]
 mod compiler_paths;
+#[path = "../../compiled-judge-runtime/src/report_publish.rs"]
+mod report_publish;
 // The compiler also consumes these modules for its own submission and restore commands.
 #[allow(dead_code, unused_imports)]
 #[path = "../../../compiler-cache/src/compiler_receipts.rs"]
@@ -72,6 +76,7 @@ mod observation;
 mod observer_io;
 mod owner_layout;
 mod paired;
+mod publish_operand;
 #[allow(dead_code)]
 #[path = "../../../compiler-cache/src/receipt_selection.rs"]
 mod receipt_selection;
@@ -186,7 +191,9 @@ fn main() -> std::process::ExitCode {
         (b"report-restore-base", Entry::Run(final_report::run)),
         (b"report-coordinate", Entry::Run(coordinator::run)),
         (b"report-reuse", Entry::Run(report_cache::reuse::run)),
+        (b"report-publish", Entry::Run(report_cache::publish::run)),
         (b"report-final-operand", Entry::Run(final_operand::run)),
+        (b"report-publish-operand", Entry::Run(publish_operand::run)),
         (b"report-final-lane", Entry::Run(final_report::publish)),
         (b"report-save-units", Entry::Run(report_cache::save_units)),
         (b"report-publish-catalog", Entry::Run(report_cache::publish)),
@@ -216,15 +223,6 @@ fn main() -> std::process::ExitCode {
             b"report-wave-evidence",
             Entry::Run(report_cache::evidence::run),
         ),
-        (b"report-inherit", Entry::Run(report_cache::inherit::run)),
-        (
-            b"report-worker-baseline",
-            Entry::Run(report_cache::worker_baseline::run),
-        ),
-        (
-            b"report-worker-parent",
-            Entry::Run(report_cache::worker_parent_session::run),
-        ),
         (b"report-prepare-wave", Entry::Run(wave::run)),
         (b"report-select-units", Entry::Run(units::run)),
         (b"report-merge-catalog", Entry::Run(catalog::run)),
@@ -242,7 +240,14 @@ fn main() -> std::process::ExitCode {
     let usage = "Usage: trureturing-compiled-judge-runtime REPORT_COMMAND";
     let args: Vec<_> = env::args_os().skip(1).collect();
     let bytes: Vec<_> = args.iter().map(|s| s.as_bytes()).collect();
-    let Some(i) = selection::command(&bytes, &entries.map(|(name, _)| name)) else {
+    // All other publisher commands accept only their verb. The ordinary
+    // worker carries its original, fixed argument vector through both launchers.
+    let command = match bytes.as_slice() {
+        [b"report-publish", tail @ ..] if report_publish::work(tail) => &bytes[..1],
+        [b"report-publish", ..] => &bytes[..0],
+        other => other,
+    };
+    let Some(i) = selection::command(command, &entries.map(|(name, _)| name)) else {
         eprintln!("{usage}");
         return ExitCode::from(2);
     };
@@ -265,9 +270,6 @@ fn main() -> std::process::ExitCode {
         Entry::Run(run) => {
             if let Err(error) = run() {
                 eprintln!("{}: {error}", args[0].to_string_lossy());
-                if error.is::<report_cache::worker_baseline::Unavailable>() {
-                    return ExitCode::from(3);
-                }
                 return ExitCode::FAILURE;
             }
         }

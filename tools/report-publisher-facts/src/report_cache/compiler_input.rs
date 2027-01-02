@@ -56,7 +56,7 @@ pub(super) fn download(args: [String; 4]) -> io::Result<u8> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn fetch(
+pub(super) fn fetch(
     [id, digest, bytes, target]: [String; 4],
     now: impl Fn() -> Instant,
     mut run: impl FnMut(&[String], Instant) -> io::Result<Option<i32>>,

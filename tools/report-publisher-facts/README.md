@@ -52,6 +52,16 @@ Run `report-coordinate` from the [protected Report workflow](https://github.com/
 
 Drain previous workers before assigning slots. Publish the owner layout before observing compiler availability. For a coherent plan take the inventory snapshot, read inherited rows and current physical checkpoints, then poll the inventory. Bind checked receipts to the persisted split before projecting Report shards. Retain the original snapshot timestamps. A failed read can reenter discovery only with the reader's retry signal. Only the batch publisher reconciles dispatch attempts. A published compiler stops admission while confirmed workers finish. Roll back the protected action and publisher profile together.
 
+## Ordinary worker after source setup
+
+Run `report-verify-worker` before selecting the launch protocol. For `INPUT_OPERATION=publish`, ask the protected publisher for `report-publish-operand` and require one complete line. A `native` reply selects the source worker’s `report-worker publish` entry. A `script` reply selects `report-worker run SCRIPT` with the protected compatibility script. An error at either step ends the attempt. Never start a second writer. A historical workflow owner retains its original Action, script and publisher as a unit.
+
+Both entries pass `work --plan REPORT --compiler-plan COMPILER --lane N --parent-run RUN --parent-attempt ATTEMPT` to `report-publish`. The two inputs are `report-plan.json` and `module-plan.json` under `RUNNER_TEMP/report-progress`. Keep the inherited installation guard open. The protected publication, cache and worker-owner bindings must all identify this publisher. The publisher checks the worker stage and package again inside the supervised process.
+
+Observe the parent before checkout and again after checking the durable owner layout. Recheck any failed terminal attempt after inventory. Local reuse requires the assigned key and the current hashes of all three files. Reconfirm writes independently. Restore assigned units before published owners and previous reports. Only build ready reports in bounded batches, using the same checkout snapshot throughout the attempt. Compiler archives have a deterministic order within each family. An invalid archive stops installation and leaves previously verified members available for recovery.
+
+A valid handoff or exact confirmation of the original sets of units and owners completes the assignment. A wrong asset name cannot confirm a write. Overflow Releases require a matching source tag. Retry an interrupted assignment from the protected plans and durable receipts. Keep the earlier pair of pins and its matching host revision together for rollback.
+
 ## Final worker and base Releases
 
 For `INPUT_OPERATION=finalize-lane`, invoke `report-final-operand` on the protected publisher with `TRURETURING_REPORT_WORKER_RUNTIME` set to the absolute path from the source profile. The command reads the installation beside that executable. The profile pins the archive checksum. The selector checks the installed programs against the recorded hashes. The original single launcher uses [the three issued binaries](https://github.com/the-omega-institute/trureturing-harness-lean/releases/tag/compiled-judge-runtime-v0.1.0-beta.3.pr.226.report-worker.1).

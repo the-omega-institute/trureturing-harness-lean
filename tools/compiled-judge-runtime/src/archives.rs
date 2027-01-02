@@ -986,7 +986,7 @@ mod native {
         )
     }
 
-    fn wave(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn wave(request: Value) -> Result<Value, Box<dyn Error>> {
         type Lane = (Vec<String>, Vec<String>);
         let (canonical, mut available, lanes): (bool, BTreeSet<String>, Vec<Lane>) =
             serde_json::from_value(request)?;

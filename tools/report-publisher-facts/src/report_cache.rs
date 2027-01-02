@@ -33,7 +33,6 @@ mod evidence_history;
 pub(crate) mod final_group;
 pub(crate) mod final_outputs;
 pub(crate) mod final_repair;
-pub(crate) mod inherit;
 mod inheritance;
 mod inherited_read;
 mod inventory;
@@ -46,11 +45,15 @@ pub(crate) mod owner_release;
 #[cfg(any(test, verus_keep_ghost))]
 pub(crate) mod owner_release_tests;
 pub(crate) mod physical;
+pub(crate) mod publish;
+mod publish_compilers;
+mod publish_inspector;
+mod publish_inventory;
+mod publish_progress;
+mod publish_ready;
 mod warm;
 pub(crate) mod warm_session;
-pub(crate) mod worker_baseline;
 mod worker_parent;
-pub(crate) mod worker_parent_session;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use inventory::run as inventory;
 mod read;
@@ -333,3 +336,11 @@ mod tests {
 pub(super) use request::run;
 #[cfg(not(verus_keep_ghost))]
 use request::Progress;
+
+// Limit HTTP chunk headers before extending the response buffer.
+#[cfg_attr(verus_keep_ghost, verus_spec(fits => ensures
+    fits == (used as int + incoming as int <= 65_536),
+))]
+fn line_fits(used: usize, incoming: usize) -> bool {
+    used <= 65_536 && incoming <= 65_536 - used
+}

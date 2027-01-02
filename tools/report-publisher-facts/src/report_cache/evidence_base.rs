@@ -172,24 +172,6 @@ fn selected_owner<K>(row: Target<K>, current: &[u8]) -> Result<Option<K>, Invali
     }
 }
 
-struct WorkerPlan {
-    compiler: bool,
-    seed: bool,
-}
-
-// Both workers use the same history. Only seed projects target rows, and
-// the namespace for subsequent reads follows the selected publication.
-#[cfg_attr(verus_keep_ghost, verus_spec(plan => ensures
-    plan.compiler == !separate,
-    plan.seed == (mode@ == "seed".spec_bytes()),
-))]
-fn worker_plan(mode: &[u8], separate: bool) -> WorkerPlan {
-    WorkerPlan {
-        compiler: !separate,
-        seed: equal_bytes(mode, "seed".as_bytes()),
-    }
-}
-
 // Append a matching member to its physical group. The first match fixes the
 // group's position. A miss reserves neither a group nor a member.
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -492,8 +474,8 @@ pub(crate) use native::{baseline, worker_baseline};
 mod native {
     use super::{
         compiler_origin, confirmed_evidence, ordered_groups, pair_independent, paired_publications,
-        paired_shard, paired_target, project_seed, select_publication, selected_owner, worker_plan,
-        BTreeMap, CompilerOrigin, Evidence, Identity, InvalidTarget, Target,
+        paired_shard, paired_target, project_seed, select_publication, selected_owner, BTreeMap,
+        CompilerOrigin, Evidence, Identity, InvalidTarget, Target,
     };
     use crate::inputs::member_digest;
     use crate::report_cache::evidence::{Header, History, Result};
@@ -679,18 +661,15 @@ mod native {
     }
 
     /// Return the original worker baseline and any requested seed groups.
-    /// The command validates the mode and keys before calling this function.
     pub(crate) fn worker_baseline(
         remote: &mut impl History,
-        mode: &str,
         mathlib: &str,
         keys: &[(String, String)],
     ) -> Result<Value> {
         let Some((index, separate)) = published_report_index(remote, mathlib)? else {
             return Ok(json!({}));
         };
-        let plan = worker_plan(mode.as_bytes(), separate);
-        let groups = if plan.seed {
+        let groups = {
             let targets = published_targets(&index)?;
             let (order, groups) = project_seed(keys, |name| seed_target(targets, name))
                 .map_err(InvalidTarget::message)?;
@@ -699,12 +678,10 @@ mod native {
                 return Ok(json!({}));
             };
             rows
-        } else {
-            Vec::new()
         };
         Ok(Value::Object(Map::from_iter([
             ("index".into(), index),
-            ("compiler".into(), Value::Bool(plan.compiler)),
+            ("compiler".into(), Value::Bool(!separate)),
             ("groups".into(), Value::Array(groups)),
         ])))
     }
@@ -909,64 +886,53 @@ mod native {
 
         #[test]
         fn worker_uses_the_original_paired_report_index() -> Result<()> {
-            for (mode, keys, groups) in [
-                ("paired", vec![], json!([])),
-                (
-                    "seed",
-                    vec![("B".into(), "b".into()), ("A".into(), "a".into())],
-                    json!([["G", ["B", "A"]]]),
-                ),
-            ] {
-                let (mut remote, _) = separate()?;
-                let report = remote.report.clone().unwrap();
-                assert_eq!(
-                    worker_baseline(&mut remote, mode, "math", &keys)?,
-                    json!({"index": report, "compiler": false, "groups": groups})
-                );
-                assert_eq!(remote.calls, ["latest:false", "published:compiler"]);
-            }
+            let keys = vec![("B".into(), "b".into()), ("A".into(), "a".into())];
+            let groups = json!([["G", ["B", "A"]]]);
+            let (mut remote, _) = separate()?;
+            let report = remote.report.clone().unwrap();
+            assert_eq!(
+                worker_baseline(&mut remote, "math", &keys)?,
+                json!({"index": report, "compiler": false, "groups": groups})
+            );
+            assert_eq!(remote.calls, ["latest:false", "published:compiler"]);
             Ok(())
         }
 
         #[test]
         fn worker_does_not_bypass_an_incompatible_or_unpaired_report() -> Result<()> {
-            for (mode, keys) in [("paired", vec![]), ("seed", vec![("A".into(), "a".into())])] {
-                let mut remote = ReadHistory {
-                    fail_report_read: true,
-                    compiler: Some(json!({"mathlib":"math"})),
-                    ..Default::default()
-                };
-                let failure = worker_baseline(&mut remote, mode, "math", &keys).unwrap_err();
-                assert_eq!(failure.to_string(), "independent index unavailable");
-                assert_eq!(remote.calls, ["latest:false"]);
+            let keys = vec![("A".into(), "a".into())];
+            let mut remote = ReadHistory {
+                fail_report_read: true,
+                compiler: Some(json!({"mathlib":"math"})),
+                ..Default::default()
+            };
+            let failure = worker_baseline(&mut remote, "math", &keys).unwrap_err();
+            assert_eq!(failure.to_string(), "independent index unavailable");
+            assert_eq!(remote.calls, ["latest:false"]);
 
-                let (mut remote, _) = separate()?;
-                remote.compiler = Some(json!({"mathlib":"other", "targets":{}}));
-                assert_eq!(
-                    worker_baseline(&mut remote, mode, "other", &keys)?,
-                    json!({})
-                );
-                assert_eq!(remote.calls, ["latest:false"]);
+            let (mut remote, _) = separate()?;
+            remote.compiler = Some(json!({"mathlib":"other", "targets":{}}));
+            assert_eq!(worker_baseline(&mut remote, "other", &keys)?, json!({}));
+            assert_eq!(remote.calls, ["latest:false"]);
 
-                let (mut remote, _) = separate()?;
-                remote.publications.clear();
-                let error = worker_baseline(&mut remote, mode, "math", &keys).unwrap_err();
-                assert_eq!(
-                    error.to_string(),
-                    "published report lacks its paired compiler index"
-                );
-                assert_eq!(remote.calls, ["latest:false", "published:compiler"]);
+            let (mut remote, _) = separate()?;
+            remote.publications.clear();
+            let error = worker_baseline(&mut remote, "math", &keys).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "published report lacks its paired compiler index"
+            );
+            assert_eq!(remote.calls, ["latest:false", "published:compiler"]);
 
-                let (mut remote, _) = separate()?;
-                remote.compiler = Some(json!({"mathlib":"math"}));
-                remote.publications.get_mut("compiler").unwrap()["source"] = json!("wrong");
-                let failure = worker_baseline(&mut remote, mode, "math", &keys).unwrap_err();
-                assert_eq!(
-                    failure.to_string(),
-                    "report publication differs from compiler release"
-                );
-                assert_eq!(remote.calls, ["latest:false", "published:compiler"]);
-            }
+            let (mut remote, _) = separate()?;
+            remote.compiler = Some(json!({"mathlib":"math"}));
+            remote.publications.get_mut("compiler").unwrap()["source"] = json!("wrong");
+            let failure = worker_baseline(&mut remote, "math", &keys).unwrap_err();
+            assert_eq!(
+                failure.to_string(),
+                "report publication differs from compiler release"
+            );
+            assert_eq!(remote.calls, ["latest:false", "published:compiler"]);
             Ok(())
         }
 
@@ -1001,7 +967,7 @@ mod native {
                 ("A".into(), "a".into()),
             ];
             assert_eq!(
-                worker_baseline(&mut remote, "seed", "math", &keys)?,
+                worker_baseline(&mut remote, "math", &keys)?,
                 json!({"index":combined,"compiler":true,"groups":[["H",["C"]],["G",["B","A"]]]})
             );
             assert_eq!(
@@ -1023,7 +989,7 @@ mod native {
                     compiler: Some(index),
                     ..Default::default()
                 };
-                let reply = worker_baseline(&mut remote, "paired", "math", &[])?;
+                let reply = worker_baseline(&mut remote, "math", &[])?;
                 if selected {
                     assert_eq!(reply, json!({"index":combined,"compiler":true,"groups":[]}));
                     assert_eq!(remote.calls, ["latest:false", "latest:true"]);
@@ -1047,15 +1013,12 @@ mod native {
                 Some(json!({"mathlib":"other"})),
             ] {
                 remote.compiler = index;
-                assert_eq!(
-                    worker_baseline(&mut remote, "paired", "math", &[])?,
-                    json!({})
-                );
+                assert_eq!(worker_baseline(&mut remote, "math", &[])?, json!({}));
                 assert_eq!(remote.calls, ["latest:false", "latest:true"]);
                 remote.calls.clear();
             }
             remote.compiler = Some(json!({"combined_report_version":7}));
-            assert!(worker_baseline(&mut remote, "paired", "math", &[]).is_err());
+            assert!(worker_baseline(&mut remote, "math", &[]).is_err());
             assert_eq!(remote.calls, ["latest:false", "latest:true"]);
             Ok(())
         }
@@ -1095,8 +1058,7 @@ mod native {
                     compiler: Some(json!({"mathlib":"math","targets":{"A":row}})),
                     ..Default::default()
                 };
-                let reply =
-                    worker_baseline(&mut remote, "seed", "math", &[("A".into(), "a".into())]);
+                let reply = worker_baseline(&mut remote, "math", &[("A".into(), "a".into())]);
                 match diagnostic {
                     Some(message) => assert_eq!(reply.unwrap_err().to_string(), message),
                     None => assert_eq!(reply?, json!({})),

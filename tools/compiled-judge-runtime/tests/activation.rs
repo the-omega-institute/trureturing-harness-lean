@@ -3200,11 +3200,17 @@ mod controls {
         if env::var_os("WAIT_FOR_CANCEL").is_some() {
             return wait_for_cancellation();
         }
-        if name == RUNTIME && env::var_os("FINAL_PUBLISHER").is_some() {
+        if name == RUNTIME && env::var_os("NATIVE_PUBLISHER").is_some() {
             use std::os::unix::fs::MetadataExt;
-            assert_eq!(args, ["report-final-lane"]);
+            let ordinary = env::var("INPUT_OPERATION").unwrap() == "publish";
+            if ordinary {
+                assert_eq!(args[0], "report-publish");
+                assert_eq!(&args[1..], WORK);
+            } else {
+                assert_eq!(args, ["report-final-lane"]);
+                env_assert("MODULE_LANE", FINAL[4]);
+            }
             assert_eq!(env::current_dir().unwrap(), host());
-            env_assert("MODULE_LANE", FINAL[4]);
             assert!(env::var_os("TRURETURING_REPORT_WORKER_PYTHON").is_none());
             let stage = PathBuf::from(env::var_os("TRURETURING_REPORT_WORKER_STAGE").unwrap());
             let runtime = PathBuf::from(env::var_os("FAKE_PACKAGE").unwrap()).join(RUNTIME);
@@ -3225,7 +3231,9 @@ mod controls {
             assert_eq!(inherited.metadata().unwrap().ino(), meta.ino());
             inherited.try_lock_shared().unwrap();
             assert!(lock.try_lock().is_err());
-            assert_eq!(io::read_to_string(io::stdin()).unwrap(), "opened plan");
+            if !ordinary {
+                assert_eq!(io::read_to_string(io::stdin()).unwrap(), "opened plan");
+            }
             fs::write(
                 host().join("private-stage"),
                 stage.as_os_str().as_encoded_bytes(),
@@ -3600,6 +3608,73 @@ mod controls {
 
     const UNBOUND: &str = "expected a bound Report publisher command";
 
+    fn ordinary_publisher() {
+        let f = Fixture::worker();
+        let publisher = f.bin.join(RUNTIME);
+        fs::copy(env::current_exe().unwrap(), &publisher).unwrap();
+        fs::remove_file(f.bin.join("python3")).unwrap();
+        let probe = Command::new(f.package.join(RUNTIME))
+            .env_clear()
+            .arg("--report-publish-protocol")
+            .output()
+            .unwrap();
+        assert!(probe.status.success() && probe.stderr.is_empty());
+        assert_eq!(probe.stdout, b"report-publish-v1\n");
+        let native = |tail: &[&str]| {
+            let mut cmd = f.runtime();
+            cmd.env("REPORT_CHILD", "1")
+                .env("NATIVE_PUBLISHER", "1")
+                .env("FULL_BUILD", "1")
+                .env("INPUT_OPERATION", "publish")
+                .env("TRURETURING_REPORT_TARGETS", f.bin.join("targets"))
+                .env("TRURETURING_REPORT_PUBLICATION", &publisher)
+                .env("TRURETURING_REPORT_WORKER_OWNER", &publisher)
+                .env("TRURETURING_REPORT_CACHE", &publisher)
+                .args(["report-worker", "publish"])
+                .args(tail);
+            cmd
+        };
+        for key in [
+            "TRURETURING_REPORT_PUBLICATION",
+            "TRURETURING_REPORT_CACHE",
+            "TRURETURING_REPORT_WORKER_OWNER",
+        ] {
+            let missing = "missing bound ordinary Report publisher";
+            f.refuse(native(WORK).env_remove(key), missing);
+            f.refuse(native(WORK).env(key, f.bin.join("targets")), missing);
+        }
+        for key in [
+            "TRURETURING_REPORT_TARGETS",
+            "FULL_BUILD",
+            "INPUT_OPERATION",
+        ] {
+            f.refuse(native(WORK).env_remove(key), UNBOUND);
+        }
+        f.refuse(
+            native(WORK).env("INPUT_OPERATION", "finalize-lane"),
+            UNBOUND,
+        );
+        f.refuse(
+            native(FINAL).env("INPUT_OPERATION", "finalize-lane"),
+            UNBOUND,
+        );
+        f.refuse(&mut native(&WORK[1..]), UNBOUND);
+        for i in [0, 1, 3, 5, 7, 9] {
+            let mut changed = WORK.to_vec();
+            changed[i] = "--unknown";
+            f.refuse(&mut native(&changed), UNBOUND);
+        }
+        cancel_report(&f, native(WORK), true, libc::SIGINT);
+        cancel_report(&f, native(WORK), false, libc::SIGTERM);
+        Fixture::assert_run(native(WORK).output().unwrap(), 37, "");
+        let stage = fs::read_to_string(f.host.join("private-stage")).unwrap();
+        assert!(!Path::new(&stage).exists());
+        File::open(f.host.join(CACHE).join("install.lock"))
+            .unwrap()
+            .try_lock()
+            .unwrap();
+    }
+
     fn native_report_lanes() {
         {
             let f = Fixture::worker();
@@ -3612,7 +3687,7 @@ mod controls {
             let native = |tail: &[&str]| {
                 let mut cmd = f.runtime();
                 cmd.env("REPORT_CHILD", "1")
-                    .env("FINAL_PUBLISHER", "1")
+                    .env("NATIVE_PUBLISHER", "1")
                     .env("FULL_BUILD", "1")
                     .env("INPUT_OPERATION", "finalize-lane")
                     .env("TRURETURING_REPORT_TARGETS", f.bin.join("targets"))
@@ -6943,6 +7018,7 @@ assert worker.returncode == 0
             ci_dependencies,
             report_lake,
             native_report_lanes,
+            ordinary_publisher,
             report_run_snapshot,
             report_host_argument,
             report_refusals,

@@ -71,7 +71,7 @@ mod native {
 
     // Stream the worker's diagnostics directly. It can own a Git or Lake
     // group, so it must get the same cleanup interval as a reader.
-    pub(crate) fn supervised(mask: &InterruptMask, cmd: &mut Command) -> Result<()> {
+    pub(crate) fn supervised(mask: &InterruptMask, cmd: &mut Command, verb: &str) -> Result<()> {
         mask.check()?;
         mask.restore_in_child(cmd);
         let child = cmd.stdin(Stdio::null()).process_group(0).spawn()?;
@@ -79,7 +79,7 @@ mod native {
             child: Some(child),
             until: None,
         };
-        pipe.finish(mask, "report-reuse")?;
+        pipe.finish(mask, verb)?;
         mask.check()?;
         Ok(())
     }

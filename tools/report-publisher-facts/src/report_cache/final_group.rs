@@ -358,7 +358,7 @@ mod native {
     }
 
     impl Worker {
-        fn inherited(root: &Path) -> Result<File> {
+        pub(in crate::report_cache) fn inherited(root: &Path) -> Result<File> {
             use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
             let raw = env::var("TRURETURING_REPORT_INSTALL_FD")?.parse::<i32>()?;
             if raw < 3 {

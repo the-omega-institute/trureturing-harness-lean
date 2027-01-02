@@ -72,7 +72,7 @@ fn skip_truncation(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use native::{fatal, recover};
+pub(super) use native::{fatal, recover, Sources};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -97,11 +97,11 @@ mod native {
 
     // Each reader keeps its original deadline, including when a missing
     // independent publication redirects the lookup to a compiler release.
-    struct Sources<'a, R> {
-        reports: &'a mut R,
-        compiler: &'a mut R,
-        report_deadline: Instant,
-        compiler_deadline: Instant,
+    pub(in crate::report_cache) struct Sources<'a, R> {
+        pub reports: &'a mut R,
+        pub compiler: &'a mut R,
+        pub report_deadline: Instant,
+        pub compiler_deadline: Instant,
     }
 
     impl<R> Sources<'_, R> {
@@ -267,7 +267,7 @@ mod native {
                 return Ok(());
             }
             let keys = keys.into_iter().collect::<Vec<_>>();
-            let read = worker_baseline(self, "seed", mathlib, &keys);
+            let read = worker_baseline(self, mathlib, &keys);
             let Some(mut previous) = optional(read, "previous index", RecoveryRead::PreviousIndex)?
             else {
                 return Ok(());
@@ -354,29 +354,102 @@ mod native {
             report_deadline,
             compiler_deadline,
         };
+        installed(root, lane, |install| {
+            sources.recover_shards(lane, &assigned, confirmed, install)
+        })
+    }
+
+    impl Sources<'_, Reader> {
+        // Ordinary publication first verifies complete owners, then recovers
+        // prior-generation reports before overlapping current source shards.
+        pub(in crate::report_cache) fn ordinary(
+            &mut self,
+            root: &Path,
+            lane: &Lane,
+            owned: &Names,
+            seeded: Names,
+            progress: &super::super::publish_progress::Progress,
+        ) -> Result<Recovery> {
+            installed(root, lane, |install| {
+                let mut result = Recovery::default();
+                self.current(
+                    lane,
+                    selected(lane, owned, &seeded, true)?,
+                    true,
+                    install,
+                    &mut result,
+                )?;
+                progress.recover(result.restored.len())?;
+                result.confirmed = result.restored.clone();
+                result.restored.extend(seeded);
+                let mathlib = lane.plan["mathlib"]
+                    .as_str()
+                    .ok_or("missing Report Mathlib")?;
+                let previous = keys(lane, "previous", owned, &result.restored)?;
+                self.previous(mathlib, previous, install, &mut result)?;
+                self.current(
+                    lane,
+                    selected(lane, owned, &result.restored, false)?,
+                    false,
+                    install,
+                    &mut result,
+                )?;
+                Ok(result)
+            })
+        }
+
+        pub(in crate::report_cache) fn parents(
+            &mut self,
+            root: &Path,
+            lane: &Lane,
+            missing: &Names,
+        ) -> Result<Names> {
+            let mathlib = lane.plan["mathlib"]
+                .as_str()
+                .ok_or("missing Report Mathlib")?;
+            let keys = missing
+                .iter()
+                .map(|n| {
+                    Ok((
+                        n.clone(),
+                        lane.targets[n]["key"]
+                            .as_str()
+                            .ok_or("missing parent key")?
+                            .to_owned(),
+                    ))
+                })
+                .collect::<Result<_>>()?;
+            let mut result = Recovery::default();
+            installed(root, lane, |install| {
+                self.previous(mathlib, keys, install, &mut result)
+            })?;
+            Ok(result.restored)
+        }
+    }
+
+    fn installed<T>(
+        root: &Path,
+        lane: &Lane,
+        restore: impl FnOnce(&mut Install<'_, Reader>) -> Result<T>,
+    ) -> Result<T> {
         let mut reader = None;
-        let result = sources.recover_shards(
-            lane,
-            &assigned,
-            confirmed,
-            &mut |remote, row, names, combined| {
-                let mut modules = BTreeMap::new();
-                for name in names {
-                    let binding = &lane.modules[name];
-                    let key = lane.targets[name]["key"]
-                        .as_str()
-                        .ok_or("missing assigned Report key")?;
-                    let source = binding[0]
-                        .as_str()
-                        .ok_or("missing assigned Report source")?;
-                    modules.insert(
-                        name.clone(),
-                        (key.to_owned(), source.to_owned(), binding[2].clone()),
-                    );
-                }
-                final_report::restore_download(root, remote, row, modules, combined, &mut reader)
-            },
-        );
+        let result = restore(&mut |remote, row, names, combined| {
+            let mut modules = BTreeMap::new();
+            for name in names {
+                let binding = &lane.modules[name];
+                let key = lane.targets[name]["key"]
+                    .as_str()
+                    .ok_or("missing assigned Report key")?;
+                let source = binding[0]
+                    .as_str()
+                    .ok_or("missing assigned Report source")?;
+                modules.insert(
+                    name.clone(),
+                    (key.to_owned(), source.to_owned(), binding[2].clone()),
+                );
+            }
+            final_report::restore_download(root, remote, row, modules, combined, &mut reader)
+        });
         if result.is_err() {
             if let Some(mut stream) = reader {
                 stream.stop();

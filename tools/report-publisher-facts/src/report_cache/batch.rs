@@ -40,7 +40,7 @@ pub(super) fn start(args: &[String]) -> io::Result<Managed> {
     start_with_mask(args, None)
 }
 
-fn start_with_mask(args: &[String], mask: Option<&InstallMask>) -> io::Result<Managed> {
+pub(super) fn start_with_mask(args: &[String], mask: Option<&InstallMask>) -> io::Result<Managed> {
     let mut input = tempfile::tempfile()?;
     serde_json::to_writer(&mut input, args).map_err(io::Error::other)?;
     input.rewind()?;

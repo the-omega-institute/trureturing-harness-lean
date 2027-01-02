@@ -10,6 +10,7 @@ mod lake_inputs;
 mod maintenance;
 mod reader_git;
 mod report_inputs;
+mod report_publish;
 mod workspace;
 
 #[cfg(verus_keep_ghost)]
@@ -85,10 +86,12 @@ fn facet_stage(full: bool, own_git: bool, own_python: bool) -> bool {
 }
 
 // The protected publisher supplies the target reader for these two commands.
-// The native publisher consumes only the five original final-lane operands.
+// A native ordinary invocation has no script operand. Do not overload "run":
+// an older worker would give the executable to Python as a script.
 #[cfg_attr(verus_keep_ghost, verus_spec(native => ensures
     native == (paired && full && targets
-        && ((script@ == "report_progress.py".spec_bytes() && operation@ == "publish".spec_bytes() && args.len() == 11
+        && (((script@ == "report_progress.py".spec_bytes() || script.len() == 0)
+            && operation@ == "publish".spec_bytes() && args.len() == 11
             && args@[0]@ == "work".spec_bytes() && args@[1]@ == "--plan".spec_bytes()
             && args@[3]@ == "--compiler-plan".spec_bytes() && args@[5]@ == "--lane".spec_bytes()
             && args@[7]@ == "--parent-run".spec_bytes() && args@[9]@ == "--parent-attempt".spec_bytes())
@@ -111,15 +114,9 @@ fn native_lane(
         return false;
     }
     let python = same_bytes(script, "report_progress.py".as_bytes());
-    (python
-        && args.len() == 11
+    ((python || script.is_empty())
         && same_bytes(operation, "publish".as_bytes())
-        && same_bytes(args[0], "work".as_bytes())
-        && same_bytes(args[1], "--plan".as_bytes())
-        && same_bytes(args[3], "--compiler-plan".as_bytes())
-        && same_bytes(args[5], "--lane".as_bytes())
-        && same_bytes(args[7], "--parent-run".as_bytes())
-        && same_bytes(args[9], "--parent-attempt".as_bytes()))
+        && report_publish::work(args))
         || ((python || same_bytes(script, "trureturing-compiled-judge-runtime".as_bytes()))
             && args.len() == 5
             && same_bytes(operation, "finalize-lane".as_bytes())
@@ -685,10 +682,30 @@ mod native {
         root: &Path,
         exe: &Path,
         package: &Path,
-        script: &OsStr,
+        operand: Option<&OsStr>,
         tail: &[OsString],
     ) -> Result<u8> {
-        let script = Path::new(script).canonicalize()?;
+        let ordinary = operand.is_none();
+        let script = match operand {
+            Some(name) => Path::new(name).canonicalize()?,
+            None => {
+                let bound = env::var_os("TRURETURING_REPORT_PUBLICATION")
+                    .filter(|path| {
+                        Some(path) == env::var_os("TRURETURING_REPORT_CACHE").as_ref()
+                            && Some(path) == env::var_os("TRURETURING_REPORT_WORKER_OWNER").as_ref()
+                    })
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute() && is_executable(path))
+                    .ok_or("missing bound ordinary Report publisher")?;
+                let program = bound.canonicalize()?;
+                if program == exe
+                    || program.file_name() != Some(OsStr::new("trureturing-compiled-judge-runtime"))
+                {
+                    return Err("unbound ordinary Report publisher".into());
+                }
+                program
+            }
+        };
         require_file(&script)?;
         let dll = managed_reader(package)?;
         // Restore pending signals only after the private stage and guard drop.
@@ -708,7 +725,11 @@ mod native {
             paired,
             full,
             targets,
-            script.file_name().unwrap_or_default().as_bytes(),
+            if ordinary {
+                b""
+            } else {
+                script.file_name().unwrap_or_default().as_bytes()
+            },
             operation.as_bytes(),
             &words,
         ) {
@@ -719,20 +740,25 @@ mod native {
             .is_some_and(|n| n == "trureturing-compiled-judge-runtime")
         {
             use std::os::fd::AsRawFd;
-            let publisher = env::var_os("TRURETURING_REPORT_PUBLICATION")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute() && is_executable(p))
-                .ok_or("missing pinned final Report publisher")?;
-            if publisher.canonicalize()? != script || script == exe {
-                return Err("unbound final Report publisher".into());
-            }
-            let plan = Path::new(&tail[2]);
-            require_file(plan)?;
             let mut child = command(&script);
+            if ordinary {
+                child.arg("report-publish").args(tail);
+            } else {
+                let publisher = env::var_os("TRURETURING_REPORT_PUBLICATION")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute() && is_executable(p))
+                    .ok_or("missing pinned final Report publisher")?;
+                if publisher.canonicalize()? != script || script == exe {
+                    return Err("unbound final Report publisher".into());
+                }
+                let plan = Path::new(&tail[2]);
+                require_file(plan)?;
+                child
+                    .arg("report-final-lane")
+                    .stdin(File::open(plan)?)
+                    .env("MODULE_LANE", &tail[4]);
+            }
             child
-                .arg("report-final-lane")
-                .stdin(File::open(plan)?)
-                .env("MODULE_LANE", &tail[4])
                 .env("TRURETURING_REPORT_WORKER_RUNTIME", exe)
                 .env(
                     "TRURETURING_REPORT_INSTALL_FD",
@@ -1059,9 +1085,14 @@ mod native {
                 return extract(&root, &exe);
             }
         }
+        if let [verb, tail @ ..] = args {
+            if verb == "publish" {
+                return launch(&root, &exe, package, None, tail);
+            }
+        }
         let run = matches!(args, [entry, _, ..] if entry == "run");
         match request(exact, run, exact && source_pin(&root)?) {
-            Request::Run => return launch(&root, &exe, package, &args[1], &args[2..]),
+            Request::Run => return launch(&root, &exe, package, Some(&args[1]), &args[2..]),
             Request::Invalid => {
                 return Err(
                     "expected report-worker prepare, extract or run SCRIPT [ARGS...]".into(),
@@ -1092,6 +1123,10 @@ fn main() -> std::process::ExitCode {
         native::proxy(&invoked, &args)
     } else {
         match args.as_slice() {
+            [probe] if probe == "--report-publish-protocol" => {
+                println!("report-publish-v1");
+                Ok(0)
+            }
             [flag, root, entry, authorization]
                 if flag == "--host-root"
                     && host_argument(root.as_bytes())
@@ -1107,7 +1142,7 @@ fn main() -> std::process::ExitCode {
                 native::run(root, args)
             }
             _ => {
-                eprintln!("Usage: trureturing-report-worker --host-root HOST (prepare-dependencies FULL_BUILD=1 | report-worker prepare | report-worker extract | report-worker run SCRIPT [ARGS...])");
+                eprintln!("Usage: trureturing-report-worker --host-root HOST (prepare-dependencies FULL_BUILD=1 | report-worker prepare | report-worker extract | report-worker publish work [ARGS...] | report-worker run SCRIPT [ARGS...])");
                 return 2.into();
             }
         }

@@ -11,7 +11,7 @@ use vstd::{laws_cmp::obeys_cmp, prelude::*};
         name@[5] == 118 && name@[6] == 101 &&
         (name.len() == 7 || name@[7] == 46)),
 ))]
-fn archive(name: &[u8]) -> bool {
+pub(super) fn archive(name: &[u8]) -> bool {
     name.len() >= 7
         && name[0] == 65
         && name[1] == 114
@@ -25,7 +25,7 @@ fn archive(name: &[u8]) -> bool {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn closed<K>(graph: Map<K,Vec<K>>, scope: Set<K>) -> bool {
+    pub(super) open spec fn closed<K>(graph: Map<K,Vec<K>>, scope: Set<K>) -> bool {
         forall|n:K| #[trigger] scope.contains(n) && graph.dom().contains(n)
             ==> graph[n]@.to_set().subset_of(scope)
     }
@@ -46,7 +46,10 @@ verus! {
         &&& forall|s:Set<K>| roots@.to_set().subset_of(s) && #[trigger] closed(graph@,s) ==> set@.subset_of(s)
     },
 ))]
-fn closure<K: Ord + Copy>(graph: &BTreeMap<K, Vec<K>>, roots: Vec<K>) -> Option<BTreeSet<K>> {
+pub(super) fn closure<K: Ord + Copy>(
+    graph: &BTreeMap<K, Vec<K>>,
+    roots: Vec<K>,
+) -> Option<BTreeSet<K>> {
     let mut stack = roots;
     let mut seen = BTreeSet::<K>::new();
     #[cfg_attr(verus_keep_ghost, verus_spec(

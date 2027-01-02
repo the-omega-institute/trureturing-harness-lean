@@ -79,6 +79,8 @@ fn refresh(interrupted: bool, due: bool, gaps: bool, watermark: bool) -> Refresh
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use reader::run;
+#[cfg(not(verus_keep_ghost))]
+pub(super) use reader::Assigned;
 
 #[cfg(not(verus_keep_ghost))]
 mod reader {
@@ -203,6 +205,13 @@ mod reader {
     }
 
     impl Reader {
+        fn assigned(snapshot: Option<Snapshot>, now: Instant) -> Result<Self> {
+            if snapshot.as_ref().is_some_and(|data| data.gaps.contains(&0)) {
+                return Err(Failure::invalid("invalid compiler inventory gap"));
+            }
+            Ok(Self::new(snapshot, now))
+        }
+
         fn new(snapshot: Option<Snapshot>, now: Instant) -> Self {
             Self {
                 started: snapshot.is_some(),
@@ -361,6 +370,30 @@ mod reader {
         }
     }
 
+    // Start the refresh interval at the handshake, before the worker
+    // checks its compiler parent. The ordinary worker polls only once.
+    pub(in crate::report_cache) struct Assigned(Reader, Instant);
+
+    impl Assigned {
+        pub(in crate::report_cache) fn new(snapshot: &Value, deadline: Instant) -> Result<Self> {
+            let snapshot = Snapshot::deserialize(snapshot)
+                .map_err(|_| Failure::invalid("invalid compiler inventory"))?;
+            Ok(Self(
+                Reader::assigned(Some(snapshot), Instant::now())?,
+                deadline,
+            ))
+        }
+
+        pub(in crate::report_cache) fn poll(mut self) -> Result<Value> {
+            self.0.poll(&Github {
+                http: Http::new(),
+                deadline: self.1,
+            });
+            serde_json::to_value(&self.0.data.entries)
+                .map_err(|_| Failure::invalid("compiler inventory output failed"))
+        }
+    }
+
     #[derive(Serialize)]
     struct SnapshotView<'a> {
         entries: &'a Entries,
@@ -397,12 +430,7 @@ mod reader {
             .ok_or_else(|| Failure::invalid("missing compiler inventory"))??;
         let inherited: Option<Snapshot> = serde_json::from_str(&first)
             .map_err(|_| Failure::invalid("invalid compiler inventory"))?;
-        if let Some(data) = &inherited {
-            if data.gaps.contains(&0) {
-                return Err(Failure::invalid("invalid compiler inventory gap"));
-            }
-        }
-        let mut reader = Reader::new(inherited, service.now());
+        let mut reader = Reader::assigned(inherited, service.now())?;
         emit(&mut out, &true)?;
         for line in lines {
             match serde_json::from_str(&line?)

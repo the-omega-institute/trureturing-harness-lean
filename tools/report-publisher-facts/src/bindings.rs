@@ -247,15 +247,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     bind(
         "WORKER_OWNER",
         r.worker,
-        &[
-            "report-worker-owner",
-            "report-verify-worker",
-            "report-inherit",
-            "report-worker-baseline",
-            "report-worker-parent",
-        ],
+        &["report-worker-owner", "report-verify-worker"],
     );
-    bind("WAVE", r.wave, &["report-wave"]);
+    // The worker validates its wave directly. Clear the former script
+    // binding so an inherited environment cannot select an older reader.
+    bind("WAVE", false, &[]);
     bind(
         "READY_WAVE",
         r.coordinator,
@@ -278,9 +274,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     if r.lanes {
         required.push("report-select-units");
     }
-    // Only ordinary workers split Inspector batches on a prebuilt miss.
     if r.wave {
-        required.push("report-prebuilt-misses");
+        required.extend_from_slice(&["report-publish", "report-publish-operand"]);
     }
     let names: Vec<_> = required.iter().map(|s| s.as_bytes()).collect();
     let reply: Value = match first_missing(&names, &words) {

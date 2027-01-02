@@ -156,6 +156,27 @@ pub(super) struct Assignment {
     pub manifest: PathBuf,
 }
 
+// The ordinary worker checks the complete projection after source setup.
+// Retain all compiler module fields for installation and the external imports
+// for the pinned Mathlib preparation. The final reader only needs a subset.
+pub(super) fn ordinary(root: &Path) -> Result<Value> {
+    let (reader, manifest) = installed()?;
+    let listed = fs::read_to_string(&manifest)?;
+    let (modules, mut projection, external) = query::<Value, Value, Value>(
+        reader.as_deref(),
+        root,
+        &manifest,
+        Scope::Full(&listed),
+        Command::output,
+    )?;
+    let rows = projection
+        .as_object_mut()
+        .ok_or("invalid Report checkout projection")?;
+    rows.insert("modules".into(), modules.ok_or("missing checkout modules")?);
+    rows.insert("external".into(), external.unwrap_or(Value::Null));
+    Ok(projection)
+}
+
 pub(super) fn assigned(root: &Path, names: &[String]) -> Result<Assignment> {
     let (reader, manifest) = installed()?;
     let (sources, projection, external) = query(

@@ -48,9 +48,11 @@ pub(super) use runtime::{run, Official, Report};
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::super::reader::{Declaration, Measurement};
+    use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
     use serde::{Deserialize, Deserializer};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    use std::marker::PhantomData;
     use std::path::Path;
     use std::process::{Command, Stdio};
 
@@ -83,6 +85,28 @@ mod runtime {
             .map_err(|_| serde::de::Error::custom("invalid compiled mathlibOnly path"))
     }
 
+    // Derived structs also accept positional arrays. Require named fields before
+    // assigning dependency lists, passing the map through so duplicate keys survive.
+    struct Object<T>(T);
+
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+        fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+            struct Fields<T>(PhantomData<T>);
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+                type Value = Object<T>;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                    T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+                }
+            }
+            input.deserialize_map(Fields(PhantomData))
+        }
+    }
+
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Response {
@@ -90,7 +114,7 @@ mod runtime {
         strict_eligible: bool,
         #[serde(default, deserialize_with = "selection")]
         mathlib_only: Option<Vec<String>>,
-        declarations: Vec<Row>,
+        declarations: Vec<Object<Row>>,
     }
 
     #[derive(Deserialize)]
@@ -106,7 +130,7 @@ mod runtime {
         #[serde(default, deserialize_with = "present")]
         official_derived_only: Option<bool>,
         #[serde(rename = "strict_omega", default, deserialize_with = "present")]
-        strict: Option<Measurement>,
+        strict: Option<Object<Measurement>>,
     }
 
     pub(in crate::state) struct Checked {
@@ -147,7 +171,7 @@ mod runtime {
             }
         }
         let mut declarations = Vec::new();
-        for mut row in response.declarations {
+        for Object(mut row) in response.declarations {
             let identity = (row.name_key, row.kind);
             let key = &identity.0;
             let mismatch =
@@ -175,7 +199,7 @@ mod runtime {
             if !row.include_in_statement {
                 continue;
             }
-            if row.strict.as_ref().is_some_and(|m| {
+            if row.strict.as_ref().is_some_and(|Object(m)| {
                 m.official_statement_type_address != official.statement_type_address
             }) {
                 return Err(format!(
@@ -191,7 +215,7 @@ mod runtime {
                 kind: identity.1,
                 libraries: Some(libraries),
                 axioms: Some(row.axioms),
-                strict_omega: row.strict,
+                strict_omega: row.strict.map(|Object(m)| m),
             };
             if !declaration.valid() {
                 return Err(format!(
@@ -213,7 +237,10 @@ mod runtime {
         })
     }
 
-    fn batch(reports: Vec<Report>, responses: Vec<Response>) -> Result<Vec<Checked>, String> {
+    fn batch(
+        reports: Vec<Report>,
+        responses: Vec<Object<Response>>,
+    ) -> Result<Vec<Checked>, String> {
         let mut expected = BTreeMap::new();
         for report in reports {
             if expected.insert(report.module.clone(), report).is_some() {
@@ -221,7 +248,7 @@ mod runtime {
             }
         }
         let mut output = Vec::new();
-        for response in responses {
+        for Object(response) in responses {
             let report = expected.remove(&response.module).ok_or_else(|| {
                 format!(
                     "unexpected or duplicate measured module {}",
@@ -303,6 +330,92 @@ mod runtime {
             )
         }
 
+        fn decode(bytes: &[u8]) -> Result<Vec<Checked>, String> {
+            let (report, _) = sample();
+            batch(
+                vec![serde_json::from_value(report).unwrap()],
+                serde_json::from_slice(bytes).map_err(|e| e.to_string())?,
+            )
+        }
+
+        fn paired_sample() -> (Value, Value) {
+            let (report, mut response) = sample();
+            response.as_object_mut().unwrap().remove("mathlibOnly");
+            response["strictEligible"] = json!(true);
+            let row = &mut response["declarations"][0];
+            row["strict_omega"] = json!({
+                "axioms":["propext"], "libraries":[], "kind":row["kind"],
+                "official_statement_type_address":row["statementTypeAddress"],
+                "statement_type_address":format!("sha256:{}", "a".repeat(64)),
+                "declaration_name_key":row["nameKey"]});
+            (report, response)
+        }
+
+        #[test]
+        fn measurements_require_objects_at_each_level() {
+            let (_, response) = sample();
+            let row = &response["declarations"][0];
+            let valid = |v: &Value| decode(&serde_json::to_vec(&[v]).unwrap()).is_ok();
+            assert!(valid(&response));
+            assert!(!valid(&json!(["D5.A", false, ["D5.A", "D5.B"], [row]])));
+
+            let mut paired = json!({"module":"D5.A","strictEligible":true,"declarations":[row]});
+            paired["declarations"][0]["officialDerivedOnly"] = json!(true);
+            assert!(valid(&paired));
+            let mut positional = paired.clone();
+            positional["declarations"][0] = json!([
+                row["nameKey"],
+                row["kind"],
+                true,
+                row["statementTypeAddress"],
+                row["axioms"],
+                row["libraries"],
+                true
+            ]);
+            assert!(!valid(&positional));
+
+            let (_, mut measured) = paired_sample();
+            let checked = decode(&serde_json::to_vec(&[&measured]).unwrap()).unwrap();
+            let strict = serde_json::to_value(&checked[0].declarations[0].strict_omega).unwrap();
+            assert_eq!(strict["axioms"], json!(["propext"]));
+            assert_eq!(strict["libraries"], json!([]));
+            for (libraries, axioms) in [
+                (json!([]), json!(["propext"])),
+                (json!(["propext"]), json!([])),
+            ] {
+                measured["declarations"][0]["strict_omega"] = json!([
+                    row["nameKey"],
+                    row["kind"],
+                    strict["statement_type_address"],
+                    row["statementTypeAddress"],
+                    libraries,
+                    axioms
+                ]);
+                assert!(!valid(&measured));
+            }
+        }
+
+        #[test]
+        fn measurement_fields_are_unique_and_known_even_after_unescaping() {
+            let (_, response) = paired_sample();
+            let raw = json!([response]).to_string();
+            assert!(decode(raw.as_bytes()).is_ok());
+            for (key, escaped) in [
+                ("module", r"\u006dodule"),
+                ("nameKey", r"name\u004bey"),
+                ("declaration_name_key", r"declaration_name_\u006bey"),
+            ] {
+                let field = format!(r#""{key}":"#);
+                for (extra, error) in [(escaped, "duplicate field"), ("other", "unknown field")] {
+                    let bad = raw.replace(&field, &format!(r#"{field}"bad","{extra}":"#));
+                    assert!(
+                        decode(bad.as_bytes()).err().unwrap().contains(error),
+                        "{bad}"
+                    );
+                }
+            }
+        }
+
         #[test]
         fn invalid_requests_stop_before_tool_selection() {
             for count in [0, 2, 17] {
@@ -375,13 +488,7 @@ mod runtime {
 
         #[test]
         fn paired_measurement_requires_official_address_and_identity() {
-            let (report, mut response) = sample();
-            response.as_object_mut().unwrap().remove("mathlibOnly");
-            response["strictEligible"] = json!(true);
-            let strict = json!({"declaration_name_key":"ns(n0,1:A)","kind":"def","libraries":[],"axioms":[],
-            "statement_type_address":format!("sha256:{}", "a".repeat(64)),
-            "official_statement_type_address":report["declarations"][0]["statementTypeAddress"]});
-            response["declarations"][0]["strict_omega"] = strict;
+            let (report, response) = paired_sample();
             assert!(verify(json!([report]), json!([response])).is_ok());
             for (key, bad) in [
                 (

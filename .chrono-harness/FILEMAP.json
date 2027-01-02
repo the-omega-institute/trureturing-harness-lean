@@ -549,17 +549,6 @@
       }
     },
     {
-      "path": ".github/workflows/benchmark-producer-inputs.yml",
-      "owner": "host",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
       "path": ".github/workflows/check.yml",
       "owner": "host",
       "surface": "product",
@@ -952,217 +941,6 @@
           {
             "path": "tools/omega-release/src/main.rs",
             "operation": "verify.omega-release-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/.gitignore",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/Cargo.lock",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/Cargo.toml",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/README.md",
-      "owner": "host",
-      "surface": "documentation",
-      "cost": "unmeasured",
-      "edges": [],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/mise.toml",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        }
-      ],
-      "verification": {
-        "role": "data",
-        "roots": []
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/command.rs",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/filemap.rs",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/main.rs",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/plan.rs",
-      "owner": "benchmark-producer-inputs",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
-          }
-        ]
-      }
-    },
-    {
-      "path": "tools/benchmark-producer-inputs/src/policy.rs",
-      "owner": "benchmark-producer-inputs-policy",
-      "surface": "product",
-      "cost": "unmeasured",
-      "edges": [
-        {
-          "kind": "runtime-input",
-          "to": "file:.github/workflows/benchmark-producer-inputs.yml"
-        },
-        {
-          "kind": "test-execution",
-          "to": "test:benchmark-producer-inputs-policy"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/benchmark-producer-inputs/src/main.rs"
-        }
-      ],
-      "verification": {
-        "role": "program",
-        "roots": [
-          {
-            "path": "tools/benchmark-producer-inputs/src/main.rs",
-            "operation": "verify.benchmark-producer-inputs-policy"
           }
         ]
       }
@@ -20294,14 +20072,6 @@
       "timeout_seconds": 300,
       "output_limit_bytes": 2097152
     },
-    "test:benchmark-producer-inputs-policy": {
-      "operations": [
-        "verify.benchmark-producer-inputs-policy",
-        "test.benchmark-producer-inputs-admission"
-      ],
-      "timeout_seconds": 300,
-      "output_limit_bytes": 2097152
-    },
     "test:report-prepare-policy": {
       "operations": [
         "verify.report-prepare-policy",
@@ -20373,10 +20143,6 @@
     },
     {
       "test": "lean-toolchain-policy",
-      "cost": "unmeasured"
-    },
-    {
-      "test": "benchmark-producer-inputs-policy",
       "cost": "unmeasured"
     },
     {

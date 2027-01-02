@@ -27,7 +27,6 @@
       "frozen-refresh-policy",
       "deposit-policy",
       "lean-toolchain-policy",
-      "benchmark-producer-inputs-policy",
       "report-prepare-policy",
       "compiler-cache-tests",
       "report-publisher-facts-policy"

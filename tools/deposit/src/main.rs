@@ -23,16 +23,15 @@ mod utility;
 
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
-    use crate::policy::{cache_historical_tools, membership, use_packaged_ledger, Membership};
+    use crate::policy::{deposit_ready, Membership};
     use crate::state::Mode;
     use std::env;
     use std::ffi::OsString;
-    use std::io::{self, Read, Seek, Write};
+    use std::io::{self, Write};
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitStatus, Stdio};
+    use std::process::{Command, Stdio};
 
-    const PROJECT: &str = "tools/StrataLint.Cli/StrataLint.Cli.csproj";
     const REPORT: &str = ".lake/build/stratalint/delivery-lean-report.json";
 
     pub struct Failure(pub i32);
@@ -48,50 +47,10 @@ mod deposit {
         }
     }
 
-    fn code(status: ExitStatus) -> i32 {
-        status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
-    }
-
-    fn check(command: &mut Command) -> Result<(), Failure> {
-        let status = code(command.status()?);
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(Failure(status))
-        }
-    }
-
     struct Deposit<'a> {
         command: &'a str,
         module: String,
         report: PathBuf,
-        packaged: bool,
-    }
-
-    fn cli(verb: &str) -> Command {
-        let mut command = Command::new("dotnet");
-        command.args([
-            "run",
-            "--project",
-            PROJECT,
-            "--configuration",
-            "Release",
-            "--",
-            verb,
-        ]);
-        command
-    }
-
-    fn add_module(module: &std::ffi::OsStr, report: &std::ffi::OsStr) -> Command {
-        let mut command = cli("ledger-align");
-        command
-            .arg("--add")
-            .arg(module)
-            .arg("--candidate-lean-report")
-            .arg(report);
-        command
     }
 
     fn apply_plan(report: &Path, modules: &[&str], mode: Mode) -> Result<(), Failure> {
@@ -124,15 +83,6 @@ mod deposit {
 
     pub(super) const CHECKER: &str = "trureturing-ci-check";
     pub(super) const VERIFIER: &str = "trureturing-scoped-report";
-
-    // A dangling link is a broken package, not an unpackaged invocation.
-    fn present(path: &Path) -> io::Result<bool> {
-        match path.symlink_metadata() {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
 
     fn available(path: &Path) -> bool {
         use rustix::fs::{access, Access};
@@ -202,37 +152,27 @@ mod deposit {
         Ok((report.ok_or(Failure(2))?, modules, mode))
     }
 
+    pub(super) fn confirm_write(root: &Path, module: &str) -> Result<(), Failure> {
+        if crate::state::membership(root, module) != Membership::Present {
+            eprintln!("PLAYBOOK_INVALID ledger align did not freeze target module: {module}");
+            return Err(Failure(1));
+        }
+        Ok(())
+    }
+
     impl Deposit<'_> {
         fn step(&self, label: &str, child: &mut Command) -> Result<(), Failure> {
             eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
-            check(child.env("STRATALINT_LEAN_REPORT", &self.report))
-        }
-
-        fn frozen(&self) -> Result<Membership, Failure> {
-            if self.packaged {
-                return Ok(crate::state::membership(Path::new("."), &self.module));
+            let status = child.env("STRATALINT_LEAN_REPORT", &self.report).status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(Failure(
+                    status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+                ))
             }
-            // The ledger returns a silent status 1 only for absent membership.
-            // Capture both streams in their write order, including launcher diagnostics.
-            let mut output = tempfile::tempfile()?;
-            let status = cli("ledger-frozen")
-                .args(["--target", &self.module])
-                .env("STRATALINT_LEAN_REPORT", &self.report)
-                .stdout(output.try_clone()?)
-                .stderr(output.try_clone()?)
-                .status()?;
-            output.rewind()?;
-            let mut bytes = Vec::new();
-            output.read_to_end(&mut bytes)?;
-            while bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            if !bytes.is_empty() {
-                let mut stderr = io::stderr().lock();
-                stderr.write_all(&bytes)?;
-                stderr.write_all(b"\n")?;
-            }
-            Ok(membership(code(status), !bytes.is_empty()))
         }
 
         fn run(&self, base: &str, target: &str) -> Result<(), Failure> {
@@ -275,36 +215,20 @@ mod deposit {
                     .args(["lean-report-scoped", &targets])
                     .arg(format!("LEAN_REPORT={}", self.report.display())),
             )?;
-            if cache_historical_tools(
-                self.packaged,
-                Path::new("Meta/tools-release.json").is_file(),
-            ) {
-                check(
-                    Command::new("python3")
-                        .args([".github/scripts/install-tools.py", "--cache-revision", sha])
-                        .env("STRATALINT_LEAN_REPORT", &self.report),
-                )?;
-            }
-            if self.packaged {
-                eprintln!(
-                    "PLAYBOOK_STEP command={} detail=deposit-header-check",
-                    self.command
-                );
-                match crate::header::check(&self.module, sha, &self.report) {
-                    Ok(()) => println!("DEPOSIT_HEADER_CHECKED SL-012 {}", self.module),
-                    Err(crate::header::Error::Rejected(reason)) => {
-                        println!("{reason}");
-                        return Err(Failure(1));
-                    }
-                    Err(crate::header::Error::Invalid(reason)) => {
-                        eprintln!("DEPOSIT_HEADER_CHECK_INVALID {reason}");
-                        return Err(Failure(2));
-                    }
+            eprintln!(
+                "PLAYBOOK_STEP command={} detail=deposit-header-check",
+                self.command
+            );
+            match crate::header::check(&self.module, sha, &self.report) {
+                Ok(()) => println!("DEPOSIT_HEADER_CHECKED SL-012 {}", self.module),
+                Err(crate::header::Error::Rejected(reason)) => {
+                    println!("{reason}");
+                    return Err(Failure(1));
                 }
-            } else {
-                let mut header = cli("deposit-header-check");
-                header.args(["--target", &self.module, "--protected-base", sha]);
-                self.step("deposit-header-check", &mut header)?;
+                Err(crate::header::Error::Invalid(reason)) => {
+                    eprintln!("DEPOSIT_HEADER_CHECK_INVALID {reason}");
+                    return Err(Failure(2));
+                }
             }
             {
                 let mut manifest = tempfile::Builder::new()
@@ -319,7 +243,7 @@ mod deposit {
                         .arg(format!("PATHS={}", manifest.path().display())),
                 )?;
             }
-            match self.frozen()? {
+            match crate::state::membership(Path::new("."), &self.module) {
                 Membership::Failed(status) => return Err(Failure(status)),
                 Membership::Present => {
                     // Preserve the membership-precheck and skipped-writer notifications.
@@ -331,21 +255,12 @@ mod deposit {
                     }
                 }
                 Membership::Absent => {
-                    let label = format!("ledger-align --add {}", self.module);
-                    if self.packaged {
-                        eprintln!("PLAYBOOK_STEP command={} detail={label}", self.command);
-                        apply_plan(&self.report, &[&self.module], Mode::Add)?;
-                    } else {
-                        let mut add = add_module(self.module.as_ref(), REPORT.as_ref());
-                        self.step(&label, &mut add)?;
-                    }
-                    if self.frozen()? != Membership::Present {
-                        eprintln!(
-                            "PLAYBOOK_INVALID ledger align did not freeze target module: {}",
-                            self.module
-                        );
-                        return Err(Failure(1));
-                    }
+                    eprintln!(
+                        "PLAYBOOK_STEP command={} detail=ledger-align --add {}",
+                        self.command, self.module
+                    );
+                    apply_plan(&self.report, &[&self.module], Mode::Add)?;
+                    confirm_write(Path::new("."), &self.module)?;
                 }
             }
             Ok(())
@@ -512,9 +427,9 @@ mod deposit {
                 return apply_plan(report, &modules, mode);
             }
         }
-        let (required, args) = match args.as_slice() {
-            [flag, rest @ ..] if flag == "--packaged" => (true, rest),
-            args => (false, args),
+        let args = match args.as_slice() {
+            [flag, rest @ ..] if flag == "--packaged" => rest,
+            args => args,
         };
         let [Some(action @ ("deposit" | "deposit-uncovered")), Some(base), Some(gid)] =
             args.iter().map(|v| v.to_str()).collect::<Vec<_>>()[..]
@@ -541,13 +456,11 @@ mod deposit {
         let exe = env::current_exe()?.canonicalize()?;
         let checker = exe.with_file_name(CHECKER);
         let verifier = exe.with_file_name(VERIFIER);
-        let packaged = use_packaged_ledger(required, present(&checker)? || present(&verifier)?);
-        if packaged && (!available(&checker) || !available(&verifier)) {
+        if !deposit_ready(available(&checker), available(&verifier)) {
             eprintln!("PLAYBOOK_INVALID missing packaged policy checker or report verifier");
             return Err(Failure(2));
         }
         let job = Deposit {
-            packaged,
             command: action,
             module,
             report: env::current_dir()?.join(REPORT),
@@ -570,12 +483,17 @@ mod deposit {
             let other = dir.path().join("other");
             fs::write(&other, b"").unwrap();
             fs::set_permissions(&other, Permissions::from_mode(0o700)).unwrap();
+            let ready = || {
+                deposit_ready(
+                    available(&dir.path().join(CHECKER)),
+                    available(&dir.path().join(VERIFIER)),
+                )
+            };
+            assert!(!ready());
             for name in [CHECKER, VERIFIER] {
                 let path = dir.path().join(name);
-                assert!(!present(&path).unwrap());
                 assert!(!available(&path));
                 symlink("absent", &path).unwrap();
-                assert!(present(&path).unwrap());
                 assert!(!available(&path));
                 fs::remove_file(&path).unwrap();
                 symlink(&other, &path).unwrap();
@@ -586,7 +504,10 @@ mod deposit {
                 assert!(!available(&path), "disabled {name}");
                 fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
                 assert!(available(&path), "restored {name}");
+                assert_eq!(ready(), name == VERIFIER);
             }
+            fs::remove_file(dir.path().join(CHECKER)).unwrap();
+            assert!(!ready());
         }
 
         fn command(args: &[&str]) -> Result<(PathBuf, Vec<String>, Mode), Failure> {
@@ -718,7 +639,8 @@ fn command_cases() -> &'static str {
 
 #[cfg(test)]
 mod admission_tests {
-    use super::policy::{membership, Membership};
+    use super::{deposit, policy::Membership, state};
+    use std::fs;
 
     #[test]
     fn ledger_query_matches_command_cases() {
@@ -728,16 +650,44 @@ mod admission_tests {
             .unwrap()
             .strip_suffix('"')
             .unwrap();
+        let module = "D5/Selected.lean";
+        let mut count = 0;
         for case in cases.split_whitespace() {
-            let mut fields = case.split(':');
-            let status = fields.next().unwrap().parse().unwrap();
-            let diagnostic = fields.next().unwrap() == "1";
-            let expected = match fields.next().unwrap() {
-                "absent" => Membership::Absent,
-                "present" => Membership::Present,
-                code => Membership::Failed(code.parse().unwrap()),
+            let (kind, code) = case.split_once(':').unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let file = root.join(state::relative_path(module).unwrap());
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            match kind {
+                "missing" => (),
+                "valid" | "unterminated" => {
+                    let id = "a".repeat(64);
+                    let mut record =
+                        format!(r#"{{"statement_id":"sha256:{id}","declarations":[]}}"#);
+                    if kind == "valid" {
+                        record.push('\n');
+                    }
+                    fs::write(&file, record).unwrap();
+                }
+                "malformed" => fs::write(&file, "{}").unwrap(),
+                "symlink" => std::os::unix::fs::symlink("missing", &file).unwrap(),
+                _ => panic!("unknown ledger case {kind}"),
+            }
+            let expected = match code {
+                "0" => Membership::Present,
+                "1" => Membership::Absent,
+                "2" => Membership::Failed(2),
+                _ => panic!("unexpected membership status {code}"),
             };
-            assert_eq!(membership(status, diagnostic), expected, "{case}");
+            assert_eq!(state::membership(root, module), expected, "{case}");
+            let confirmed = deposit::confirm_write(root, module).map_err(|e| e.0);
+            assert_eq!(
+                confirmed,
+                if code == "0" { Ok(()) } else { Err(1) },
+                "{case}"
+            );
+            count += 1;
         }
+        assert_eq!(count, 5);
     }
 }

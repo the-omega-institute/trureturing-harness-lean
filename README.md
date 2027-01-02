@@ -23,7 +23,9 @@ Lean 宿主用配套的 Rust 运行时和驱动构建四个 Lake 目标，依次
 
 Use `trureturing-lean-deposit ledger-align --refresh-annotations --candidate-lean-report REPORT --selector MODULE.lean` to remeasure a registered module. Repeat `--selector` for a batch. The report must preserve each statement ID and declaration inventory. A failed selection leaves the batch unchanged.
 
-Run from the consumer repository root. Keep the archive's executables together. The packaged deposit commands use the adjacent FILEMAP checker and scoped report verifier for header admission. They read the protected target and its membership from the resolved commit. The standalone binary without either companion still requires a host StrataLint project.
+Run from the consumer repository root. Keep all three executables from the archive together. Both `deposit` and `deposit-uncovered` require the adjacent FILEMAP checker and scoped report verifier, with or without `--packaged`. If either executable is missing, disabled or a symbolic link, the command exits 2 before running Git or Make. These builds no longer run a host StrataLint project or install historical Tools. Existing releases are unchanged.
+
+The standalone `membership` command still works without either companion. It exits silently with 0 for a visible valid record or 1 for an absent record. Invalid input or an unreadable ledger returns 2 with a diagnostic.
 
 ```bash
 set -e

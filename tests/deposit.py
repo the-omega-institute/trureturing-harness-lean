@@ -1,4 +1,4 @@
-"""Exercise deposit orchestration with mocked Git, Make and ledger executables."""
+"""Exercise deposit orchestration with the native ledger and mocked command boundaries."""
 import base64
 import hashlib
 import json
@@ -17,8 +17,8 @@ HEADER = (f"/- GID: {MODULE}\n   generality: G\n   mirror-B: B\n   mirror-E: E\n
           "   anchors: []\n   digest: example -/\n")
 GID = MODULE + ".result"
 BASE = "0123456789abcdef0123456789abcdef01234567"
-# Distinguish a ledger miss from launcher and infrastructure errors.
-QUERY_CASES = "0:0:present 0:1:present 1:0:absent 1:1:2 2:0:2 9:1:9"
+# Native record observations and the corresponding membership exit codes.
+QUERY_CASES = "missing:1 valid:0 unterminated:2 malformed:2 symlink:2"
 
 
 class DepositFixture(unittest.TestCase):
@@ -590,7 +590,7 @@ class DepositFixture(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.env = os.environ.copy()
-        for name in ["ATOM_ID", "FAIL_STEP", "QUERY", "DROP_WRITE", "STRATALINT_LEAN_REPORT"]:
+        for name in ["ATOM_ID", "FAIL_STEP", "DROP_WRITE", "STRATALINT_LEAN_REPORT"]:
             self.env.pop(name, None)
         self.env["PATH"] = f"{self.bin}:{self.env['PATH']}"
         for name in ["git", "dotnet", "make", "python3"]:
@@ -614,14 +614,7 @@ if name == "git":
     assert args == expected_args, (args, expected_args)
     sys.stdout.write(stdout)
     sys.exit(status)
-if name == "dotnet":
-    assert args[:6] == ["run","--project","tools/StrataLint.Cli/StrataLint.Cli.csproj",
-                        "--configuration","Release","--"]
-    step = args[6]
-elif name == "make":
-    step = args[0]
-else:
-    step = "historic-tools"
+step = args[0] if name == "make" else name
 entry = [step, args, os.getenv("STRATALINT_LEAN_REPORT")]
 if step == "emit":
     manifest = Path(args[1].removeprefix("PATHS="))
@@ -630,22 +623,11 @@ with open("calls.jsonl", "a") as file:
     file.write(json.dumps(entry) + "\n")
 if os.environ.get("FAIL_STEP") == step:
     sys.exit(17)
-if step == "ledger-frozen":
-    if "QUERY" in os.environ:
-        status, diagnostic = os.environ["QUERY"].split(":")
-        if diagnostic == "1": print("ledger diagnostic",file=sys.stderr)
-        sys.exit(int(status))
-    sys.exit(0 if Path("frozen").exists() else 1)
-if step == "ledger-align" and not os.getenv("DROP_WRITE"):
-    assert args[:1] == ["run"]
-    Path("frozen").touch()
+if name != "make":
+    sys.exit(71)
 """)
             shim.chmod(0o755)
         self.program = PROGRAM
-        if PROGRAM.suffix == ".sh":
-            self.program = self.root / "tools/scripts/workflow/playbook-workflows.sh"
-            self.program.parent.mkdir(parents=True)
-            shutil.copyfile(PROGRAM, self.program)
 
     def native_fixture(self, paths, report):
         subprocess.run(["git", "init", "--quiet"], cwd=self.root, check=True)
@@ -693,9 +675,8 @@ with open(sys.argv[3], "w") as out:
         return calls
 
     def run_command(self, *args, status=0, git_calls=()):
-        argv = ["/bin/bash", self.program] if self.program.suffix == ".sh" else [self.program]
         env = self.env | {"DEPOSIT_TEST_GIT": json.dumps(git_calls)}
-        result = subprocess.run([*argv, *args], cwd=self.root, env=env, text=True, capture_output=True)
+        result = subprocess.run([self.program, *args], cwd=self.root, env=env, text=True, capture_output=True)
         self.stdout = result.stdout
         self.assertEqual(self.read_calls("git-calls.jsonl"), [call[0] for call in git_calls], result)
         self.assertEqual(result.returncode, status, result)
@@ -703,7 +684,6 @@ with open(sys.argv[3], "w") as out:
 
 
 class DepositCommand(DepositFixture):
-    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical script has no native admission reader")
     def test_sl031_first_freeze_batch(self):
         target = MODULE + ".lean"
         row = dict(target=target, inputs=dict(frozen=False, previous=None, tasks=[],
@@ -732,47 +712,39 @@ class DepositCommand(DepositFixture):
         self.mirror.touch()
 
     def rev_parse(self, base):
-        args = ["rev-parse", "--verify"]
-        if PROGRAM.suffix != ".sh":
-            args.append("--end-of-options")
-        return [*args, base + "^{commit}"]
+        return ["rev-parse", "--verify", "--end-of-options", base + "^{commit}"]
 
-    def run_deposit(self, command="deposit", base=BASE, *, status=0, tracked=False, reaches_header=True,
-                    packaged=False):
-        resolved = getattr(self, "revision", BASE)
-        resolve = (self.rev_parse(base), 0, resolved + "\n")
-        tree = base if PROGRAM.suffix == ".sh" else resolved
-        git_calls = [resolve, (["cat-file", "-e", tree + ":" + MODULE + ".lean"], 0 if tracked else 128, "")]
-        if PROGRAM.suffix == ".sh" and reaches_header:
-            git_calls.append(resolve)
+    def run_deposit(self, command="deposit", base=BASE, *, status=0, tracked=False, packaged=False):
+        git_calls = [(self.rev_parse(base), 0, self.revision + "\n"),
+                     (["cat-file", "-e", self.revision + ":" + MODULE + ".lean"], 0 if tracked else 128, "")]
         flags = ["--packaged"] if packaged else []
         return self.run_command(*flags, command, base, GID, status=status, git_calls=git_calls)
 
-    def test_first_freeze_and_repeat(self):
+    def test_incomplete_package_stops_before_git_and_make(self):
+        package, checker = self.install_package()
+        verifier = package / "trureturing-scoped-report"
         pin = self.root / "Meta/tools-release.json"
-        pin.parent.mkdir()
-        pin.touch()
-        for command in ["deposit", "deposit-uncovered"]:
-            (self.root/"frozen").unlink(missing_ok=True)
-            message, calls = self.run_deposit(command, "HEAD")
-            report = ".lake/build/stratalint/delivery-lean-report.json"
-            absolute = str(self.root.resolve()/report)
-            self.assertTrue(all(row[2] == absolute for row in calls))
-            self.assertEqual([c[0] for c in calls], ["lean-report-prepare","lean-report-scoped","historic-tools",
-                                                     "deposit-header-check","emit","ledger-frozen","ledger-align","ledger-frozen"])
-            self.assertEqual(calls[0][1], ["lean-report-prepare", "LEAN_TARGETS=D5.S0.Example"])
-            self.assertEqual(calls[1][1], ["lean-report-scoped","LEAN_TARGETS=D5.S0.Example","LEAN_REPORT="+absolute])
-            self.assertEqual(calls[2][1], [".github/scripts/install-tools.py","--cache-revision",BASE])
-            self.assertEqual(calls[3][1][6:], ["deposit-header-check","--target",MODULE+".lean","--protected-base",BASE])
-            self.assertEqual(bytes.fromhex(calls[4][3]), (MODULE+".lean").encode()+b"\0")
-            self.assertFalse(Path(calls[4][1][1].removeprefix("PATHS=")).exists())
-            self.assertEqual(calls[6][1][6:], ["ledger-align","--add",MODULE+".lean","--candidate-lean-report",report])
-            self.assertIn("PLAYBOOK_DEPOSIT_FROZEN gid="+GID,message)
-            message, again = self.run_deposit(command)
-            self.assertNotIn("ledger-align",[c[0] for c in again])
-            self.assertIn("module-already-frozen",message)
+        state = self.root / "Golden/Frozen/state" / (MODULE + ".lean.json")
+        for missing in [(checker, verifier), (checker,), (verifier,)]:
+            for tool in missing:
+                tool.rename(self.bin / tool.name)
+            for pinned in (False, True):
+                if pinned:
+                    pin.touch()
+                for action in ("deposit", "deposit-uncovered"):
+                    for flags in ([], ["--packaged"]):
+                        with self.subTest(missing=missing, pinned=pinned, action=action, flags=flags):
+                            error, calls = self.run_command(*flags, action, BASE, GID, status=2)
+                            self.assertIn("missing packaged policy checker or report verifier", error)
+                            self.assertEqual(calls, [])
+                            self.assertFalse(state.exists())
+                pin.unlink(missing_ok=True)
+            for tool in missing:
+                (self.bin / tool.name).rename(tool)
+        self.run_deposit()
+        self.assertIn("added=1", self.stdout)
+        self.assertTrue(state.is_file())
 
-    @unittest.skipIf(PROGRAM.suffix == ".sh", "only the issued writer requires the verifier")
     def test_missing_verifier_stops_before_preparing_a_write(self):
         package, _ = self.install_package()
         verifier = package / "trureturing-scoped-report"
@@ -827,7 +799,6 @@ if parts["Meta/domains.yaml"] != "domains\n":
             parent.rmdir()
         return package, checker
 
-    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical shell uses the host project")
     def test_packaged_header_precedes_emit_and_ledger(self):
         self.install_package()
         path = self.root / (MODULE + ".lean")
@@ -874,27 +845,31 @@ if parts["Meta/domains.yaml"] != "domains\n":
             self.assertIn("DEPOSIT_HEADER_CHECKED SL-012 " + MODULE + ".lean\n", self.stdout)
             self.assertIn("emit", [row[0] for row in calls])
 
-    @unittest.skipIf(PROGRAM.suffix == ".sh", "the historical shell uses the host project")
-    def test_packaged_first_freeze_and_aggregate_selection(self):
-        package, checker = self.install_package()
-        _, calls = self.run_deposit()
-        self.assertEqual([row[0] for row in calls], ["lean-report-prepare", "lean-report-scoped", "emit"])
-        self.assertIn("added=1", self.stdout)
-        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = str(package / "absent.dll")
-        _, calls = self.run_deposit("deposit-uncovered")
-        self.assertNotIn("ledger-align", [row[0] for row in calls])
-        (self.root / "Meta").mkdir(exist_ok=True)
-        (self.root / "Meta/tools-release.json").touch()
+    def test_first_freeze_and_repeat(self):
+        package, _ = self.install_package()
         state = self.root / "Golden/Frozen/state" / (MODULE + ".lean.json")
+        report = str(self.root.resolve() / ".lake/build/stratalint/delivery-lean-report.json")
+        self.env["STRATALINT_LEAN_PRODUCER_DLL"] = str(package / "absent.dll")
         for action in ("deposit", "deposit-uncovered"):
-            state.unlink()
-            (self.root / "frozen").unlink(missing_ok=True)
-            _, calls = self.run_deposit(action, packaged=True)
-            self.assertNotIn("historic-tools", [row[0] for row in calls])
-            self.assertEqual([row[0] for row in calls], ["lean-report-prepare", "lean-report-scoped", "emit"])
-            self.assertIn("added=1", self.stdout)
-            _, again = self.run_deposit(action)
-            self.assertEqual([row[0] for row in again], ["lean-report-prepare", "lean-report-scoped", "emit"])
+            for packaged in (False, True):
+                with self.subTest(action=action, packaged=packaged):
+                    state.unlink(missing_ok=True)
+                    message, calls = self.run_deposit(action, "HEAD", packaged=packaged)
+                    self.assertEqual([row[0] for row in calls], ["lean-report-prepare", "lean-report-scoped", "emit"])
+                    self.assertTrue(all(row[2] == report for row in calls))
+                    self.assertEqual(calls[0][1], ["lean-report-prepare", "LEAN_TARGETS=D5.S0.Example"])
+                    self.assertEqual(calls[1][1], ["lean-report-scoped", "LEAN_TARGETS=D5.S0.Example", "LEAN_REPORT=" + report])
+                    self.assertEqual(bytes.fromhex(calls[2][3]), (MODULE + ".lean").encode() + b"\0")
+                    self.assertFalse(Path(calls[2][1][1].removeprefix("PATHS=")).exists())
+                    self.assertIn("added=1", self.stdout)
+                    self.assertIn("PLAYBOOK_DEPOSIT_FROZEN gid=" + GID, message)
+                    before = state.read_bytes(), state.stat().st_ino
+                    (self.root / "Meta/tools-release.json").touch()
+                    message, again = self.run_deposit(action, packaged=packaged)
+                    self.assertEqual([row[0] for row in again], ["lean-report-prepare", "lean-report-scoped", "emit"])
+                    self.assertEqual(message.count("module-already-frozen"), 2)
+                    self.assertNotIn("ledger-align", message)
+                    self.assertEqual((state.read_bytes(), state.stat().st_ino), before)
 
         state.write_bytes(b'{}\n')
         message, calls = self.run_deposit(status=2, packaged=True)
@@ -906,13 +881,12 @@ if parts["Meta/domains.yaml"] != "domains\n":
         message, _ = self.run_deposit(status=2, packaged=True)
         self.assertIn("LEDGER_ALIGN_FAILED", message)
         self.assertFalse(state.exists())
-        checker.unlink()
-        for flags in [[], ["--packaged"]]:
-            message, calls = self.run_command(*flags, "deposit", BASE, GID, status=2)
-            self.assertIn("missing packaged policy checker", message)
-            self.assertEqual(calls, [])
+        del self.env["DROP_WRITE"]
+        self.run_deposit(packaged=True)
+        self.assertIn("added=1", self.stdout)
 
     def test_invalid_invocations(self):
+        self.install_package()
         for args in [["deposit","HEAD"], ["other","HEAD",GID], ["deposit","HEAD","D5/Absent.result"],
                      ["deposit","HEAD","D5/S0/Example. "]]:
             with self.subTest(args=args):
@@ -927,41 +901,25 @@ if parts["Meta/domains.yaml"] != "domains\n":
             self.assertEqual(self.run_command("deposit", BASE, GID, status=2)[1], [])
 
     def test_missing_mirror(self):
+        self.install_package()
         self.mirror.unlink()
-        message,calls = self.run_deposit(status=1, reaches_header=False)
+        message,calls = self.run_deposit(status=1)
         self.assertIn("missing Blueprint mirror", message)
         self.assertEqual(calls,[])
         self.run_deposit(base="HEAD", tracked=True)
 
     def test_failed_steps_stop_before_writing(self):
-        for step in ["lean-report-prepare","lean-report-scoped","deposit-header-check","emit","ledger-align"]:
+        self.install_package()
+        for step in ["lean-report-prepare", "lean-report-scoped", "emit"]:
             with self.subTest(step=step):
                 self.env["FAIL_STEP"] = step
-                _,calls = self.run_deposit(status=17, reaches_header=step not in
-                                           ("lean-report-prepare", "lean-report-scoped"))
-                self.assertEqual(calls[-1][0],step)
-                self.assertFalse((self.root/"frozen").exists())
-
-    def test_membership(self):
-        for case in QUERY_CASES.split():
-            status, diagnostic, expected = case.split(":")
-            self.env["QUERY"] = status+":"+diagnostic
-            # With a permanently absent query the post-write membership check also fails.
-            code = 0 if expected == "present" else 1 if expected == "absent" else int(expected)
-            with self.subTest(case=case):
-                message,calls = self.run_deposit(status=code)
-                self.assertEqual("ledger-align" in [c[0] for c in calls],expected=="absent")
-                self.assertEqual("ledger diagnostic" in message,diagnostic=="1")
-                if expected=="absent":self.assertIn("ledger align did not freeze",message)
-
-    def test_writer_did_not_install_record(self):
-        self.env["DROP_WRITE"]="1"
-        message,calls=self.run_deposit(status=1)
-        self.assertIn("ledger align did not freeze",message)
-        self.assertEqual([c[0] for c in calls][-2:],["ledger-align","ledger-frozen"])
+                _, calls = self.run_deposit(status=17)
+                self.assertEqual(calls[-1][0], step)
+                if step == "emit":
+                    self.assertFalse(Path(calls[-1][1][1].removeprefix("PATHS=")).exists())
+                self.assertFalse((self.root / "Golden").exists())
 
 
-@unittest.skipIf(PROGRAM.suffix == ".sh", "the standalone writer belongs to the issued deposit package")
 class ResearchLedgerCommand(DepositFixture):
     def setUp(self):
         super().setUp()
@@ -981,17 +939,29 @@ class ResearchLedgerCommand(DepositFixture):
         subprocess.run(["git", "init", "--quiet"], cwd=self.root, check=True)
         check(2, "D5/notcanonical.lean")
         check(2, "D5/../Selected.lean")
-        check(1)
         state = self.root / "Golden/Frozen/state/D5/Selected.lean.json"
         state.parent.mkdir(parents=True)
-        state.write_text('{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n')
-        check(0)
+        valid = '{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n'
+        for case in QUERY_CASES.split():
+            kind, code = case.split(":")
+            state.unlink(missing_ok=True)
+            if kind == "valid":
+                state.write_text(valid)
+            elif kind == "unterminated":
+                state.write_text(valid.rstrip("\n"))
+            elif kind == "malformed":
+                state.write_text("{}\n")
+            elif kind == "symlink":
+                state.symlink_to(self.root / "missing")
+            else:
+                self.assertEqual(kind, "missing")
+            check(int(code))
+        state.unlink(missing_ok=True)
+        state.write_text(valid)
         (self.root / ".gitignore").write_text("Golden/\n")
         check(1)
         subprocess.run(["git", "add", "-f", str(state)], cwd=self.root, check=True)
         check(0)
-        state.write_text("{}\n")
-        check(2)
         state.unlink()
         check(1)
         state.symlink_to(self.root / ".gitignore")

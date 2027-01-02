@@ -57,7 +57,7 @@ fn apply_poll<K: Ord, T>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{discover, Releases};
+pub(crate) use native::{discover, receipt_rows, Releases, Selection};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -77,6 +77,48 @@ mod native {
     type Rows = BTreeMap<String, Value>;
     type Pairs = Vec<(String, Value)>;
     const MISSING: &str = "invalid report-inherited-compilers response";
+
+    pub(crate) fn receipt_rows(
+        plan: &Value,
+        entries: Option<&Value>,
+        parts: &[Value],
+    ) -> Result<(
+        Vec<String>,
+        crate::receipt_selection::runtime::Selected,
+        Value,
+        Value,
+    )> {
+        let empty = serde_json::Map::new();
+        let cache = match entries {
+            Some(v) => v.as_object().ok_or("invalid compiler inventory")?,
+            None => &empty,
+        };
+        let mut order = Vec::new();
+        let selected = observed_selection(plan, cache, parts, |key| order.push(key.to_owned()))
+            .ok_or("invalid compiler receipt graph or checkpoint")?;
+        let sizes: Vec<_> = cache
+            .iter()
+            .map(|(id, row)| json!({"id":id,"bytes":row["bytes"]}))
+            .collect();
+        let mut raw = complete_rows(plan, &selected, &Value::Array(sizes), parts)?;
+        for key in &order {
+            let row = &mut raw[key];
+            if row.get("physical").is_none() {
+                let entry = &cache[field(row, "cache_id")?];
+                for (k, v) in entry.as_object().ok_or("invalid compiler cache entry")? {
+                    if row.get(k).is_some()
+                        && matches!(k.as_str(), "cache_id" | "sha256" | "bytes" | "version")
+                        && row[k] != *v
+                    {
+                        return Err("conflicting compiler cache entry".into());
+                    }
+                    row[k] = v.clone();
+                }
+            }
+        }
+        let verified = checked(plan, &raw)?;
+        Ok((order, selected, raw, verified))
+    }
 
     pub(crate) trait Releases {
         fn checkpoints(&mut self, plan: &Value) -> Result<Vec<Value>>;
@@ -100,17 +142,22 @@ mod native {
         seeds: BTreeMap<String, String>,
     }
 
-    #[derive(Default)]
-    struct Selection {
-        // Each member needs only its owner's digest. Keep complete physical
-        // rows in observation order for Report shard membership.
-        groups: Pairs,
-        addresses: Rows,
+    // The coordinator consumes digests. An ordinary worker retains the
+    // matching compiler rows as well, indexed once per archive.
+    pub(crate) struct Selection<P> {
+        pub(crate) groups: Pairs,
+        pub(crate) addresses: Rows,
+        project: P,
     }
 
-    impl Selection {
-        fn inherit(plan: &Value, rows: Inherited) -> Result<Self> {
-            let mut selected = Self::default();
+    impl<P: FnMut(&Value, bool) -> Value> Selection<P> {
+        pub(crate) fn inherit(plan: &Value, reply: Value, project: P) -> Result<Self> {
+            let rows: Inherited = serde_json::from_value(reply)?;
+            let mut selected = Self {
+                groups: Vec::new(),
+                addresses: Rows::new(),
+                project,
+            };
             let mut seen = BTreeSet::new();
             let inherited = &plan["inherited"];
             for group in rows.physical {
@@ -124,16 +171,16 @@ mod native {
                 (rows.members, inherited),
                 (rows.seeds, &plan["compiler_dag"]["seeds"]["rows"]),
             ] {
+                let mut addresses = Rows::new();
                 for (name, group) in members {
                     let row = owners
                         .get(&group)
                         .filter(|v| v.is_object())
                         .ok_or(MISSING)?;
-                    if selected
-                        .addresses
-                        .insert(name, row["sha256"].clone())
-                        .is_some()
-                    {
+                    let address = addresses
+                        .entry(group)
+                        .or_insert_with(|| (selected.project)(row, false));
+                    if selected.addresses.insert(name, address.clone()).is_some() {
                         return Err(MISSING.into());
                     }
                 }
@@ -141,7 +188,7 @@ mod native {
             Ok(selected)
         }
 
-        fn historical(&mut self, rows: Rows) -> Result<()> {
+        pub(crate) fn historical(&mut self, rows: Rows) -> Result<()> {
             let mut indices: BTreeMap<_, _> = self
                 .groups
                 .iter()
@@ -149,9 +196,9 @@ mod native {
                 .map(|(i, (key, _))| (key.clone(), i))
                 .collect();
             for (group, row) in rows {
+                let address = (self.project)(&row, false);
                 for name in strings(&row["members"])? {
-                    self.addresses
-                        .insert(name.to_owned(), row["sha256"].clone());
+                    self.addresses.insert(name.to_owned(), address.clone());
                 }
                 if let Some(index) = indices.remove(&group) {
                     self.groups[index].1 = row;
@@ -162,45 +209,20 @@ mod native {
             Ok(())
         }
 
-        fn current(
+        pub(crate) fn current(
             &mut self,
             plan: &mut Value,
-            entries: &Value,
+            entries: Option<&Value>,
             parts: Vec<Value>,
-            releases: &mut impl Releases,
+            splits: impl FnOnce(&Value) -> Result<Rows>,
         ) -> Result<Pairs> {
-            let cache = entries.as_object().ok_or("invalid compiler inventory")?;
-            let mut order = Vec::new();
-            let selected =
-                observed_selection(plan, cache, &parts, |key| order.push(key.to_owned()))
-                    .ok_or("invalid compiler receipt graph or checkpoint")?;
-            let sizes: Vec<_> = cache
-                .iter()
-                .map(|(id, row)| json!({"id":id,"bytes":row["bytes"]}))
-                .collect();
-            let mut raw = complete_rows(plan, &selected, &Value::Array(sizes), &parts)?;
-            for key in &order {
-                let row = &mut raw[key];
-                if row.get("physical").is_none() {
-                    let entry = &cache[field(row, "cache_id")?];
-                    for (k, v) in entry.as_object().ok_or("invalid compiler cache entry")? {
-                        if row.get(k).is_some()
-                            && matches!(k.as_str(), "cache_id" | "sha256" | "bytes" | "version")
-                            && row[k] != *v
-                        {
-                            return Err("conflicting compiler cache entry".into());
-                        }
-                        row[k] = v.clone();
-                    }
-                }
-            }
-            let mut verified = checked(plan, &raw)?;
+            let (order, selected, mut raw, mut verified) = receipt_rows(plan, entries, &parts)?;
             let mut expected = json!({});
             if !parts.is_empty() {
                 let ready = assembly_rows(plan, &selected, true)?;
                 if ready.as_object().is_some_and(|o| !o.is_empty()) {
                     let original = std::mem::replace(&mut plan["shards"], ready);
-                    let splits = releases.splits(plan)?;
+                    let splits = splits(plan)?;
                     plan["shards"] = original;
                     physical::expand(plan, splits)?;
                 }
@@ -209,32 +231,40 @@ mod native {
             let mut ordered = Vec::with_capacity(order.len());
             let mut result = Vec::with_capacity(order.len());
             for key in order {
-                ordered.push(json!([key, raw[&key].take()]));
-                result.push((key.clone(), verified[&key].take()));
+                // Move each receipt with its cover. Serializing through
+                // json! here would copy every nested physical descriptor.
+                ordered.push(Value::Array(vec![
+                    Value::String(key.clone()),
+                    raw[&key].take(),
+                ]));
+                let row = verified[&key].take();
+                result.push((key, row));
             }
-            let mut digests: Vec<_> = parts.iter().map(|row| row["sha256"].clone()).collect();
-            digests.extend(ordered.iter().map(|pair| pair[1]["sha256"].clone()));
+            let mut sources: Vec<_> = parts.iter().map(|row| (self.project)(row, false)).collect();
+            if entries.is_some() {
+                sources.extend(ordered.iter().map(|pair| (self.project)(&pair[1], true)));
+            }
             let count = parts.len();
             let physical = Value::Array(parts);
             let observations = availability::current(
                 plan["compiler_dag"]["units"].take(),
                 physical.clone(),
                 Value::Array(ordered),
-                entries.clone(),
+                entries.cloned().unwrap_or(Value::Null),
                 expected,
             )?;
             let mut seen = BTreeSet::new();
             for (name, index) in Vec::<(String, usize)>::deserialize(&observations["available"])? {
-                if !super::valid_reference(index, digests.len(), false, count)
+                if !super::valid_reference(index, sources.len(), false, count)
                     || !seen.insert(name.clone())
                 {
                     return Err("invalid compiler availability index".into());
                 }
-                self.addresses.insert(name, digests[index].clone());
+                self.addresses.insert(name, sources[index].clone());
             }
             let mut known: BTreeSet<_> = self.groups.iter().map(|(name, _)| name.clone()).collect();
             for (group, index) in Vec::<(String, usize)>::deserialize(&observations["owners"])? {
-                if !super::valid_reference(index, digests.len(), true, count) {
+                if !super::valid_reference(index, sources.len(), true, count) {
                     return Err("invalid compiler owner index".into());
                 }
                 super::add_owner(&mut known, &mut self.groups, group, &physical[index]);
@@ -267,7 +297,7 @@ mod native {
         let request = json!({"deadline_ns":deadline,"shards":plan["shards"],
             "inherited":inherited,"dag":plan.get("compiler_dag").cloned().unwrap_or_else(||json!({}))});
         let reply = sessions.request("report-inherited-compilers", &request)?;
-        let mut selected = Selection::inherit(plan, serde_json::from_value(reply)?)?;
+        let mut selected = Selection::inherit(plan, reply, |row, _| row["sha256"].clone())?;
         let mut scoped = plan.clone();
         scoped["source_only"] = json!(true);
         let receipts = if coherent {
@@ -288,7 +318,9 @@ mod native {
                 changes.get_mut("gaps").map(Value::take),
             );
             snapshot = Value::Object(pinned.into_iter().collect());
-            selected.current(&mut scoped, &snapshot["entries"], parts, releases)?
+            selected.current(&mut scoped, Some(&snapshot["entries"]), parts, |plan| {
+                releases.splits(plan)
+            })?
         } else {
             selected.historical(releases.noncoherent(&scoped)?)?;
             Vec::new()

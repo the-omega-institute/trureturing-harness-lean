@@ -11,7 +11,7 @@ use vstd::{laws_cmp::obeys_cmp, prelude::*};
         name@[5] == 118 && name@[6] == 101 &&
         (name.len() == 7 || name@[7] == 46)),
 ))]
-fn archive(name: &[u8]) -> bool {
+pub(super) fn archive(name: &[u8]) -> bool {
     name.len() >= 7
         && name[0] == 65
         && name[1] == 114
@@ -25,7 +25,7 @@ fn archive(name: &[u8]) -> bool {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn closed<K>(graph: Map<K,Vec<K>>, scope: Set<K>) -> bool {
+    pub(super) open spec fn closed<K>(graph: Map<K,Vec<K>>, scope: Set<K>) -> bool {
         forall|n:K| #[trigger] scope.contains(n) && graph.dom().contains(n)
             ==> graph[n]@.to_set().subset_of(scope)
     }
@@ -46,7 +46,10 @@ verus! {
         &&& forall|s:Set<K>| roots@.to_set().subset_of(s) && #[trigger] closed(graph@,s) ==> set@.subset_of(s)
     },
 ))]
-fn closure<K: Ord + Copy>(graph: &BTreeMap<K, Vec<K>>, roots: Vec<K>) -> Option<BTreeSet<K>> {
+pub(super) fn closure<K: Ord + Copy>(
+    graph: &BTreeMap<K, Vec<K>>,
+    roots: Vec<K>,
+) -> Option<BTreeSet<K>> {
     let mut stack = roots;
     let mut seen = BTreeSet::<K>::new();
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -126,6 +129,8 @@ fn extend<K: Copy>(s: &mut Vec<K>, deps: &[K]) {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+pub(super) use native::install_facets;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{members, prepare, Facets, Imports};
 
@@ -404,8 +409,31 @@ mod native {
         }
         // The installer restores a pending signal after the directory drops.
         let mut installer = Installer::protected(root, modules, false);
+        hits.extend(install_facets(
+            &mut installer,
+            mathlib,
+            keys,
+            attempt,
+            false,
+        )?);
+        Ok(hits)
+    }
+
+    pub(in crate::report_cache) fn install_facets(
+        installer: &mut Installer<'_>,
+        mathlib: &str,
+        keys: BTreeMap<&str, &String>,
+        attempt: &mut Attempt<'_>,
+        standalone: bool,
+    ) -> Result<Names> {
+        let mut hits = Names::new();
         let dir = tempfile::tempdir()?;
-        let receipts = Batch::facets(dir.path(), keys.keys().copied().collect(), attempt)?;
+        let receipts = Batch::facets(
+            dir.path(),
+            keys.keys().copied().collect(),
+            attempt,
+            standalone,
+        )?;
         for (key, receipt) in receipts
             .as_object()
             .ok_or("invalid Report facet receipts")?

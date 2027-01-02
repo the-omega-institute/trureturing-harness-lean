@@ -157,7 +157,7 @@ fn finish_prefix<E>(
 // still read in full, in the same order, with no following group in flight.
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn total(sizes: Seq<u64>, n: nat) -> nat
+    pub(crate) open spec fn total(sizes: Seq<u64>, n: nat) -> nat
         decreases n
     {
         if n == 0 {0} else { total(sizes, (n-1) as nat) + sizes[n-1] as nat }
@@ -167,7 +167,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok == (sizes.len() > 1 && total(sizes@,sizes.len() as nat) <= 1073741824),
 ))]
-fn prefetch(sizes: &[u64]) -> bool {
+pub(crate) fn prefetch(sizes: &[u64]) -> bool {
     let mut remaining = 1073741824u64;
     let mut fits = true;
     let mut i = 0;
@@ -309,7 +309,9 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{interrupted, publish, restore_download, run};
+pub(crate) use native::{
+    interrupted, prerequisite_error, publish, restore_combined, restore_download, run,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -846,6 +848,31 @@ mod native {
         combined: bool,
         reader: &mut Option<report_trace::Reader>,
     ) -> Result<Names> {
+        restore_with(root, raw, modules, combined, reader, |row, lake| {
+            row.download(lake, remote, combined)
+        })
+    }
+
+    // Hosted restore may already have fetched a bounded prefix of combined
+    // archives. Keep their private handles and the same verification path.
+    pub(crate) fn restore_combined(
+        root: &Path,
+        file: fs::File,
+        raw: &Value,
+        modules: Modules,
+        reader: &mut Option<report_trace::Reader>,
+    ) -> Result<Names> {
+        restore_with(root, raw, modules, true, reader, |_, _| Ok(file))
+    }
+
+    fn restore_with(
+        root: &Path,
+        raw: &Value,
+        modules: Modules,
+        combined: bool,
+        reader: &mut Option<report_trace::Reader>,
+        fetch: impl FnOnce(&Shard, &Path) -> Result<fs::File>,
+    ) -> Result<Names> {
         let mut row = Shard::deserialize(raw)?;
         let fingerprint = match (combined, raw.get("artifact_kind")) {
             (false, Some(kind)) if kind == "report" => Some(
@@ -874,7 +901,7 @@ mod native {
             return Err("unsafe restore destination".into());
         }
         fs::create_dir_all(&lake)?;
-        let file = row.download(&lake, remote, combined)?;
+        let file = fetch(&row, &lake)?;
         let installed = selection.install(root, reader, || {
             downloaded(file, row.bytes, &row.sha256, fingerprint)
         })?;
@@ -1346,7 +1373,9 @@ mod native {
         Ok(data)
     }
 
-    fn prerequisite_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    pub(crate) fn prerequisite_error(
+        error: Box<dyn std::error::Error>,
+    ) -> Box<dyn std::error::Error> {
         use crate::compiler_install::runtime::ArtifactError;
         match error.downcast_ref::<ArtifactError>() {
             Some(ArtifactError::UnsafeLink(path)) => {
@@ -1886,6 +1915,10 @@ mod native {
     // The launcher feeds the selected plan through an already opened file.
     // Neither format accepted by report-restore-base can invoke this driver.
     pub(crate) fn publish() -> Result<()> {
+        final_group::supervised(publish_lane)
+    }
+
+    fn publish_lane() -> Result<()> {
         let root = env::current_dir()?;
         let worker = final_group::Worker::installed(&root)?;
         let lane = env::var("MODULE_LANE")?.parse::<usize>()?;

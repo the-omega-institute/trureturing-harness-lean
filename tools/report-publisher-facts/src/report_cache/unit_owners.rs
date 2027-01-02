@@ -70,7 +70,12 @@ fn selected<K: Ord, V>(id: &K, names: &Names, addresses: Option<&BTreeMap<K, V>>
             old(rows)@.update(old(positions)@[id] as int, row)
         } else { old(rows)@.push(row) },
 ))]
-fn record<K: Ord, V>(positions: &mut BTreeMap<K, usize>, rows: &mut Vec<V>, id: K, row: V) {
+pub(super) fn record<K: Ord, V>(
+    positions: &mut BTreeMap<K, usize>,
+    rows: &mut Vec<V>,
+    id: K,
+    row: V,
+) {
     if let Some(position) = positions.get(&id) {
         rows[*position] = row;
     } else {

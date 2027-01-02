@@ -1,4 +1,4 @@
-//! Publish installed physical Report owners before composing new unit facts.
+//! Publish eligible physical Report owners for the two protected worker phases.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -19,6 +19,7 @@ mod native {
         batch,
         final_group::{self, Archive, Destination, Releases},
         inheritance, inherited_read,
+        publish_progress::Progress,
         reuse::{Lane, Names, Recovery, Result},
         reuse_units,
         transport::Failure,
@@ -204,15 +205,21 @@ mod native {
         lane: &Lane,
         reports: &mut Reader,
         name: &str,
-        dir: tempfile::TempDir,
-        row: Value,
+        packed: (tempfile::TempDir, Value),
         deadline: Instant,
         pending: &mut Option<InstallMask>,
+        progress: Option<&Progress>,
     ) -> Result<bool> {
         let shard = &lane.plan["shards"][name];
+        let (dir, row) = packed;
         let output = dir.path().join("report.tar.gz");
         let mut archive = Archive::verified(&output, shard, &row, Some(deadline))?;
-        mirror(lane, shard, &output, &row, pending)?;
+        if let Some(progress) = progress {
+            // Ordinary writes have already been acknowledged by the unit writer.
+            progress.activity("publish physical report shard", name)?;
+        } else {
+            mirror(lane, shard, &output, &row, pending)?;
+        }
         dir.close()?;
         store(reports, lane, name, &mut archive, deadline)
     }
@@ -223,6 +230,7 @@ mod native {
         state: &mut Recovery,
         reports: &mut Reader,
         deadline: Instant,
+        progress: Option<&Progress>,
     ) -> Result<()> {
         let groups = eligible(lane, state)?;
         if groups.is_empty() {
@@ -249,6 +257,9 @@ mod native {
                 .as_str()
                 .ok_or("missing Report mathlib")?;
             for name in groups {
+                if let Some(progress) = progress {
+                    progress.activity("check published report shard", &name)?;
+                }
                 let shard = &lane.plan["shards"][&name];
                 if let Some(row) = inheritance::previous(mathlib, base, &keys, shard)? {
                     let tag = base["version"]
@@ -268,10 +279,10 @@ mod native {
                             lane,
                             reports,
                             &name,
-                            dir,
-                            row.clone(),
+                            (dir, row.clone()),
                             deadline,
                             &mut pending_signal,
+                            progress,
                         )? {
                             state.published.insert(name);
                         }
@@ -284,6 +295,16 @@ mod native {
             remaining = groups;
         }
         for name in remaining {
+            if let Some(progress) = progress {
+                let count = lane.plan["shards"][&name]["members"]
+                    .as_array()
+                    .ok_or("missing Report members")?
+                    .len();
+                progress.activity(
+                    "pack physical report shard",
+                    &format!("{name}, {count} reports"),
+                )?;
+            }
             let mask = InstallMask::block()?;
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("report.tar.gz");
@@ -294,10 +315,10 @@ mod native {
                 lane,
                 reports,
                 &name,
-                dir,
-                row,
+                (dir, row),
                 deadline,
                 &mut pending_signal,
+                progress,
             )? {
                 state.published.insert(name);
             }

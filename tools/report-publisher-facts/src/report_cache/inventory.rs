@@ -79,6 +79,8 @@ fn refresh(interrupted: bool, due: bool, gaps: bool, watermark: bool) -> Refresh
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use reader::run;
+#[cfg(not(verus_keep_ghost))]
+pub(super) use reader::{Assigned, Backfill};
 
 #[cfg(not(verus_keep_ghost))]
 mod reader {
@@ -203,6 +205,13 @@ mod reader {
     }
 
     impl Reader {
+        fn assigned(snapshot: Option<Snapshot>, now: Instant) -> Result<Self> {
+            if snapshot.as_ref().is_some_and(|data| data.gaps.contains(&0)) {
+                return Err(Failure::invalid("invalid compiler inventory gap"));
+            }
+            Ok(Self::new(snapshot, now))
+        }
+
         fn new(snapshot: Option<Snapshot>, now: Instant) -> Self {
             Self {
                 started: snapshot.is_some(),
@@ -361,6 +370,56 @@ mod reader {
         }
     }
 
+    // Start the refresh interval at the handshake, before the worker
+    // checks its compiler parent. The ordinary worker polls only once.
+    pub(in crate::report_cache) struct Assigned(Reader, Instant);
+
+    // A backfill starts with a cheap poll. It scans the descending inventory
+    // only once and only if a requested receipt is still missing.
+    pub(in crate::report_cache) struct Backfill(Reader, Github);
+
+    impl Backfill {
+        pub(in crate::report_cache) fn new(deadline: Instant) -> Self {
+            Self(
+                Reader::new(None, Instant::now()),
+                Github {
+                    http: Http::new(),
+                    deadline,
+                },
+            )
+        }
+
+        pub(in crate::report_cache) fn entries(&mut self) -> Result<Value> {
+            self.0.poll(&self.1);
+            serde_json::to_value(&self.0.data.entries)
+                .map_err(|_| Failure::invalid("compiler inventory output failed"))
+        }
+
+        pub(in crate::report_cache) fn snapshot(&mut self) -> Result<()> {
+            self.0.snapshot(&self.1, &mut io::sink())
+        }
+    }
+
+    impl Assigned {
+        pub(in crate::report_cache) fn new(snapshot: &Value, deadline: Instant) -> Result<Self> {
+            let snapshot = Snapshot::deserialize(snapshot)
+                .map_err(|_| Failure::invalid("invalid compiler inventory"))?;
+            Ok(Self(
+                Reader::assigned(Some(snapshot), Instant::now())?,
+                deadline,
+            ))
+        }
+
+        pub(in crate::report_cache) fn poll(mut self) -> Result<Value> {
+            self.0.poll(&Github {
+                http: Http::new(),
+                deadline: self.1,
+            });
+            serde_json::to_value(&self.0.data.entries)
+                .map_err(|_| Failure::invalid("compiler inventory output failed"))
+        }
+    }
+
     #[derive(Serialize)]
     struct SnapshotView<'a> {
         entries: &'a Entries,
@@ -382,27 +441,16 @@ mod reader {
     enum Request {
         Snapshot,
         Poll,
-        Get([String; 4]),
     }
 
-    fn serve(
-        service: &impl Pages,
-        input: impl BufRead,
-        mut out: impl Write,
-        mut download: impl FnMut([String; 4]) -> io::Result<u8>,
-    ) -> Result<()> {
+    fn serve(service: &impl Pages, input: impl BufRead, mut out: impl Write) -> Result<()> {
         let mut lines = input.lines();
         let first = lines
             .next()
             .ok_or_else(|| Failure::invalid("missing compiler inventory"))??;
         let inherited: Option<Snapshot> = serde_json::from_str(&first)
             .map_err(|_| Failure::invalid("invalid compiler inventory"))?;
-        if let Some(data) = &inherited {
-            if data.gaps.contains(&0) {
-                return Err(Failure::invalid("invalid compiler inventory gap"));
-            }
-        }
-        let mut reader = Reader::new(inherited, service.now());
+        let mut reader = Reader::assigned(inherited, service.now())?;
         emit(&mut out, &true)?;
         for line in lines {
             match serde_json::from_str(&line?)
@@ -410,7 +458,6 @@ mod reader {
             {
                 Request::Snapshot => reader.snapshot(service, &mut out)?,
                 Request::Poll => reader.poll_assignment(service, &mut out)?,
-                Request::Get(address) => emit(&mut out, &download(address)?)?,
             }
         }
         Ok(())
@@ -430,12 +477,7 @@ mod reader {
             http: Http::new(),
             deadline: Instant::now() + Duration::from_secs(seconds.into()),
         };
-        serve(
-            &service,
-            io::stdin().lock(),
-            io::stdout().lock(),
-            super::super::compiler_input::download,
-        )?;
+        serve(&service, io::stdin().lock(), io::stdout().lock())?;
         Ok(())
     }
 
@@ -731,7 +773,6 @@ mod reader {
                 &s,
                 &b"null\n\"poll\"\n\"snapshot\"\n\"snapshot\"\n"[..],
                 &mut out,
-                |_| panic!("unexpected download"),
             )
             .unwrap();
             let answers: Vec<Value> = serde_json::Deserializer::from_slice(&out)
@@ -748,25 +789,7 @@ mod reader {
                 ]
             );
             assert_eq!(*s.requested.borrow(), [1]);
-            assert!(serve(&s, &b"{}\n"[..], &mut out, |_| panic!()).is_err());
-        }
-
-        #[test]
-        fn compiler_read_reports_a_miss_without_refreshing_the_assignment() {
-            let s = Source::default();
-            let mut out = Vec::new();
-            serve(
-                &s,
-                &b"null\n{\"get\":[\"id\",\"sha\",\"11\",\"/unit\"]}\n\"poll\"\n"[..],
-                &mut out,
-                |args| {
-                    assert_eq!(args, ["id", "sha", "11", "/unit"]);
-                    Ok(4)
-                },
-            )
-            .unwrap();
-            assert_eq!(out, b"true\n4\n{\"entries\":{}}\n");
-            assert!(s.requested.borrow().is_empty());
+            assert!(serve(&s, &b"{}\n"[..], &mut out).is_err());
         }
     }
 }

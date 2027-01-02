@@ -95,6 +95,8 @@ pub(super) struct Installer<'a> {
     cancelled: Option<report_shard::InstallMask>,
 
     scratch: std::path::PathBuf,
+    destination: Option<&'a Path>,
+    candidates: Names,
 }
 
 impl<'a> Installer<'a> {
@@ -111,6 +113,8 @@ impl<'a> Installer<'a> {
             projections,
             reader: None,
             scratch: std::env::temp_dir(),
+            destination: None,
+            candidates: Names::new(),
             guarded: false,
             cancelled: None,
         }
@@ -121,6 +125,27 @@ impl<'a> Installer<'a> {
             guarded: true,
             ..Self::new(root, modules, trusted, false)
         }
+    }
+
+    // A historical owner is verified in an isolated destination. A published
+    // Report can also contribute proof material without replacing a local ZIP.
+    pub(super) fn at(
+        root: &'a Path,
+        destination: &'a Path,
+        modules: &'a Modules,
+        trusted: bool,
+        projections: bool,
+        candidates: Names,
+    ) -> Result<Self> {
+        if !candidates.is_empty() && (trusted || !projections) {
+            return Err("projection candidates require authenticated report shards".into());
+        }
+        Ok(Self {
+            destination: Some(destination),
+            candidates,
+            guarded: true,
+            ..Self::new(root, modules, trusted, projections)
+        })
     }
 
     pub(super) fn stop_reader(&mut self) {
@@ -185,15 +210,22 @@ impl<'a> Installer<'a> {
         if !wanted.iter().all(|name| self.modules.contains_key(name)) {
             return Err("requested report is outside the checkout".into());
         }
-        let lake = self.root.join(".lake");
-        let destination = lake.join("build");
-        if !self.root.is_absolute() || lake.is_symlink() || destination.is_symlink() {
+        let live = self.root.join(".lake/build");
+        let destination = self.destination.unwrap_or(&live);
+        let lake = destination
+            .parent()
+            .ok_or("missing Report destination parent")?;
+        if !self.root.is_absolute()
+            || !destination.is_absolute()
+            || lake.is_symlink()
+            || destination.is_symlink()
+        {
             return Err("unsafe report destination".into());
         }
-        fs::create_dir_all(&lake)?;
+        fs::create_dir_all(lake)?;
         let temporary = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(staging_parent(&lake, &self.scratch))?;
+            .tempdir_in(staging_parent(lake, &self.scratch))?;
         let stage = temporary.path().join("verified");
 
         // Verify the entire indexed unit, extracting only the requested reports.
@@ -206,62 +238,77 @@ impl<'a> Installer<'a> {
             wanted,
             &stage,
         ))?;
-        let shard = report_shard::verify(request, false).map_err(|_| "invalid report shard")?;
+        let shard = if self.candidates.is_empty() {
+            report_shard::verify(request, false)
+        } else {
+            report_shard::verify(to_value((request, &self.candidates))?, true)
+        }
+        .map_err(|_| "invalid report shard")?;
+        let selected: Names;
+        let wanted = if self.candidates.is_empty() {
+            wanted
+        } else {
+            selected = wanted.difference(&self.candidates).cloned().collect();
+            &selected
+        };
         let inventory = shard["members"]
             .as_object()
             .filter(|groups| groups.keys().eq(wanted.iter()))
             .ok_or("invalid report shard")?;
 
-        let request = to_value((&stage, &destination, wanted, self.trusted))?;
-        let plan =
-            report_trace::inspect(request).map_err(|_| "invalid Lake report trace or hash")?;
-        let [hashes, local, invalid]: [Value; 3] = from_value(plan)?;
-        let expected = hashes
-            .as_object()
-            .ok_or("invalid Lake report trace or hash")?;
-        if !self.trusted && !expected.keys().eq(wanted.iter()) {
-            return Err("incomplete Lake report trace plan".into());
-        }
-        for name in expected.keys() {
-            let (source, utility) = self
-                .modules
-                .get(name)
-                .ok_or("requested report is outside the checkout")?;
-            let archive = stage
-                .join("lean-inspector/modules")
-                .join(format!("{name}.zip"));
-            let binding = to_value((self.root, archive, name, source, utility))?;
-            if !report_source::verify(binding).unwrap_or(false) {
-                return Err(
-                    "report differs from its current source, obligation or production origin"
-                        .into(),
-                );
+        let restored = if wanted.is_empty() {
+            Names::new()
+        } else {
+            let request = to_value((&stage, destination, wanted, self.trusted))?;
+            let plan =
+                report_trace::inspect(request).map_err(|_| "invalid Lake report trace or hash")?;
+            let [hashes, local, invalid]: [Value; 3] = from_value(plan)?;
+            let expected = hashes
+                .as_object()
+                .ok_or("invalid Lake report trace or hash")?;
+            if !self.trusted && !expected.keys().eq(wanted.iter()) {
+                return Err("incomplete Lake report trace plan".into());
             }
-        }
+            for name in expected.keys() {
+                let (source, utility) = self
+                    .modules
+                    .get(name)
+                    .ok_or("requested report is outside the checkout")?;
+                let archive = stage
+                    .join("lean-inspector/modules")
+                    .join(format!("{name}.zip"));
+                let binding = to_value((self.root, archive, name, source, utility))?;
+                if !report_source::verify(binding).unwrap_or(false) {
+                    return Err(
+                        "report differs from its current source, obligation or production origin"
+                            .into(),
+                    );
+                }
+            }
 
-        // Trusted units can still require readings for conflicting local traces.
-        let request = to_value((self.root, &stage, &destination, hashes, local, invalid))?;
-        let bad = read(&mut self.reader, request)
-            .ok()
-            .filter(Value::is_array)
-            .ok_or("artifact differs from its Lake trace")?;
-        let mode = match mask {
-            Some(mask) => report_shard::Install::Final(mask),
-            None => report_shard::Install::Apply,
-        };
-        let groups: BTreeMap<String, Names> = from_value(Value::Object(inventory.clone()))?;
-        let restored: Names =
-            report_shard::install_groups(&destination, &stage, groups, &from_value(bad)?, mode)
+            // Trusted units can still require readings for conflicting local traces.
+            let request = to_value((self.root, &stage, &destination, hashes, local, invalid))?;
+            let bad = read(&mut self.reader, request)
+                .ok()
+                .filter(Value::is_array)
+                .ok_or("artifact differs from its Lake trace")?;
+            let mode = match mask {
+                Some(mask) => report_shard::Install::Final(mask),
+                None => report_shard::Install::Apply,
+            };
+            let groups: BTreeMap<String, Names> = from_value(Value::Object(inventory.clone()))?;
+            report_shard::install_groups(destination, &stage, groups, &from_value(bad)?, mode)
                 .ok()
                 .and_then(|names| from_value(names).ok())
                 .filter(|names: &Names| names.is_subset(wanted))
-                .ok_or("invalid report installation")?;
+                .ok_or("invalid report installation")?
+        };
 
         // Proofs cover the selection even when a local conflict excluded a member.
         if self.projections {
             let proofs = shard["proofs"].as_object().ok_or("invalid report shard")?;
-            if !proofs.is_empty() {
-                let evidence = to_value((&stage, &destination, Names::new(), proofs))?;
+            if !self.candidates.is_empty() || !proofs.is_empty() {
+                let evidence = to_value((&stage, destination, &self.candidates, proofs))?;
                 if report_shard::project(evidence).ok() != Some(Value::Bool(true)) {
                     return Err("cannot stage report projection evidence".into());
                 }

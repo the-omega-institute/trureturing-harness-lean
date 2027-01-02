@@ -15,6 +15,35 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(in crate::report_cache) fn publication_mathlib(root: &Path) -> Result<String> {
+    Ok(mathlib_pin(root)?.0)
+}
+
+pub(super) fn mathlib_pin(root: &Path) -> Result<(String, String)> {
+    let manifest = crate::unique_json::decode(&fs::read(root.join("lake-manifest.json"))?)?;
+    let mut packages = manifest["packages"]
+        .as_array()
+        .ok_or("missing packages")?
+        .iter()
+        .filter(|p| p["name"] == "mathlib");
+    let package = packages.next().ok_or("missing mathlib")?;
+    if packages.next().is_some()
+        || !package["inputRev"]
+            .as_str()
+            .is_some_and(crate::archives::release_version)
+    {
+        return Err("module shard publication requires a mathlib release version in lake-manifest.json inputRev".into());
+    }
+    let revision = package["rev"].as_str().ok_or("missing mathlib revision")?;
+    Ok((
+        super::catalog_reader::commit(revision)?.to_owned(),
+        package["inputRev"]
+            .as_str()
+            .ok_or("missing mathlib release")?
+            .to_owned(),
+    ))
+}
+
 type Files = BTreeMap<PathBuf, Option<[u8; 32]>>;
 type Rows = BTreeMap<String, BTreeMap<String, Value>>;
 type Keys = BTreeMap<String, Option<String>>;
@@ -92,6 +121,7 @@ enum Scope<'a> {
     Full(&'a str),
     Assigned(&'a [String]),
     Siblings(&'a [String]),
+    Restore(&'a [String], bool),
 }
 
 pub(super) type External = BTreeMap<String, Vec<String>>;
@@ -109,7 +139,7 @@ pub(super) fn supplement(root: &Path, manifest: &Path, missing: &[String]) -> Re
     checkout(reader.as_deref(), root, manifest, missing, Command::output)
 }
 
-fn checkout(
+pub(super) fn checkout(
     reader: Option<&Path>,
     root: &Path,
     manifest: &Path,
@@ -139,7 +169,7 @@ fn checkout(
 
 // Only the selected worker package supplies the ignored Inspector manifest.
 // The separately pinned planner owns both commands, including on re-entry.
-fn installed() -> Result<(Option<PathBuf>, PathBuf)> {
+pub(super) fn installed() -> Result<(Option<PathBuf>, PathBuf)> {
     let worker = env::var_os("TRURETURING_REPORT_WORKER_RUNTIME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_file())
@@ -154,6 +184,60 @@ pub(super) struct Assignment {
     pub projection: Projection,
     pub external: Option<External>,
     pub manifest: PathBuf,
+}
+
+// The ordinary worker checks the complete projection after source setup.
+// Retain all compiler module fields for installation and the external imports
+// for the pinned Mathlib preparation. The final reader only needs a subset.
+pub(super) fn ordinary(root: &Path) -> Result<Value> {
+    let (reader, manifest) = installed()?;
+    let listed = fs::read_to_string(&manifest)?;
+    let (modules, mut projection, external) = query::<Value, Value, Value>(
+        reader.as_deref(),
+        root,
+        &manifest,
+        Scope::Full(&listed),
+        Command::output,
+    )?;
+    let rows = projection
+        .as_object_mut()
+        .ok_or("invalid Report checkout projection")?;
+    rows.insert("modules".into(), modules.ok_or("missing checkout modules")?);
+    rows.insert("external".into(), external.unwrap_or(Value::Null));
+    Ok(projection)
+}
+
+// PR inputs already include the Inspector's complete selection. Ordinary
+// restores also ask the planner to add utility roots to the import closure.
+pub(super) fn restore(
+    reader: Option<&Path>,
+    root: &Path,
+    manifest: &Path,
+    names: &[String],
+    pr: bool,
+    run: impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<Value> {
+    let (modules, mut rows, _) =
+        query::<Value, Value, IgnoredAny>(reader, root, manifest, Scope::Restore(names, pr), run)?;
+    rows.as_object_mut()
+        .ok_or("invalid Report checkout projection")?
+        .insert("modules".into(), modules.ok_or("missing checkout modules")?);
+    Ok(rows)
+}
+
+pub(super) fn seed(root: &Path, names: &[String]) -> Result<Value> {
+    let (reader, manifest) = installed()?;
+    let (modules, mut rows, _) = query::<Value, Value, IgnoredAny>(
+        reader.as_deref(),
+        root,
+        &manifest,
+        Scope::Assigned(names),
+        Command::output,
+    )?;
+    rows.as_object_mut()
+        .ok_or("invalid Report checkout projection")?
+        .insert("modules".into(), modules.ok_or("missing checkout modules")?);
+    Ok(rows)
 }
 
 pub(super) fn assigned(root: &Path, names: &[String]) -> Result<Assignment> {
@@ -299,6 +383,23 @@ pub(crate) fn compiler(root: &Path) -> Result<(Sources, Projection)> {
     })
 }
 
+// Scoped compiler recovery reads the import graph without Report projection.
+pub(super) fn restore_compilers(
+    root: &Path,
+    mut run: impl FnMut(&mut Command) -> io::Result<Output>,
+) -> Result<Value> {
+    let (reader, manifest) = installed()?;
+    let reader = reader
+        .filter(|path| path.is_absolute())
+        .ok_or("TRURETURING_REPORT_TARGETS must be an absolute path")?;
+    let listed = fs::read_to_string(manifest)?;
+    let keys = source_keys::<Value, IgnoredAny>(&reader, root, &listed, &mut run)?;
+    Ok(serde_json::json!({
+        "modules":keys.modules.ok_or("missing checkout modules")?,
+        "targets":keys.targets,
+    }))
+}
+
 fn compiler_only(
     reader: &Path,
     root: &Path,
@@ -418,7 +519,7 @@ fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
     }
     let requested = match scope {
         Scope::Full(_) => None,
-        Scope::Assigned(names) | Scope::Siblings(names) => {
+        Scope::Assigned(names) | Scope::Siblings(names) | Scope::Restore(names, _) => {
             let mut ordered: Vec<_> = names.iter().map(String::as_str).collect();
             ordered.sort_unstable();
             Some(ordered)
@@ -431,10 +532,10 @@ fn query<M: DeserializeOwned, R: DeserializeOwned, E: DeserializeOwned>(
         canonical(Checkout {
             scope_roots: requested
                 .as_ref()
-                .filter(|_| siblings)
+                .filter(|_| siblings || matches!(scope, Scope::Restore(_, false)))
                 .map(|names| names.iter().copied().collect()),
             requested,
-            restore_only: siblings,
+            restore_only: siblings || matches!(scope, Scope::Restore(..)),
             targets,
         })?,
     )?;
@@ -699,6 +800,45 @@ mod tests {
             let error = result.err().expect("killed planner returned a projection");
             assert!(error.to_string().contains("checkout reader failed"));
             assert!(!error.is::<io::Error>());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_only_push_adds_scope_roots_to_the_inspector_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest = dir.path().join("runtime-files.txt");
+        fs::write(&manifest, "Inspector.lean\n")?;
+        let names = ["Ω".into(), "A".into(), "A".into()];
+        for pr in [false, true] {
+            let mut calls = 0;
+            let rows = restore(
+                Some(Path::new(READER)),
+                dir.path(),
+                &manifest,
+                &names,
+                pr,
+                |cmd| {
+                    calls += 1;
+                    if calls == 1 {
+                        return Ok(reply(0, COMPILER));
+                    }
+                    let request: Value =
+                        serde_json::from_slice(&fs::read(cmd.get_args().nth(1).unwrap())?)?;
+                    assert_eq!(request["restore_only"], true);
+                    assert_eq!(request["requested"], serde_json::json!(["A", "A", "Ω"]));
+                    let roots = if pr {
+                        Value::Null
+                    } else {
+                        serde_json::json!(["A", "Ω"])
+                    };
+                    assert_eq!(request["scope_roots"], roots);
+                    Ok(reply(0, REPORT))
+                },
+            )?;
+            assert_eq!(calls, 2);
+            assert_eq!(rows["modules"], serde_json::json!({}));
+            assert_eq!(rows["targets"]["Ω"]["key"], "report");
         }
         Ok(())
     }

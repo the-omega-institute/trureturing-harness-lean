@@ -183,7 +183,7 @@ fn shard_limit(count: usize) -> Option<usize> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Exchange, Wave};
+pub(crate) use native::{fact_graph, module_rows, restore_facts, select, Exchange, Wave};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -211,7 +211,7 @@ mod native {
 
     pub(crate) type Wave = super::Catalog<Value>;
 
-    fn select(
+    pub(crate) fn select(
         plan: &Value,
         targets: &Value,
         receipts: &[(String, Value)],
@@ -305,7 +305,7 @@ mod native {
         Ok(values)
     }
 
-    fn module_rows(inventory: &Value) -> Result<Value> {
+    pub(crate) fn module_rows(inventory: &Value) -> Result<Value> {
         let modules = inventory["modules"]
             .as_object()
             .ok_or("missing Report inventory")?;
@@ -332,12 +332,20 @@ mod native {
             .ok_or_else(|| "report shards per batch must be between 1 and 64".into())
     }
 
-    fn fact_graph(root: &Path, targets: &Value, keys: &Keys) -> Result<(Keys, Graph)> {
+    pub(crate) fn fact_graph(root: &Path, targets: &Value, keys: &Keys) -> Result<(Keys, Graph)> {
         // All source-pinned Report shard readers accept report_facts. Older
         // checkouts can still lack the corresponding Inspector producer.
         if !root.join("tools/lean-inspector/cached_roots.py").is_file() {
             return Ok((Keys::new(), Graph::new()));
         }
+        restore_facts(root, targets, keys)
+    }
+
+    pub(crate) fn restore_facts(
+        root: &Path,
+        targets: &Value,
+        keys: &Keys,
+    ) -> Result<(Keys, Graph)> {
         let pin = root.join("Meta/tools-release.json");
         let producer = if pin.is_file() {
             let row: Value = serde_json::from_reader(fs::File::open(pin)?)?;

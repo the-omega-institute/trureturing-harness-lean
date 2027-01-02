@@ -1,7 +1,47 @@
 //! Decide whether a Report worker should hand off to final publication.
-use crate::{archives::same_session, publication_policy::equal_bytes};
+use crate::{
+    archives::same_session,
+    publication_policy::{equal_bytes, joined},
+};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == {
+    let prefix = "lean-modules-".spec_bytes();
+    requested.0 > 0 && requested.1 > 0 && requested == parent
+        && match recheck {
+            None => true,
+            Some(status) => role@ == "publish".spec_bytes() && status@.len() > 0
+                && status@ != "success".spec_bytes()
+                && status@ != "published".spec_bytes(),
+        }
+        && version@.len() == prefix.len() + source@.len()
+        && version@.subrange(0, prefix.len() as int) == prefix
+        && version@.subrange(prefix.len() as int, version@.len() as int) == source@
+}))]
+pub(super) fn bound(
+    parent: (u64, u64),
+    requested: (u64, u64),
+    role: &[u8],
+    source: &[u8],
+    version: &[u8],
+    recheck: Option<&[u8]>,
+) -> bool {
+    requested.0 > 0
+        && requested.1 > 0
+        && requested.0 == parent.0
+        && requested.1 == parent.1
+        && match recheck {
+            None => true,
+            Some(status) => {
+                equal_bytes(role, "publish".as_bytes())
+                    && !status.is_empty()
+                    && !equal_bytes(status, "success".as_bytes())
+                    && !equal_bytes(status, "published".as_bytes())
+            }
+        }
+        && joined(version, "lean-modules-".as_bytes(), source)
+}
 
 struct Origin<'a> {
     run: u64,
@@ -170,13 +210,21 @@ fn select<'a, E>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::decide;
+pub(super) use native::{decide, parent};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::super::{evidence::Result, transport::REPORT_RELEASE_REPO};
     use super::{matches_origin, select, terminal_state, Origin, Rejection, Reply};
     use serde_json::{json, Value};
+
+    pub(crate) fn parent() -> Result<(u64, u64)> {
+        use std::{env, num::NonZeroU64};
+        Ok((
+            env::var("PARENT_RUN")?.parse::<NonZeroU64>()?.get(),
+            env::var("PARENT_ATTEMPT")?.parse::<NonZeroU64>()?.get(),
+        ))
+    }
 
     /// For a live parent, `published` refreshes the compiler catalog and checks
     /// the promoted compiler index. Its read errors stop the decision.

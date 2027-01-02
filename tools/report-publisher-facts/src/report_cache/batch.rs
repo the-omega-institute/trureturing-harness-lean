@@ -40,7 +40,11 @@ pub(super) fn start(args: &[String]) -> io::Result<Managed> {
     start_with_mask(args, None)
 }
 
-fn start_with_mask(args: &[String], mask: Option<&InstallMask>) -> io::Result<Managed> {
+pub(super) fn start_with_mask(args: &[String], mask: Option<&InstallMask>) -> io::Result<Managed> {
+    start_with_log(args, mask, Stdio::from(io::stderr()))
+}
+
+fn start_with_log(args: &[String], mask: Option<&InstallMask>, log: Stdio) -> io::Result<Managed> {
     let mut input = tempfile::tempfile()?;
     serde_json::to_writer(&mut input, args).map_err(io::Error::other)?;
     input.rewind()?;
@@ -52,7 +56,7 @@ fn start_with_mask(args: &[String], mask: Option<&InstallMask>) -> io::Result<Ma
         command
             .arg("report-cache")
             .stdin(input)
-            .stdout(Stdio::from(io::stderr()))
+            .stdout(log)
             .spawn()?,
     ))
 }
@@ -69,6 +73,18 @@ pub(super) fn final_read(
     pending: &mut Option<InstallMask>,
 ) -> Result<Outcome> {
     guarded_read(seconds, pending, |mask| start_with_mask(args, Some(mask)))
+}
+
+// Standalone Report restores and backfill retain the historical singleton
+// diagnostics on stdout. A lane reserves stdout for its JSON reply.
+pub(super) fn facet_read(
+    args: &[String],
+    seconds: u64,
+    pending: &mut Option<InstallMask>,
+) -> Result<Outcome> {
+    guarded_read(seconds, pending, |mask| {
+        start_with_log(args, Some(mask), Stdio::inherit())
+    })
 }
 
 pub(super) fn guarded_read(
@@ -119,7 +135,7 @@ pub(super) fn prepare(path: &Path, value: impl serde::Serialize, receipt: &Path)
     }
 }
 
-fn verified_bytes(family: &str, hits: &serde_json::Map<String, Value>) {
+fn verified_bytes(family: &str, hits: &serde_json::Map<String, Value>, standalone: bool) {
     let sizes = hits
         .values()
         .filter(|row| {
@@ -131,9 +147,14 @@ fn verified_bytes(family: &str, hits: &serde_json::Map<String, Value>) {
     let (count, bytes) = sizes.fold((0usize, 0u128), |(n, sum), size| {
         (n + 1, sum + u128::from(size))
     });
-    eprintln!(
+    let message = format!(
         r#"Report cache verified bytes {{"family":"{family}","blobs":{count},"bytes":{bytes}}}"#
     );
+    if standalone {
+        println!("{message}");
+    } else {
+        eprintln!("{message}");
+    }
 }
 
 pub(super) type Attempt<'a> = dyn FnMut(&[String], u64) -> Result<Outcome> + 'a;
@@ -170,7 +191,7 @@ impl Batch {
         if writing {
             self.upload(attempt, wait)
         } else {
-            self.download(attempt, strict, catalog)
+            self.download(attempt, strict, catalog, false)
         }
     }
 
@@ -180,6 +201,7 @@ impl Batch {
         directory: &Path,
         keys: Vec<&str>,
         attempt: &mut Attempt<'_>,
+        standalone: bool,
     ) -> Result<Value> {
         Self {
             operation: "get".into(),
@@ -187,7 +209,7 @@ impl Batch {
             entries: json!(keys),
             source: None,
         }
-        .download(attempt, false, false)
+        .download(attempt, false, false, standalone)
     }
 
     fn mirror(
@@ -263,7 +285,13 @@ impl Batch {
         Ok(json!(names))
     }
 
-    fn download(self, attempt: &mut Attempt<'_>, strict: bool, catalog: bool) -> Result<Value> {
+    fn download(
+        self,
+        attempt: &mut Attempt<'_>,
+        strict: bool,
+        catalog: bool,
+        standalone: bool,
+    ) -> Result<Value> {
         let requested: BTreeSet<&str> = match &self.entries {
             Value::Array(ids) => ids
                 .iter()
@@ -310,6 +338,7 @@ impl Batch {
                 "unit"
             },
             map,
+            standalone,
         );
         Ok(hits)
     }

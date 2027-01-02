@@ -237,7 +237,7 @@ impl<F: Fn(&str) -> String> Reader<'_, '_, F> {
         Ok(keys)
     }
 
-    fn history(
+    pub(in crate::report_cache) fn history(
         &mut self,
         sources: &[String],
         mut emit: impl FnMut(Catalog) -> Result<()>,
@@ -264,6 +264,14 @@ impl<F: Fn(&str) -> String> Reader<'_, '_, F> {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn recovery(
+        &mut self,
+        source: &str,
+        deadline: Instant,
+    ) -> Result<(Option<Catalog>, bool)> {
+        self.recover(source, &mut Github(deadline))
     }
 
     fn recover(

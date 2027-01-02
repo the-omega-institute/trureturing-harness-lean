@@ -362,7 +362,7 @@ fn expand_confirmed<K: Ord + Copy, G: Ord + Copy>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use wire::select;
+pub(crate) use wire::{select, truthy};
 
 #[cfg(not(verus_keep_ghost))]
 mod wire {
@@ -404,7 +404,7 @@ mod wire {
         }
     }
 
-    fn truthy(value: &Value) -> bool {
+    pub(crate) fn truthy(value: &Value) -> bool {
         match value {
             Value::Null | Value::Bool(false) => false,
             Value::Bool(true) => true,

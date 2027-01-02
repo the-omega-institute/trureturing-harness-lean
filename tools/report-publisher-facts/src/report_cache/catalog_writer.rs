@@ -127,6 +127,28 @@ fn upload(
     ))
 }
 
+pub(super) fn backfill(
+    input: Value,
+    catalog: Box<RawValue>,
+    source_only: bool,
+    attempt: &mut Attempt<'_>,
+) -> Result<Box<RawValue>> {
+    let mut request: Publication = serde_json::from_value(input)?;
+    request.state.insert("catalog".into(), catalog);
+    if source_only {
+        request
+            .state
+            .insert("source_only".into(), to_raw_value(&true)?);
+    }
+    let result = publish(request, attempt, std::thread::sleep, &|k| {
+        env::var(k).unwrap_or_default()
+    })?;
+    if !result.saved {
+        return Err("Report backfill could not confirm the protected unit catalog".into());
+    }
+    Ok(result.state.catalog)
+}
+
 fn publish(
     input: Publication,
     attempt: &mut Attempt<'_>,

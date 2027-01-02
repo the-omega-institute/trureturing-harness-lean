@@ -30,6 +30,7 @@ trureturing-report-worker tools/compiled-judge-runtime/src/lake/worktrees.rs
 trureturing-report-worker tools/compiled-judge-runtime/src/lake/writer.rs
 trureturing-report-worker tools/compiled-judge-runtime/src/reader_git.rs
 trureturing-report-worker tools/compiled-judge-runtime/src/report_inputs.rs
+trureturing-report-worker tools/compiled-judge-runtime/src/report_publish.rs
 trureturing-report-worker tools/compiled-judge-runtime/src/report_worker.rs
 trureturing-report-worker tools/compiled-judge-runtime/src/workspace.rs
 trureturing-report-worker tools/shared/maintenance.rs

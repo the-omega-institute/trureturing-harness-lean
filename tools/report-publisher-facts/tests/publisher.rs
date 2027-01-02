@@ -13,8 +13,6 @@ mod dispatch;
 mod final_operand;
 #[path = "publisher/handoff.rs"]
 mod handoff;
-#[path = "publisher/inheritance.rs"]
-mod inheritance;
 #[path = "publisher/owner_layout.rs"]
 mod owner_layout;
 #[path = "publisher/poll.rs"]
@@ -25,10 +23,6 @@ mod session;
 mod units;
 #[path = "publisher/warm.rs"]
 mod warm;
-#[path = "publisher/worker_baseline.rs"]
-mod worker_baseline;
-#[path = "publisher/worker_parent.rs"]
-mod worker_parent;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -194,8 +188,14 @@ mod cases {
         let help = invoke(install, "--help", b"");
         assert!(help.status.success() && help.stderr.is_empty());
         let words = String::from_utf8(help.stdout).unwrap();
-        // The protected action checks the words independently for each phase.
+        // Historical callers still inspect the installed command list.
         for name in [
+            "report-action",
+            "report-restore",
+            "report-restore-pr",
+            "report-restore-compilers",
+            "report-seed",
+            "report-backfill",
             "report-publisher-bindings",
             "report-cache",
             "report-cache-batch",
@@ -204,6 +204,9 @@ mod cases {
             "report-restore-units",
             "report-restore-base",
             "report-final-operand",
+            "report-publish-operand",
+            "report-publish",
+            "report-reuse",
             "report-final-lane",
             "report-save-units",
             "report-publish-catalog",
@@ -258,9 +261,6 @@ mod cases {
             "report-plan-artifact",
             "report-worker-owner",
             "report-verify-worker",
-            "report-inherit",
-            "report-worker-baseline",
-            "report-worker-parent",
             "report-wave",
             "report-ready-wave",
             "report-group-reads",
@@ -496,11 +496,26 @@ mod cases {
             vec!["report-inherited-compilers", "extra"],
             vec!["report-assignment-name", "extra"],
             vec!["report-verify-worker", "extra"],
-            vec!["report-inherit", "extra"],
-            vec!["report-worker-baseline", "extra"],
             vec!["report-final-operand", "extra"],
+            vec!["report-publish-operand", "extra"],
+            vec!["report-reuse", "extra"],
+            vec!["report-publish"],
+            vec!["report-publish", "work"],
+            vec![
+                "report-publish",
+                "work",
+                "--plan",
+                "p",
+                "--compiler-plan",
+                "c",
+                "--lane",
+                "0",
+                "--parent-run",
+                "1",
+                "--attempt",
+                "1",
+            ],
             vec!["report-coordinate", "extra"],
-            vec!["report-worker-parent", "extra"],
         ] {
             let bad = Command::new(install.join(NAME))
                 .env_clear()
@@ -641,9 +656,9 @@ mod cases {
                      report-conflicts report-traces report-fingerprint report-source report-install \
                      report-row report-hash-stream report-index report-owners report-projections";
         let reuse = (
-            "UNIT_ROW UNIT_WRITES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE FINGERPRINT \
+            "UNIT_ROW PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE FINGERPRINT \
              SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS WORKER_OWNER ASSIGNED_FACTS COMPOSER",
-            "BACKFILL_UNITS LANES OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WAVE READY_WAVE",
+            "UNIT_WRITES BACKFILL_UNITS LANES OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WAVE READY_WAVE",
         );
         let without_repair = (
             "UNIT_ROW PUBLICATION",
@@ -679,27 +694,27 @@ mod cases {
             ),
             (
                 "publish",
-                format!("report-unit-row report-unit-writes report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers {facts} report-worker-owner \
-                         report-verify-worker report-inherit report-worker-baseline report-worker-parent report-wave report-compose-facts report-select-units report-prebuilt-misses"),
+                format!("report-unit-row report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers {facts} report-worker-owner \
+                         report-verify-worker report-compose-facts report-select-units report-publish report-publish-operand"),
                 "report-paired-shard",
                 ([false, false], [true, true]),
                 false,
                 (
-                    "UNIT_ROW UNIT_WRITES LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
-                     FINGERPRINT SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS WORKER_OWNER WAVE COMPOSER",
-                    "BACKFILL_UNITS OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION READY_WAVE ASSIGNED_FACTS",
+                    "UNIT_ROW LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
+                     FINGERPRINT SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS WORKER_OWNER COMPOSER",
+                    "UNIT_WRITES BACKFILL_UNITS OWNER_LANES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WAVE READY_WAVE ASSIGNED_FACTS",
                 ),
                 (
-                    "UNIT_ROW UNIT_WRITES LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
+                    "UNIT_ROW LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD CONFLICTS TRACE \
                      FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS PROJECTIONS \
-                     WORKER_OWNER WAVE COMPOSER",
-                    "BACKFILL_UNITS OWNER_LANES REPAIR DISPATCH PHASE PLAN SESSION READY_WAVE ASSIGNED_FACTS",
+                     WORKER_OWNER COMPOSER",
+                    "UNIT_WRITES BACKFILL_UNITS OWNER_LANES REPAIR DISPATCH PHASE PLAN SESSION WAVE READY_WAVE ASSIGNED_FACTS",
                 ),
             ),
             (
                 "reuse",
-                format!("report-unit-row report-unit-writes {facts} report-worker-owner \
-                         report-verify-worker report-inherit report-worker-baseline report-worker-parent report-assigned-facts report-compose-facts report-reuse"),
+                format!("report-unit-row {facts} report-worker-owner \
+                         report-verify-worker report-assigned-facts report-compose-facts report-reuse"),
                 "",
                 ([false, false], [true, true]),
                 false,
@@ -708,21 +723,21 @@ mod cases {
             ),
             (
                 "backfill",
-                format!("report-unit-row report-backfill-units report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers report-owner-lanes report-ensure-owners report-cache-listing {facts} \
+                format!("report-unit-row report-lanes report-owner-layout report-checkout report-compiler-availability report-inherited-compilers report-owner-lanes report-ensure-owners report-cache-listing {facts} \
                          report-compose-facts report-merge-catalog report-select-units"),
                 "report-paired-shard",
                 ([true, false], [true, true]),
                 true,
                 (
-                    "UNIT_ROW BACKFILL_UNITS LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
+                    "UNIT_ROW LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
                      CONFLICTS TRACE FINGERPRINT SOURCE INSTALL ROW HASH_STREAM INDEX OWNERS PROJECTIONS COMPOSER",
-                    "UNIT_WRITES REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
+                    "UNIT_WRITES BACKFILL_UNITS REPAIR PAIRED_SHARD DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
                 ),
                 (
-                    "UNIT_ROW BACKFILL_UNITS LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
+                    "UNIT_ROW LANES OWNER_LANES PUBLICATION FACT_INPUTS ARCHIVE SHARD \
                      CONFLICTS TRACE FINGERPRINT SOURCE INSTALL ROW PAIRED_SHARD HASH_STREAM INDEX OWNERS \
                      PROJECTIONS COMPOSER",
-                    "UNIT_WRITES REPAIR DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
+                    "UNIT_WRITES BACKFILL_UNITS REPAIR DISPATCH PHASE PLAN SESSION WORKER_OWNER WAVE READY_WAVE ASSIGNED_FACTS",
                 ),
             ),
             (
@@ -2274,9 +2289,6 @@ mod cases {
     pub fn run() {
         let args: Vec<_> = env::args().collect();
         let tool = Path::new(&args[0]).file_name().unwrap().to_str().unwrap();
-        if env::var_os(super::worker_baseline::MOCK).is_some() {
-            return super::worker_baseline::mock(tool, &args[1..]);
-        }
         if env::var_os(super::session::MOCK).is_some() {
             return super::session::mock(tool, &args[1..]);
         }
@@ -2310,10 +2322,7 @@ mod cases {
         super::checkout::installed(&install);
         super::session::installed(&install);
         super::availability::installed(&install);
-        super::inheritance::installed(&install);
         super::warm::installed(&install);
-        super::worker_baseline::installed(&install);
-        super::worker_parent::check(&install);
         super::final_operand::check(&install);
         super::owner_layout::installed(&install);
         super::poll::check(root, &install);

@@ -9,8 +9,23 @@ fn framed(session: bool, finished: bool, newline: bool, cr: bool, extra: bool) -
     !extra && finished != session && (!session || (newline && !cr))
 }
 
+// The Inspector drains for at most 500 ms. Source workers through #1305
+// force-stop the supervisor after one second, including on script launch.
+// Keep the final quarter second for reaping and releasing the scratch tree.
+#[cfg_attr(verus_keep_ghost, verus_spec(ms => ensures
+    ordinary ==> 500 < ms < 1000,
+    !ordinary ==> ms == 5000,
+))]
+fn cleanup_ms(ordinary: bool) -> u64 {
+    if ordinary {
+        750
+    } else {
+        5000
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{supervised, Readers, Remote};
+pub(crate) use native::{action, supervised, Readers, Remote};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -49,19 +64,30 @@ mod native {
     struct Pipe {
         child: Option<Child>,
         until: Option<Instant>,
+        grace: Duration,
     }
 
     impl Drop for Pipe {
         fn drop(&mut self) {
+            self.stop(|| false);
+        }
+    }
+
+    impl Pipe {
+        fn stop(&mut self, mut draining: impl FnMut() -> bool) {
             if let Some(mut child) = self.child.take() {
                 let pid = Pid::from_child(&child);
                 let _ = kill_process_group(pid, Signal::TERM);
                 // A stopped reader must resume to reap its private request group.
                 let _ = kill_process_group(pid, Signal::CONT);
-                let until = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < until
-                    && matches!(child_group::group_exited(&child), Ok(false))
-                {
+                let until = Instant::now() + self.grace;
+                // A historical launcher may exit before its supervised
+                // publisher. Let that publisher reap its own groups and
+                // release the stage while it still holds the output pipe.
+                while Instant::now() < until {
+                    if !draining() && !matches!(child_group::group_exited(&child), Ok(false)) {
+                        break;
+                    }
                     thread::sleep(PAUSE);
                 }
                 let _ = child_group::finish_group(&mut child);
@@ -69,17 +95,90 @@ mod native {
         }
     }
 
-    // Stream the worker's diagnostics directly. It can own a Git or Lake
-    // group, so it must get the same cleanup interval as a reader.
-    pub(crate) fn supervised(mask: &InterruptMask, cmd: &mut Command) -> Result<()> {
+    // A runner may stop reading at any point. Keep the child's pipe open
+    // through TERM so its cleanup can still flush diagnostics. The outer
+    // action also needs time to reap a nested five-second supervisor.
+    pub(crate) fn action(
+        mask: &InterruptMask,
+        cmd: &mut Command,
+        label: &str,
+        capture: bool,
+    ) -> Result<Vec<u8>> {
         mask.check()?;
         mask.restore_in_child(cmd);
-        let child = cmd.stdin(Stdio::null()).process_group(0).spawn()?;
+        let mut pipe = Pipe {
+            child: Some(child_group::spawn_group(cmd.stdout(Stdio::piped()))?),
+            until: None,
+            grace: Duration::from_secs(6),
+        };
+        let mut reader = pipe
+            .child
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .ok_or("missing Report action stdout")?;
+        fcntl_setfl(&reader, OFlags::NONBLOCK)?;
+        let mut block = [0; 65536];
+        let mut bytes = Vec::new();
+        let result = (|| -> Result<()> {
+            let mut exit = Ok(());
+            loop {
+                mask.check()?;
+                match reader.read(&mut block) {
+                    Ok(0) => break,
+                    Ok(n) if !capture => report_cache::write_checked(&block[..n], mask)?,
+                    Ok(n) if bytes.len() + n <= 1024 * 1024 => bytes.extend_from_slice(&block[..n]),
+                    Ok(_) => return Err("Report action reply too large".into()),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => (),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if pipe.child.is_none() {
+                            break;
+                        }
+                        if pipe.exited()? {
+                            // A descendant may retain stdout. Reap the group,
+                            // then drain even a failing leader's last write.
+                            exit = pipe.finish_action(mask, label);
+                            if pipe.child.is_some() {
+                                return exit;
+                            }
+                            continue;
+                        }
+                        thread::sleep(PAUSE);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if pipe.child.is_some() {
+                pipe.finish_action(mask, label)?;
+            }
+            exit?;
+            Ok(mask.check()?)
+        })();
+        if result.is_err() {
+            pipe.stop(|| match reader.read(&mut block) {
+                Ok(n) => n != 0,
+                Err(e) => matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+            });
+        }
+        result?;
+        Ok(bytes)
+    }
+
+    // Stream the worker's diagnostics directly. Its group must stop before
+    // the enclosing source launcher can kill this supervisor.
+    pub(crate) fn supervised(mask: &InterruptMask, cmd: &mut Command, verb: &str) -> Result<()> {
+        mask.check()?;
+        mask.restore_in_child(cmd);
+        // A legacy finalizer inherits the plan the launcher opened on stdin.
+        if verb != "report-final-lane" {
+            cmd.stdin(Stdio::null());
+        }
+        let child = cmd.process_group(0).spawn()?;
         let mut pipe = Pipe {
             child: Some(child),
             until: None,
+            grace: Duration::from_millis(super::cleanup_ms(verb == "report-publish")),
         };
-        pipe.finish(mask, "report-reuse")?;
+        pipe.finish(mask, verb)?;
         mask.check()?;
         Ok(())
     }
@@ -96,6 +195,7 @@ mod native {
             let pipe = Self {
                 child: Some(child),
                 until,
+                grace: Duration::from_millis(super::cleanup_ms(false)),
             };
             let child = pipe.child.as_ref().unwrap();
             fcntl_setfl(child.stdin.as_ref().unwrap(), OFlags::NONBLOCK)?;
@@ -114,21 +214,44 @@ mod native {
             Ok(())
         }
 
-        fn finish(&mut self, mask: &InterruptMask, verb: &str) -> Result<()> {
+        fn exited(&mut self) -> io::Result<bool> {
+            let child = self
+                .child
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing Report child"))?;
+            let result = child_group::group_exited(child);
+            if matches!(&result, Err(e) if e.raw_os_error() == Some(libc::ECHILD)) {
+                // We no longer own this process group.
+                self.child.take();
+            }
+            result
+        }
+
+        fn wait(&mut self, mask: &InterruptMask) -> Result<std::process::ExitStatus> {
             loop {
                 self.check(mask)?;
-                match child_group::group_exited(self.child.as_ref().unwrap()) {
-                    Ok(false) => thread::sleep(PAUSE),
-                    Ok(true) => break,
-                    Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
-                        // We no longer own this process group.
-                        self.child.take();
-                        return Err(e.into());
-                    }
-                    Err(e) => return Err(e.into()),
+                if self.exited()? {
+                    break;
                 }
+                thread::sleep(PAUSE);
             }
-            let status = child_group::finish_group(&mut self.child.take().unwrap())?;
+            Ok(child_group::finish_group(&mut self.child.take().unwrap())?)
+        }
+
+        // Match the runner's numeric child status. A signal has no exit code.
+        fn finish_action(&mut self, mask: &InterruptMask, label: &str) -> Result<()> {
+            let status = self.wait(mask)?;
+            if !status.success() {
+                let code = status
+                    .code()
+                    .map_or_else(|| "null".into(), |n| n.to_string());
+                return Err(format!("{label} exited with {code}").into());
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self, mask: &InterruptMask, verb: &str) -> Result<()> {
+            let status = self.wait(mask)?;
             if !status.success() {
                 return Err(format!("{verb} exited with {status}").into());
             }
@@ -456,6 +579,72 @@ mod native {
         use super::*;
         use rustix::process::{getpid, kill_process, waitid, WaitId, WaitIdOptions};
         use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+        #[test]
+        fn action_reports_the_original_child_code() -> Result<()> {
+            let mask = InterruptMask::block()?;
+            for (command, code) in [("exit 27", "27"), ("kill -TERM $$", "null")] {
+                let cmd = &mut Command::new("sh");
+                let err =
+                    action(&mask, cmd.args(["-c", command]), "Report publish", false).unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("Report publish exited with {code}")
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn action_drains_the_supervisor_after_the_launcher_exits() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let mask = InterruptMask::block()?;
+            let mut cmd = Command::new("sh");
+            // An oversized reply aborts forwarding. The launcher exits as
+            // soon as TERM arrives. Its child must still finish cleanup,
+            // including more output than the pipe's capacity.
+            cmd.current_dir(temp.path()).stderr(Stdio::null()).args([
+                "-c",
+                r#"
+                trap 'exit 0' TERM
+                (
+                    trap 'sleep 0.05; dd if=/dev/zero bs=16384 count=16 && printf done > cleaned; exit 0' TERM
+                    dd if=/dev/zero bs=16384 count=128
+                    sleep 20
+                ) &
+                wait
+                "#,
+            ]);
+            let error = action(&mask, &mut cmd, "fixture", true).unwrap_err();
+            assert_eq!(error.to_string(), "Report action reply too large");
+            assert_eq!(std::fs::read(temp.path().join("cleaned"))?, b"done");
+            Ok(())
+        }
+
+        #[test]
+        fn ordinary_group_ignoring_term_stops_before_source_worker_escalation() -> Result<()> {
+            use rustix::process::test_kill_process;
+            let mut child = Command::new("sh")
+                .args(["-c", "trap '' TERM; printf R; exec sleep 30"])
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let pid = Pid::from_child(&child);
+            let mut output = child.stdout.take().unwrap();
+            let pipe = Pipe {
+                child: Some(child),
+                until: None,
+                grace: Duration::from_millis(super::super::cleanup_ms(true)),
+            };
+            let mut ready = [0];
+            output.read_exact(&mut ready)?;
+            assert_eq!(ready, *b"R");
+            let start = Instant::now();
+            drop(pipe);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
+            Ok(())
+        }
 
         #[test]
         fn broken_session_input_reports_the_reader_exit_before_the_pipe_error() -> Result<()> {

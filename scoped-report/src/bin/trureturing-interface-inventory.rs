@@ -24,8 +24,22 @@ const BUILD: &str = "lean-inspector/reg-interface";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    // ls-tree and ls-files must select the same fixed source directory.
+    // In particular, ls-tree rejects inherited glob and icase pathspecs.
+    cmd.env_remove("GIT_LITERAL_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
+        .arg("-C")
+        .arg(dir)
+        .args(args);
+    cmd
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    let output = git_command(dir, args).output()?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr)
             .trim()
@@ -82,6 +96,29 @@ fn lake_query(count: &std::ffi::OsStr, parameters: Option<std::ffi::OsString>) -
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn git_queries_keep_the_fixed_interface_path_and_caller_index() {
+        for op in ["ls-tree", "ls-files"] {
+            let cmd = git_command(Path::new("checkout"), &[op, "--", SOURCES]);
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                ["-C", "checkout", op, "--", SOURCES]
+            );
+            for key in [
+                "GIT_LITERAL_PATHSPECS",
+                "GIT_GLOB_PATHSPECS",
+                "GIT_NOGLOB_PATHSPECS",
+                "GIT_ICASE_PATHSPECS",
+            ] {
+                assert!(
+                    cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
+                    "{key}"
+                );
+            }
+            assert!(!cmd.get_envs().any(|(k, _)| k == "GIT_INDEX_FILE"));
+        }
+    }
 
     #[test]
     fn lake_overrides_refresh_without_replacing_inherited_git_settings() {

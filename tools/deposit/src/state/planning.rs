@@ -65,7 +65,7 @@ fn measurement_modes() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{plans, prepare};
+pub use runtime::plans;
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -74,7 +74,6 @@ mod runtime {
     use crate::state::reader::{decode, encode, read, Declaration, Plan, Record};
     use crate::truth::Module;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::io::{Read, Write};
     use std::path::Path;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -196,12 +195,6 @@ mod runtime {
         Ok((pending, report))
     }
 
-    pub fn prepare(input: impl Read, output: impl Write, repin: bool) -> Result<()> {
-        let rows: Vec<Module> = serde_json::from_reader(input)?;
-        let mode = if repin { Mode::Repin } else { Mode::Add };
-        write(output, &batch(rows, mode)?, repin)
-    }
-
     pub fn plans(rows: Vec<Module>, mode: Mode) -> Result<Vec<u8>> {
         let repin = mode != Mode::Add;
         let mut all = Vec::new();
@@ -212,18 +205,11 @@ mod runtime {
         if all.is_empty() || !repin && all.len() != 1 {
             return Err("invalid frozen plan size".into());
         }
-        let mut output = Vec::new();
-        write(&mut output, &all, repin)?;
-        Ok(output)
-    }
-
-    fn write(output: impl Write, plans: &[Plan], repin: bool) -> Result<()> {
-        if repin {
-            serde_json::to_writer(output, plans)?;
+        Ok(if repin {
+            serde_json::to_vec(&all)?
         } else {
-            serde_json::to_writer(output, &plans[0])?;
-        }
-        Ok(())
+            serde_json::to_vec(&all[0])?
+        })
     }
 
     fn batch(rows: Vec<Module>, mode: Mode) -> Result<Vec<Plan>> {
@@ -244,16 +230,8 @@ mod runtime {
         }
         let mut checked = BTreeMap::new();
         if !reports.is_empty() {
-            let pinned = std::env::var_os("STRATALINT_FROZEN_REFRESH_MEASURER");
-            let fallback = if repin {
-                std::env::var_os("TRURETURING_AGENT_SCRIPTS_ROOT")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "build/agent-scripts".into())
-            } else {
-                ".".into()
-            };
-            let tool = pinned.as_ref().unwrap_or(&fallback);
-            for item in run(reports, Path::new(tool), pinned.is_some())? {
+            let tool = std::env::var_os("STRATALINT_FROZEN_REFRESH_MEASURER").unwrap_or_default();
+            for item in run(reports, Path::new(&tool))? {
                 checked.insert(item.module, (item.mathlib_only, item.declarations));
             }
         }

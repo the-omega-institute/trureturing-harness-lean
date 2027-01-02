@@ -360,20 +360,6 @@ mod deposit {
             println!("accepted {count}");
             return Ok(());
         }
-        if let [verb, mode, tool] = args.as_slice() {
-            if verb == "measure-frozen" && (mode == "--pinned" || mode == "--agent-root") {
-                return crate::state::measure(
-                    io::stdin().lock(),
-                    io::stdout().lock(),
-                    Path::new(tool),
-                    mode == "--pinned",
-                )
-                .map_err(|reason| {
-                    eprintln!("LEDGER_MEASUREMENT_INVALID {reason}");
-                    Failure(2)
-                });
-            }
-        }
         if let [verb, directory] = args.as_slice() {
             if verb == "select-frozen-interface" {
                 return crate::interface::snapshot(
@@ -386,17 +372,6 @@ mod deposit {
                     Failure(2)
                 });
             }
-            if verb == "prepare-frozen" && (directory == "--add" || directory == "--repin") {
-                return crate::state::prepare(
-                    io::stdin().lock(),
-                    io::stdout().lock(),
-                    directory == "--repin",
-                )
-                .map_err(|reason| {
-                    eprintln!("LEDGER_PLAN_INVALID {reason}");
-                    Failure(2)
-                });
-            }
             if verb == "read-scoped-report" {
                 return crate::archive::read(
                     Path::new(directory),
@@ -405,12 +380,6 @@ mod deposit {
                 )
                 .map_err(|reason| {
                     eprintln!("LEDGER_REPORT_INVALID {reason}");
-                    Failure(2)
-                });
-            }
-            if verb == "check-measurements" {
-                return crate::state::check_batch(Path::new(directory)).map_err(|reason| {
-                    eprintln!("LEDGER_MEASUREMENT_INVALID {reason}");
                     Failure(2)
                 });
             }

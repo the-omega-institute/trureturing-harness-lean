@@ -201,100 +201,6 @@ class DepositFixture(unittest.TestCase):
         material.unlink()
         select([], code=2)
 
-    def test_prepare_frozen_reuses_pins_and_remeasures_shared_libraries_on_repin(self):
-        tool = self.root / "pinned measurement"
-        tool.write_text('#!/bin/bash\n[ "$1" = measure-dependencies ] || exit 9\ncp response.json "$3"\n')
-        tool.chmod(0o700)
-        env = dict(os.environ, STRATALINT_FROZEN_REFRESH_MEASURER=str(tool))
-        digest = "sha256:" + "a" * 64
-        other = "sha256:" + "b" * 64
-        key = "ns(n0,1:A)"
-        decl = dict(name_key=key, kind="def", include_in_statement=True, axioms=[],
-                    type_sha256=digest, statement_id=digest)
-        row = dict(path="D5/A.lean", source="", imports=[], declarations=[decl])
-        state = self.root / "Golden/Frozen/state/D5/A.lean.json"
-        measured = dict(nameKey=key, kind="def", includeInStatement=True, axioms=[],
-                        statementTypeAddress=digest, libraries=["Mathlib"])
-        response = self.root / "response.json"
-        response.write_text(json.dumps([dict(module="D5.A", strictEligible=False, declarations=[measured])]))
-
-        def prepare(rows, add=False, error=None):
-            result = subprocess.run([PROGRAM, "prepare-frozen", "--add" if add else "--repin"],
-                                    cwd=self.root, env=env, input=json.dumps(rows), text=True, capture_output=True)
-            if error is not None:
-                self.assertEqual((result.returncode, result.stdout), (2, ""))
-                self.assertIn(error, result.stderr)
-                return
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout)
-
-        prepare([row], error="not a registered frozen-state member")
-        first = prepare([row], add=True)
-        self.assertIsNone(first["previous"])
-        self.assertFalse(state.exists())
-        initial = first["candidate"]
-        self.assertEqual(json.loads(initial)["declarations"][0]["libraries"], ["Mathlib"])
-        state.parent.mkdir(parents=True)
-        state.write_text(initial)
-        changed = dict(row, declarations=[dict(decl, statement_id=other)])
-        plan = prepare([changed])[0]
-        self.assertEqual(plan["previous"], initial)
-        self.assertNotEqual(plan["candidate"], initial)
-        self.assertEqual(json.loads(plan["candidate"])["declarations"][0]["libraries"], ["Mathlib"])
-        response.unlink()
-        self.assertEqual(prepare([row])[0]["candidate"], initial)
-        self.assertNotIn("libraries", json.loads(prepare([changed], add=True)["candidate"])["declarations"][0])
-        prepare([row, row], error="duplicate")
-        prepare([dict(row, source="-- TASK D1-T1000")], error="TruthState=Open")
-        self.assertEqual(state.read_text(), initial)
-        record = json.loads(initial)
-        record["declarations"][0]["strict_omega"] = dict(declaration_name_key=key, kind="def",
-            statement_type_address=other, official_statement_type_address=digest, libraries=[], axioms=[])
-        strict = json.dumps(record, separators=(",", ":")) + "\n"
-        state.write_text(strict)
-        self.assertEqual(prepare([row])[0]["candidate"], strict)
-        prepare([dict(row, declarations=[dict(decl, type_sha256=other)])], error="official statement address")
-        self.assertEqual(state.read_text(), strict)
-
-    def test_measure_frozen_bounds_request_and_returns_only_checked_rows(self):
-        script = self.root / "tools/scripts/agent/frozen-dependencies.sh"
-        script.parent.mkdir(parents=True, exist_ok=True)
-        script.write_text("#!/bin/bash\necho instrumented\ncp \"$1\" request.json\ncp measured.json \"$2\"\n")
-        pinned = self.root / "pinned tool"
-        pinned.write_text("#!/bin/bash\n[ \"$1\" = measure-dependencies ] || exit 4\n"
-                          "exec /bin/bash tools/scripts/agent/frozen-dependencies.sh \"$2\" \"$3\"\n")
-        pinned.chmod(0o700)
-        reports = [dict(module=f"D5.M{i}", imports=[], declarations=[]) for i in range(16)]
-        measured = [dict(module=r["module"], strictEligible=True, declarations=[]) for r in reports]
-        response = self.root / "measured.json"
-        response.write_text(json.dumps(measured))
-        request = self.root / "request.json"
-
-        def run(rows, mode="--agent-root"):
-            target = self.root if mode == "--agent-root" else pinned
-            return subprocess.run([PROGRAM, "measure-frozen", mode, target], cwd=self.root,
-                                  input=json.dumps(rows), text=True, capture_output=True)
-
-        for invalid in [[], reports + reports[:1], reports[:1] * 2]:
-            result = run(invalid)
-            self.assertEqual(result.returncode, 2)
-            self.assertFalse(request.exists())
-            self.assertEqual(result.stdout, "")
-        for mode in ["--pinned", "--agent-root"]:
-            result = run(reports, mode)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(request.read_text()), [r["module"] for r in reports])
-            self.assertEqual([r["module"] for r in json.loads(result.stdout)], json.loads(request.read_text()))
-            self.assertIn("instrumented", result.stderr)
-        response.write_text(json.dumps(measured[:-1]))
-        result = run(reports)
-        self.assertEqual((result.returncode, result.stdout), (2, ""))
-        self.assertIn("missing modules", result.stderr)
-        script.write_text("exit 7\n")
-        result = run(reports)
-        self.assertEqual((result.returncode, result.stdout), (2, ""))
-        self.assertIn("measurement exited 7", result.stderr)
-
     def test_read_scoped_report_and_material_archive(self):
         def address(data):
             return "sha256:" + hashlib.sha256(b"trureturing:statement:v1\0" + data).hexdigest()
@@ -566,22 +472,6 @@ class DepositFixture(unittest.TestCase):
             result = run(broken)
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertEqual(result.stdout, b"")
-
-    def test_measurement_batch_rejects_duplicate_fields_before_output(self):
-        (self.root / "official.json").write_text(
-            '[{"module":"D5.A","imports":[],"declarations":[]}]')
-        response = self.root / "response.json"
-        response.write_text('[{"module":"D5.A","module":"D5.A","strictEligible":false,"declarations":[]}]')
-        cmd = [PROGRAM, "check-measurements", self.root]
-        result = subprocess.run(cmd, capture_output=True)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn(b"duplicate field", result.stderr)
-        output = self.root / "checked.json"
-        self.assertFalse(output.exists())
-        response.write_text('[{"module":"D5.A","strictEligible":false,"declarations":[]}]')
-        subprocess.run(cmd, check=True)
-        self.assertEqual(json.loads(output.read_text()), [
-            {"module": "D5.A", "mathlib_only": False, "declarations": []}])
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="deposit fixture ")
@@ -1030,6 +920,141 @@ class ResearchLedgerCommand(DepositFixture):
             self.assertIn("pin or declaration inventory", self.run_command(*refresh, status=2)[0])
             self.assertEqual(state.read_text(), bad)
         self.assertEqual((self.root / "measured").read_text(), "11")
+
+    def test_repin_validates_both_measurements_before_writing_any_owner(self):
+        paths = [f"D5/M{i:02}.lean" for i in range(17)]
+        (self.root / "D5").mkdir()
+        for path in paths:
+            (self.root / path).touch()
+        self.native_fixture(paths, "report.json")
+        report = self.root / "report.json"
+        rows = json.loads(report.read_bytes())
+        key = "ns(n0,1:A)"
+
+        def address(data):
+            return "sha256:" + hashlib.sha256(b"trureturing:statement:v1\0" + data).hexdigest()
+
+        def encode(value):
+            return json.dumps(value, sort_keys=True).encode() + b"\n"
+
+        old = dict(statement_id="sha256:" + "a" * 64, declarations=[
+            dict(declaration_name_key=key, kind="def", libraries=["Init"], axioms=[])])
+        state = self.root / "Golden/Frozen/state"
+        (state / "D5").mkdir(parents=True)
+        files = [state / (path + ".json") for path in paths]
+        for row, record in zip(rows["modules"], files):
+            doc = dict(declaration_name_key=key, kind="def", module_path=row["source_path"],
+                       schema="declaration-statement-v1", statement_material="T")
+            row["declarations"] = [dict(name="A", name_key=key, kind="def", type_sha256=address(b"T"),
+                                        statement_id=address(encode(doc)), include_in_statement=True, axioms=[])]
+            record.write_text(json.dumps(old, separators=(",", ":")) + "\n")
+        report.write_bytes(encode(rows))
+        with zipfile.ZipFile(str(report) + ".materials.zip", "w") as archive:
+            archive.writestr(address(b"T").replace(":", "/"), "T")
+        tool = self.bin / "measure"
+        tool.write_text(f"#!{sys.executable}\n" + r"""
+import json, os, sys
+from pathlib import Path
+assert sys.argv[1] == "measure-dependencies"
+names = json.loads(Path(sys.argv[2]).read_bytes())
+with open("batches", "a") as log:
+    print(json.dumps(names), file=log)
+print("measured", flush=True)
+fault = os.getenv("LAST_BATCH") if len(names) == 1 else None
+if fault == "exit":
+    sys.exit(7)
+row = dict(nameKey="ns(n0,1:A)", kind="def", includeInStatement=True, axioms=[],
+           statementTypeAddress=""" + repr(address(b"T")) + r""", libraries=["Mathlib"])
+reply = json.dumps([dict(module=n, strictEligible=False, declarations=[row]) for n in names])
+if fault == "duplicate":
+    reply = reply.replace('"module":', '"module":"D5.M16","module":')
+Path(sys.argv[3]).write_text("[]" if fault == "missing" else reply)
+""")
+        args = ["ledger-align", "--candidate-lean-report", "report.json"]
+        for path in reversed(paths):
+            args.extend(["--selector", path])
+        names = [row["module"] for row in rows["modules"]]
+        before = [(f.stat().st_ino, f.read_bytes()) for f in files]
+        self.env.pop("LAST_BATCH", None)
+        del self.env["STRATALINT_FROZEN_REFRESH_MEASURER"]
+        self.assertIn("STRATALINT_FROZEN_REFRESH_MEASURER", self.run_command(*args, status=2)[0])
+        self.assertEqual([(f.stat().st_ino, f.read_bytes()) for f in files], before)
+        self.env["STRATALINT_FROZEN_REFRESH_MEASURER"] = str(tool)
+        for fault, reason in [("exit", "measurement exited 7"), ("missing", "missing modules"),
+                              ("duplicate", "duplicate field")]:
+            self.env["LAST_BATCH"] = fault
+            message, _ = self.run_command(*args, status=2)
+            self.assertIn(reason, message)
+            self.assertIn("measured", message)
+            self.assertNotIn("measured", self.stdout)
+            self.assertEqual(self.read_calls("batches"), [names[:16], names[16:]])
+            self.assertEqual([(f.stat().st_ino, f.read_bytes()) for f in files], before)
+        del self.env["LAST_BATCH"]
+        self.run_command(*args)
+        self.assertIn("changed=17", self.stdout)
+        self.assertEqual(self.read_calls("batches"), [names[:16], names[16:]])
+        for record in files:
+            self.assertEqual(json.loads(record.read_bytes())["declarations"][0]["libraries"], ["Mathlib"])
+        self.run_command(*args)
+        self.assertIn("unchanged=17", self.stdout)
+        self.assertEqual(self.read_calls("batches"), [])
+
+        # An unchanged pin still requires a match with the official statement.
+        stale = json.loads(files[0].read_bytes())
+        stale["declarations"][0]["strict_omega"] = dict(
+            declaration_name_key=key, kind="def", statement_type_address=address(b"S"),
+            official_statement_type_address=address(b"wrong"), libraries=[], axioms=[])
+        files[0].write_text(json.dumps(stale, separators=(",", ":")) + "\n")
+        current = files[0].read_bytes()
+        self.assertIn("official statement address", self.run_command(*args, status=2)[0])
+        self.assertEqual(files[0].read_bytes(), current)
+        self.assertEqual(self.read_calls("batches"), [])
+
+    def test_require_a_measurer_path_only_for_frozen_writes_that_need_it(self):
+        path = MODULE + ".lean"
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_text(HEADER)
+        self.native_fixture([path], "scoped report.json")
+        state = self.root / "Golden/Frozen/state" / (path + ".json")
+        report = ["--candidate-lean-report", "scoped report.json"]
+        add = ["ledger-align", "--add", path, *report]
+        repin = ["ledger-align", "--selector", path, *report]
+        refresh = ["ledger-align", "--refresh-annotations", *repin[1:]]
+        key = "STRATALINT_FROZEN_REFRESH_MEASURER"
+        tool = Path(self.env.pop(key))
+        tool.write_text(tool.read_text() + '\nopen("measured", "a").write("1")\n')
+        used = self.root / "measured"
+        override = self.root / "other agent"
+        self.env.pop("TRURETURING_AGENT_SCRIPTS_ROOT", None)
+        for root in (self.root, self.root / "build/agent-scripts", override):
+            legacy = root / "tools/scripts/agent/frozen-dependencies.sh"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("echo legacy >> measured\nexit 71\n")
+
+        for value in (None, "", tool.name):
+            if value is not None:
+                self.env[key] = value
+            message, _ = self.run_command(*add, status=2)
+            self.assertFalse(used.exists())
+            self.assertFalse(state.exists())
+            self.assertIn(key, message)
+        self.env[key] = str(tool)
+        self.run_command(*add)
+        self.assertEqual(used.read_text(), "1")
+        before = state.stat().st_ino, state.read_bytes()
+        del self.env[key]
+        self.run_command(*repin)
+        self.assertIn("unchanged=1", self.stdout)
+        for root in (None, override):
+            if root:
+                self.env["TRURETURING_AGENT_SCRIPTS_ROOT"] = str(root)
+            self.assertIn(key, self.run_command(*refresh, status=2)[0])
+            self.assertEqual((state.stat().st_ino, state.read_bytes()), before)
+        self.assertEqual(used.read_text(), "1")
+        self.env[key] = str(tool.relative_to(self.root))
+        self.run_command(*refresh)
+        self.assertEqual(used.read_text(), "11")
+        self.assertEqual((state.stat().st_ino, state.read_bytes()), before)
 
     def test_research_first_freeze_uses_explicit_report_without_dotnet(self):
         path = MODULE + ".lean"

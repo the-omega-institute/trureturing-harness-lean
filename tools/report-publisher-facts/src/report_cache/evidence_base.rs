@@ -468,7 +468,7 @@ fn confirmed_evidence(confirmed: bool, separate: bool) -> Evidence {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{baseline, worker_baseline};
+pub(crate) use native::{baseline, validate_report_pair, worker_baseline};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -531,7 +531,11 @@ mod native {
             .ok_or_else(|| "missing published targets".into())
     }
 
-    fn validate_report_pair(report: &Value, compiler: &Value, mathlib: &str) -> Result<()> {
+    pub(crate) fn validate_report_pair(
+        report: &Value,
+        compiler: &Value,
+        mathlib: &str,
+    ) -> Result<()> {
         if !paired_publications(
             Identity {
                 version: required(report, "compiler_version")?.as_bytes(),

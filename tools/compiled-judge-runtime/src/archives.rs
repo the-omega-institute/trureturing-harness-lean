@@ -824,7 +824,7 @@ mod native {
 
     pub(crate) type Candidate = (String, String, Value, Value, Value);
 
-    fn release_version(version: &str) -> bool {
+    pub(crate) fn release_version(version: &str) -> bool {
         let Some(version) = version.strip_prefix('v') else {
             return false;
         };
@@ -1459,7 +1459,7 @@ mod native {
             .collect()
     }
 
-    fn published_reports(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn published_reports(request: Value) -> Result<Value, Box<dyn Error>> {
         let (separate, capture, rows): (bool, bool, BTreeMap<String, super::IndexRow>) =
             serde_json::from_value(request)?;
         // Preserve the BTreeMap's module order across the decoding boundary.
@@ -1514,7 +1514,7 @@ mod native {
         );
     }
 
-    fn compiler_owners(request: Value) -> Result<Value, Box<dyn Error>> {
+    pub(crate) fn compiler_owners(request: Value) -> Result<Value, Box<dyn Error>> {
         type Groups = BTreeMap<String, Value>;
         type Current = BTreeMap<String, Option<String>>;
         let (mathlib, version, groups, current): (String, String, Groups, Current) =

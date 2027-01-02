@@ -183,7 +183,7 @@ fn shard_limit(count: usize) -> Option<usize> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{fact_graph, module_rows, select, Exchange, Wave};
+pub(crate) use native::{fact_graph, module_rows, restore_facts, select, Exchange, Wave};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -338,6 +338,14 @@ mod native {
         if !root.join("tools/lean-inspector/cached_roots.py").is_file() {
             return Ok((Keys::new(), Graph::new()));
         }
+        restore_facts(root, targets, keys)
+    }
+
+    pub(crate) fn restore_facts(
+        root: &Path,
+        targets: &Value,
+        keys: &Keys,
+    ) -> Result<(Keys, Graph)> {
         let pin = root.join("Meta/tools-release.json");
         let producer = if pin.is_file() {
             let row: Value = serde_json::from_reader(fs::File::open(pin)?)?;

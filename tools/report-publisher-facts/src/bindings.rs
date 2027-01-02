@@ -3,7 +3,7 @@
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[derive(Clone, Copy)]
-enum Operation {
+pub(crate) enum Operation {
     Coordinate,
     Publish,
     Reuse,
@@ -133,7 +133,7 @@ fn writes_units(op: Operation) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn operation(name: &str) -> Result<Operation, Box<dyn std::error::Error>> {
+pub(crate) fn operation(name: &str) -> Result<Operation, Box<dyn std::error::Error>> {
     Ok(match name {
         "coordinate" => Operation::Coordinate,
         "publish" => Operation::Publish,
@@ -153,18 +153,40 @@ pub(crate) fn require_unit_writer(name: &str) -> Result<(), Box<dyn std::error::
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[derive(serde::Serialize)]
+pub(crate) struct Bindings {
+    pub(crate) set: Vec<&'static str>,
+    pub(crate) clear: Vec<&'static str>,
+    pub(crate) compiler: bool,
+    pub(crate) scribe: bool,
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
-    use serde_json::{json, Value};
     use std::io;
     let (name, commands, published): (String, Vec<String>, bool) =
         serde_json::from_reader(io::stdin().lock())?;
-    let op = operation(&name)?;
     let words: Vec<_> = commands.iter().map(String::as_bytes).collect();
-    let has = |name: &str| first_missing(&[name.as_bytes()], &words).is_none();
+    let out = io::stdout().lock();
+    match select(operation(&name)?, &words, published) {
+        Ok(reply) => serde_json::to_writer(out, &reply)?,
+        Err(missing) => serde_json::to_writer(out, &serde_json::json!({"missing": missing}))?,
+    }
+    Ok(())
+}
+
+// The native action and the versioned JSON interface use one binding table.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn select(
+    op: Operation,
+    words: &[&[u8]],
+    published: bool,
+) -> Result<Bindings, &'static str> {
+    let has = |name: &str| first_missing(&[name.as_bytes()], words).is_none();
     let r = readers(
         op,
         published,
-        &words,
+        words,
         has("report-repair-missing"),
         has("report-repair-members"),
         has("report-paired-shard"),
@@ -280,10 +302,13 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         required.extend_from_slice(&["report-publish", "report-publish-operand"]);
     }
     let names: Vec<_> = required.iter().map(|s| s.as_bytes()).collect();
-    let reply: Value = match first_missing(&names, &words) {
-        Some(i) => json!({"missing": required[i]}),
-        None => json!({"set":set, "clear":clear, "compiler":r.compiler, "scribe":r.backfill}),
-    };
-    serde_json::to_writer(io::stdout().lock(), &reply)?;
-    Ok(())
+    match first_missing(&names, words) {
+        Some(i) => Err(required[i]),
+        None => Ok(Bindings {
+            set,
+            clear,
+            compiler: r.compiler,
+            scribe: r.backfill,
+        }),
+    }
 }

@@ -6,7 +6,7 @@ use vstd::{laws_cmp::obeys_cmp, prelude::*};
 
 mod facts;
 #[cfg(not(verus_keep_ghost))]
-pub(super) use facts::fatal;
+pub(super) use facts::{fatal, read_fact};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ready =>
     requires obeys_cmp::<K>(),
@@ -32,7 +32,7 @@ pub(super) fn complete<K: Ord>(members: &[K], restored: &BTreeSet<K>) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use native::{save, save_with_parents};
+pub(super) use native::{backfill, save, save_with_parents};
 #[cfg(not(verus_keep_ghost))]
 type Restore<'a> =
     dyn FnMut(bool, &super::reuse::Names) -> super::reuse::Result<super::reuse::Names> + 'a;
@@ -138,6 +138,32 @@ mod native {
         restore: &mut super::Restore<'_>,
     ) -> Result<Names> {
         write(root, request(root, lane, restored, Some(restore))?)
+    }
+
+    pub(in crate::report_cache) fn backfill(
+        root: &Path,
+        lane: &Lane,
+        restored: &mut Names,
+        restore: &mut super::Restore<'_>,
+        order: &[String],
+    ) -> Result<(Names, Names)> {
+        let mut request = request(root, lane, restored, Some(restore))?;
+        let positions: BTreeMap<_, _> = order.iter().enumerate().map(|(i, k)| (k, i)).collect();
+        request
+            .units
+            .sort_by_key(|(key, _)| positions.get(key).copied());
+        let plan = super::super::unit_plan::plan(
+            &request.units,
+            &request.available,
+            &request.prepared_facts,
+        )?;
+        let expected = plan
+            .expected
+            .ok_or("invalid Report backfill write plan")?
+            .into_iter()
+            .map(|index| request.units[index].0.clone())
+            .collect();
+        Ok((write(root, request)?, expected))
     }
 
     fn write(root: &Path, request: Request) -> Result<Names> {

@@ -1,7 +1,25 @@
 //! Generate only the missing Report facets and seal one complete final group.
 //! The base reader never owns a producer or a Release writer.
+use crate::worker_install::Installation;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+// Only the original single-program release can use the owner's packer.
+// A damaged pair is rejected during installation verification.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (result == Some(true)) == (installation == Installation::LegacySingle && bound),
+    (result == Some(false)) == (installation == Installation::LegacyPair && bound),
+))]
+fn legacy_packer(installation: Installation, bound: bool) -> Option<bool> {
+    if !bound {
+        return None;
+    }
+    match installation {
+        Installation::LegacySingle => Some(true),
+        Installation::LegacyPair => Some(false),
+        Installation::Dedicated => None,
+    }
+}
 
 // The callbacks own the private request and archive. A failed step cannot
 // provide its successor with a value. A full hit still goes through packing.
@@ -80,12 +98,17 @@ pub(super) fn confirmed(
 #[cfg(not(verus_keep_ghost))]
 pub(super) use native::run;
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{Archive, Destination, Group, Releases, Worker};
+pub(crate) use native::{supervised, Archive, Destination, Group, Releases, Worker};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
     use super::super::{
-        catalog_checkout::Sources, final_outputs, lane_restore::Facets, transport::Failure,
+        catalog_checkout::Sources,
+        final_outputs,
+        lane_restore::Facets,
+        publish::{Inspector, LegacyStage},
+        reuse,
+        transport::Failure,
         unit_packing,
     };
     use crate::{
@@ -113,6 +136,7 @@ mod native {
         companion: PathBuf,
         bash: PathBuf,
         output: PathBuf,
+        legacy: Option<LegacyStage>,
         _guard: File,
     }
 
@@ -357,6 +381,27 @@ mod native {
         })
     }
 
+    // Older workers wait in the runner's group. Retain their verified stage
+    // across cancellation so even a terminated launcher cannot orphan it.
+    pub(crate) fn supervised(publish: fn() -> Result<()>) -> Result<()> {
+        if env::var_os("TRURETURING_REPORT_PUBLISH_SCRIPT").is_none() {
+            return publish();
+        }
+        reuse::supervised(
+            "TRURETURING_REPORT_FINAL_PARENT",
+            "report-final-lane",
+            publish,
+            || {
+                let worker = Worker::installed(&env::current_dir()?)?;
+                let stage = worker.legacy.ok_or("missing historical Report stage")?;
+                Ok(move || {
+                    let _guard = worker._guard;
+                    stage.cleanup()
+                })
+            },
+        )
+    }
+
     impl Worker {
         pub(in crate::report_cache) fn inherited(root: &Path) -> Result<File> {
             use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
@@ -402,10 +447,19 @@ mod native {
             let runtime = PathBuf::from(
                 env::var_os("TRURETURING_REPORT_WORKER_RUNTIME").ok_or("missing Report worker")?,
             );
-            let stage = PathBuf::from(
-                env::var_os("TRURETURING_REPORT_WORKER_STAGE")
-                    .ok_or("missing Report worker stage")?,
-            );
+            let script = env::var_os("TRURETURING_REPORT_PUBLISH_SCRIPT");
+            let stage = if script.is_some() {
+                let (_, path) = Inspector::stage(root)?;
+                if env::var_os("TRURETURING_REPORT_WORKER_STAGE").is_some_and(|s| s != path) {
+                    return Err("changed historical Report stage".into());
+                }
+                path
+            } else {
+                PathBuf::from(
+                    env::var_os("TRURETURING_REPORT_WORKER_STAGE")
+                        .ok_or("missing Report worker stage")?,
+                )
+            };
             let tmp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing runner directory")?);
             if !runtime.is_absolute()
                 || !tmp.is_absolute()
@@ -418,7 +472,38 @@ mod native {
                 return Err("invalid Report worker stage".into());
             }
             let runtime = runtime.canonicalize()?;
-            let companion = runtime.with_file_name("trureturing-compiler-publication");
+            let mut companion = runtime.with_file_name("trureturing-compiler-publication");
+            let legacy = if let Some(script) = script {
+                let exe = env::current_exe()?.canonicalize()?;
+                let bound = |name: &str| -> Result<bool> {
+                    let path = PathBuf::from(env::var_os(name).unwrap_or_default());
+                    Ok(path.is_absolute() && path.canonicalize()? == exe)
+                };
+                let script = PathBuf::from(script);
+                let expected = script.is_absolute()
+                    && script.ends_with(".github/scripts/report_progress.py")
+                    && bound("TRURETURING_REPORT_PUBLICATION")?
+                    && bound("TRURETURING_REPORT_CACHE")?
+                    && Path::new(
+                        &env::var_os("GITHUB_WORKSPACE").ok_or("missing Report workspace")?,
+                    )
+                    .canonicalize()?
+                        == root;
+                if super::legacy_packer(crate::worker_install::observe(&runtime)?, expected)
+                    .ok_or("unbound historical Report finalizer")?
+                {
+                    companion = env::var_os("TRURETURING_REPORT_COMPILER")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .ok_or("missing historical Report packer")?;
+                }
+                Some(LegacyStage::open(stage.clone(), runtime.clone())?)
+            } else {
+                if fs::read_link(stage.join("bash"))? != runtime {
+                    return Err("unbound Report worker shell".into());
+                }
+                None
+            };
             let dll = runtime
                 .with_file_name("managed")
                 .join("StrataLint.Lean.dll");
@@ -426,7 +511,6 @@ mod native {
                 || env::var_os("TRURETURING_SHARD_READER_DLL").as_deref() != Some(dll.as_os_str())
                 || env::var_os("STRATALINT_LEAN_PRODUCER_DLL").as_deref() != Some(dll.as_os_str())
                 || env::var("FULL_BUILD").as_deref() != Ok("1")
-                || fs::read_link(stage.join("bash"))? != runtime
                 || !fs::symlink_metadata(&companion)?.is_file()
                 || !dll.is_file()
                 || root.join("Meta/tools-release.json").is_symlink()
@@ -437,7 +521,12 @@ mod native {
             Ok(Self {
                 _guard: guard,
                 companion,
-                bash: stage.join("bash"),
+                bash: if legacy.is_some() {
+                    PathBuf::from("bash")
+                } else {
+                    stage.join("bash")
+                },
+                legacy,
                 output: tmp.join("module-worker"),
             })
         }
@@ -453,16 +542,22 @@ mod native {
             let mut input = input.into_inner()?;
             input.rewind()?;
             let mut output = tempfile::tempfile()?;
-            let status = launch(
-                Command::new(&self.companion)
-                    .current_dir(root)
-                    .arg("report-facet-members"),
-                Some(input),
-                Some(&output),
-                None,
-            )?;
-            if !status.success() {
-                return Err(format!("report-facet-members failed: {status}").into());
+            if self.legacy.is_some() {
+                // Some historical pairs predate report-facet-members. Use the
+                // same Rust encoder linked into the publisher for all of them.
+                crate::observer_io::lake_members(input, &output)?;
+            } else {
+                let status = launch(
+                    Command::new(&self.companion)
+                        .current_dir(root)
+                        .arg("report-facet-members"),
+                    Some(input),
+                    Some(&output),
+                    None,
+                )?;
+                if !status.success() {
+                    return Err(format!("report-facet-members failed: {status}").into());
+                }
             }
             output.rewind()?;
             let mut bytes = Vec::new();
@@ -473,7 +568,7 @@ mod native {
             let dir = tempfile::Builder::new()
                 .prefix("module-reports-")
                 .tempdir()?;
-            // The companion owns escaping, ordering, separators and prebuilt.
+            // Both routes use identical escaping, ordering, separators and prebuilt.
             fs::write(dir.path().join("members.json"), bytes)?;
             Ok(dir)
         }
@@ -488,12 +583,19 @@ mod native {
             use std::os::{fd::AsRawFd, unix::process::CommandExt};
             let fd = guard.as_raw_fd();
             let mut bash = Command::new(&self.bash);
-            bash.env("TRURETURING_REPORT_CHECKOUT_FD", fd.to_string());
+            // The historical shell has no checkout-descriptor protocol. The
+            // finalizer retains the lock through the entire process group.
+            let pass = self.legacy.is_none();
+            if pass {
+                bash.env("TRURETURING_REPORT_CHECKOUT_FD", fd.to_string());
+            } else {
+                bash.env_remove("TRURETURING_REPORT_CHECKOUT_FD");
+            }
             // SAFETY: only async-signal-safe descriptor operations run between
             // fork and exec. The caller holds the file until this child exits.
             unsafe {
                 bash.pre_exec(move || {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                    if (pass && libc::fcntl(fd, libc::F_SETFD, 0) < 0)
                         || libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0
                     {
                         return Err(io::Error::last_os_error());
@@ -691,6 +793,7 @@ mod native {
             ]);
             for case in [
                 "partial",
+                "legacy",
                 "complete",
                 "empty",
                 "members",
@@ -706,9 +809,25 @@ mod native {
             ] {
                 let tmp = tempfile::tempdir()?;
                 let root = tmp.path();
+                let legacy = if case == "legacy" {
+                    let stage = root.join("stage");
+                    let runtime = root.join("runtime");
+                    fs::create_dir(&stage)?;
+                    for name in ["git", "dotnet", "python3"] {
+                        std::os::unix::fs::symlink(&runtime, stage.join(name))?;
+                    }
+                    Some(LegacyStage::open(stage, runtime)?)
+                } else {
+                    None
+                };
                 let worker = Worker {
                     companion: root.join("compiler"),
-                    bash: root.join("stage/bash"),
+                    bash: if legacy.is_some() {
+                        "bash".into()
+                    } else {
+                        root.join("stage/bash")
+                    },
+                    legacy,
                     output: root.join("out"),
                     _guard: File::open(root)?,
                 };
@@ -764,7 +883,8 @@ mod native {
                         assert!(final_outputs::lock(root).is_err());
                         assert!(cmd
                             .get_envs()
-                            .any(|(k, v)| k == "TRURETURING_REPORT_CHECKOUT_FD" && v.is_some()));
+                            .any(|(k, v)| k == "TRURETURING_REPORT_CHECKOUT_FD"
+                                && v.is_some() == (case != "legacy")));
                         return Ok(match case {
                             "lake" => failed,
                             "cancel" => ExitStatus::from_raw(libc::SIGTERM),
@@ -860,6 +980,9 @@ mod native {
                     "complete" => {
                         expected.drain(..2);
                     }
+                    "legacy" => {
+                        expected.remove(0);
+                    }
                     "members" | "ascii" => expected.truncate(1),
                     "lake" | "cancel" => expected.truncate(2),
                     "pack" | "short" | "digest" | "header" | "members-differ" => {
@@ -870,7 +993,7 @@ mod native {
                 assert_eq!(calls.into_inner(), expected, "{case} {result:?}");
                 assert_eq!(
                     result.is_ok(),
-                    matches!(case, "partial" | "complete" | "empty"),
+                    matches!(case, "partial" | "legacy" | "complete" | "empty"),
                     "{case} {result:?}"
                 );
                 if case == "pack" {

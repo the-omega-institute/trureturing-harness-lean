@@ -80,6 +80,7 @@ mod publish_operand;
 #[allow(dead_code)]
 #[path = "../../../compiler-cache/src/receipt_selection.rs"]
 mod receipt_selection;
+mod report_action;
 mod report_submit;
 mod session_control;
 mod session_reader;
@@ -131,6 +132,17 @@ mod units;
 mod wave;
 mod wave_inputs;
 mod worker_install;
+#[allow(dead_code, unused_imports)]
+#[path = "../../compiled-judge-runtime/src/workspace.rs"]
+mod workspace;
+
+// The shared activation code never inherits another installer's inventory.
+#[cfg(not(verus_keep_ghost))]
+const CLEAR_CACHE_ENV: [&str; 3] = [
+    "TRURETURING_CACHE_RUNTIME_HOST",
+    "TRURETURING_CACHE_RUNTIME_FILES",
+    "TRURETURING_CACHE_RUNTIME_PACKAGE",
+];
 
 // The original Report distribution has no program digest in its provenance.
 #[cfg(not(verus_keep_ghost))]
@@ -189,6 +201,15 @@ fn main() -> std::process::ExitCode {
             Entry::Run(report_cache::restore_units),
         ),
         (b"report-restore-base", Entry::Run(final_report::run)),
+        (b"report-action", Entry::Run(report_action::run)),
+        (b"report-seed", Entry::Run(report_cache::seed::run)),
+        (b"report-backfill", Entry::Run(report_cache::backfill::run)),
+        (b"report-restore", Entry::Run(report_cache::restore::run)),
+        (
+            b"report-restore-compilers",
+            Entry::Run(report_cache::restore::compilers::run),
+        ),
+        (b"report-restore-pr", Entry::Run(report_cache::restore::pr)),
         (b"report-coordinate", Entry::Run(coordinator::run)),
         (b"report-reuse", Entry::Run(report_cache::reuse::run)),
         (b"report-publish", Entry::Run(report_cache::publish::run)),
@@ -240,11 +261,20 @@ fn main() -> std::process::ExitCode {
     let usage = "Usage: trureturing-compiled-judge-runtime REPORT_COMMAND";
     let args: Vec<_> = env::args_os().skip(1).collect();
     let bytes: Vec<_> = args.iter().map(|s| s.as_bytes()).collect();
-    // All other publisher commands accept only their verb. The ordinary
-    // worker carries its original, fixed argument vector through both launchers.
+    // Accept only the fixed worker and Action argument vectors.
     let command = match bytes.as_slice() {
         [b"report-publish", tail @ ..] if report_publish::work(tail) => &bytes[..1],
         [b"report-publish", ..] => &bytes[..0],
+        [b"report-seed", b"--plan", _, b"--lane", _]
+        | [b"report-backfill", b"--source", _]
+        | [b"report-restore" | b"report-restore-compilers" | b"report-restore-pr", _] => {
+            &bytes[..1]
+        }
+        [b"report-seed"
+        | b"report-backfill"
+        | b"report-restore"
+        | b"report-restore-compilers"
+        | b"report-restore-pr", ..] => &bytes[..0],
         other => other,
     };
     let Some(i) = selection::command(command, &entries.map(|(name, _)| name)) else {
@@ -269,7 +299,17 @@ fn main() -> std::process::ExitCode {
         Entry::Cache => return report_cache::run(),
         Entry::Run(run) => {
             if let Err(error) = run() {
-                eprintln!("{}: {error}", args[0].to_string_lossy());
+                if args[0] == "report-action" {
+                    let message: String = error
+                        .to_string()
+                        .chars()
+                        .take_while(|&c| c != '?')
+                        .take(220)
+                        .collect();
+                    eprintln!("Report cache operation failed: {message}");
+                } else {
+                    eprintln!("{}: {error}", args[0].to_string_lossy());
+                }
                 return ExitCode::FAILURE;
             }
         }

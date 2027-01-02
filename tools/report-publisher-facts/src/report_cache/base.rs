@@ -411,6 +411,7 @@ mod native {
     pub(crate) struct Reader {
         http: Http,
         compiler: Option<CompilerTransport>,
+        trace_tag_retries: bool,
         repo: String,
         credential: String,
         deadline: Instant,
@@ -530,6 +531,19 @@ mod native {
             Self::connect(deadline, true)
         }
 
+        pub(in crate::report_cache) fn for_scoped_compilers() -> Result<Self> {
+            let mut reader = Self::new()?;
+            reader.http.preserve_resets();
+            reader.compiler = Some(CompilerTransport::scoped());
+            Ok(reader)
+        }
+
+        pub(crate) fn for_backfill() -> Result<Self> {
+            let mut reader = Self::new()?;
+            reader.trace_tag_retries = true;
+            Ok(reader)
+        }
+
         pub(crate) fn for_listing(deadline: Instant) -> Result<Self> {
             Self::connect(deadline, false)
         }
@@ -609,6 +623,7 @@ mod native {
             Self {
                 http,
                 compiler: None,
+                trace_tag_retries: false,
                 repo,
                 credential,
                 deadline,
@@ -652,7 +667,10 @@ mod native {
             self.compiler.as_ref()?.summary()
         }
 
-        fn api(&self, path: &str) -> std::result::Result<Value, Failure> {
+        pub(in crate::report_cache) fn api(
+            &self,
+            path: &str,
+        ) -> std::result::Result<Value, Failure> {
             use super::super::transport::Endpoint;
             let release = path.starts_with("releases/tags/");
             let endpoint = if super::worker_catalog(
@@ -702,7 +720,13 @@ mod native {
                 |delay, error| {
                     if endpoint == super::super::transport::Endpoint::Listing {
                         eprintln!("Retrying Report backfill GET {path} in {}s after a transient read failure.", delay.as_secs());
-                    } else if self.compiler.is_some() {
+                    } else if self
+                        .compiler
+                        .as_ref()
+                        .is_some_and(CompilerTransport::is_scoped)
+                    {
+                        eprintln!("{}", tag_retry(path, delay, error));
+                    } else if self.trace_tag_retries || self.compiler.is_some() {
                         println!("{}", tag_retry(path, delay, error));
                     }
                     thread::sleep(delay);
@@ -1229,6 +1253,10 @@ mod native {
             Ok(slot.insert(reader))
         }
 
+        pub(in crate::report_cache) fn accepted(&self, tag: &str) -> Result<bool> {
+            Ok(self.wave_index(tag, false)?.is_some())
+        }
+
         fn wave_index(&self, tag: &str, compiler: bool) -> Result<Option<(Catalog, Entry)>> {
             let source = version_source(tag, !compiler, false)?;
             let page = match self.api(&format!("releases/tags/{tag}")) {
@@ -1288,7 +1316,10 @@ mod native {
             Ok(Some((assets, meta)))
         }
 
-        fn wave_catalog(&mut self, tag: &str) -> Result<Option<Catalog>> {
+        pub(in crate::report_cache) fn wave_catalog(
+            &mut self,
+            tag: &str,
+        ) -> Result<Option<Catalog>> {
             if self.absent.contains(tag) {
                 return Ok(None);
             }
@@ -1340,17 +1371,7 @@ mod native {
         }
 
         fn published(&mut self, tag: &str) -> Result<Option<Value>> {
-            let Some((assets, meta)) = self.wave_index(tag, true)? else {
-                return Ok(None);
-            };
-            let source = version_source(tag, false, false)?;
-            let reference = self.api(&format!("git/ref/tags/{tag}"))?;
-            if reference["object"]["type"] != "commit" || reference["object"]["sha"] != source {
-                return Err("module tag differs from its claimed source".into());
-            }
-            self.absent.remove(tag);
-            self.catalogs.insert(tag.to_owned(), assets);
-            self.index_file(tag, true, meta).map(Some)
+            self.publication(tag, true)
         }
 
         fn confirmed(&mut self, compiler: bool, _group: &str, row: &Value) -> Result<bool> {
@@ -1378,6 +1399,78 @@ mod native {
     }
 
     impl Reader {
+        pub(in crate::report_cache) fn publication(
+            &mut self,
+            tag: &str,
+            compiler: bool,
+        ) -> Result<Option<Value>> {
+            let Some((assets, meta)) = self.wave_index(tag, compiler)? else {
+                return Ok(None);
+            };
+            let source = version_source(tag, !compiler, false)?;
+            let reference = self.api(&format!("git/ref/tags/{tag}"))?;
+            if reference["object"]["type"] != "commit" || reference["object"]["sha"] != source {
+                return Err("module tag differs from its claimed source".into());
+            }
+            self.absent.remove(tag);
+            self.catalogs.insert(tag.to_owned(), assets);
+            self.index_file(tag, compiler, meta).map(Some)
+        }
+
+        pub(in crate::report_cache) fn require_tag(
+            &self,
+            version: &str,
+            source: &str,
+        ) -> Result<()> {
+            if version_source(
+                version,
+                version.ends_with("-report") || version.contains("-report-part-"),
+                true,
+            )? != source
+            {
+                return Err("unexpected source tag".into());
+            }
+            let row = self.api(&format!("git/ref/tags/{version}"))?;
+            if !super::owner_ref(
+                version.as_bytes(),
+                source.as_bytes(),
+                row["ref"].as_str().unwrap_or_default().as_bytes(),
+                row["object"]["type"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .as_bytes(),
+                row["object"]["sha"].as_str().unwrap_or_default().as_bytes(),
+            ) {
+                return Err("early report tag differs from its source".into());
+            }
+            Ok(())
+        }
+
+        pub(in crate::report_cache) fn document(
+            &mut self,
+            version: &str,
+            name: &str,
+        ) -> Result<Option<Value>> {
+            let report = match name {
+                "report-progress-v1.json" | "report-compiler-owners-v1.json" => true,
+                "compiler-plan-v2.json" | "compiler-plan-v1.json" => false,
+                _ => return Err("unknown module publication document".into()),
+            };
+            version_source(version, report, false)?;
+            let assets = self.wave_catalog(version)?;
+            let asset = assets.as_ref().and_then(|rows| rows.get(name));
+            let Some(asset) = asset.filter(|r| !(r["state"] == "starter" && r["size"] == 0)) else {
+                return Ok(None);
+            };
+            let meta = wave_entry(asset)?;
+            let mut file = tempfile::tempfile()?;
+            self.fetch(version, name, meta, &file)?;
+            file.rewind()?;
+            let mut data = Vec::new();
+            file.read_to_end(&mut data)?;
+            Ok(Some(unique_json::decode(&data)?))
+        }
+
         fn read_layout(
             &mut self,
             version: &str,
@@ -1480,6 +1573,23 @@ mod native {
             size: u64,
             dest: &fs::File,
         ) -> Result<()> {
+            self.read_shard(combined, version, asset, key, sha, size, dest)
+                .map(drop)
+        }
+    }
+
+    impl Reader {
+        // A scoped restore records the transport that supplied each shard.
+        pub(in crate::report_cache) fn read_shard(
+            &mut self,
+            combined: bool,
+            version: &str,
+            asset: &str,
+            key: &str,
+            sha: &str,
+            size: u64,
+            dest: &fs::File,
+        ) -> Result<bool> {
             version_source(version, !combined, true)?;
             if !segment(asset)
                 || !super::complete(false, true, policy::report_digest(sha.as_bytes()), size)
@@ -1489,7 +1599,8 @@ mod native {
             if self.deadline <= Instant::now() {
                 return Err(Failure::unavailable("Release operation deadline exhausted").into());
             }
-            super::resolve(self.cached(key, sha, size, dest)?, || {
+            let cached = self.cached(key, sha, size, dest)?;
+            super::resolve(cached, || {
                 // Only the compiler index requires publication. A pinned
                 // physical part may be a non-draft prerelease in either format.
                 // A mutable prerelease may disappear between confirmation
@@ -1504,7 +1615,8 @@ mod native {
                 }
                 self.fetch(version, asset, meta, dest)
             })?;
-            self.verified_read()
+            self.verified_read()?;
+            Ok(cached)
         }
     }
 

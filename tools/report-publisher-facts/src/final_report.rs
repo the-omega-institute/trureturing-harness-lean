@@ -157,7 +157,7 @@ fn finish_prefix<E>(
 // still read in full, in the same order, with no following group in flight.
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn total(sizes: Seq<u64>, n: nat) -> nat
+    pub(crate) open spec fn total(sizes: Seq<u64>, n: nat) -> nat
         decreases n
     {
         if n == 0 {0} else { total(sizes, (n-1) as nat) + sizes[n-1] as nat }
@@ -167,7 +167,7 @@ verus! {
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     ensures ok == (sizes.len() > 1 && total(sizes@,sizes.len() as nat) <= 1073741824),
 ))]
-fn prefetch(sizes: &[u64]) -> bool {
+pub(crate) fn prefetch(sizes: &[u64]) -> bool {
     let mut remaining = 1073741824u64;
     let mut fits = true;
     let mut i = 0;
@@ -1888,6 +1888,10 @@ mod native {
     // The launcher feeds the selected plan through an already opened file.
     // Neither format accepted by report-restore-base can invoke this driver.
     pub(crate) fn publish() -> Result<()> {
+        final_group::supervised(publish_lane)
+    }
+
+    fn publish_lane() -> Result<()> {
         let root = env::current_dir()?;
         let worker = final_group::Worker::installed(&root)?;
         let lane = env::var("MODULE_LANE")?.parse::<usize>()?;

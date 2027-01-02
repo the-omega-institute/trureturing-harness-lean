@@ -49,10 +49,10 @@ fn fact_name(name: &[u8]) -> bool {
 
 #[cfg(not(verus_keep_ghost))]
 pub(super) use native::compose;
-#[cfg(not(verus_keep_ghost))]
-pub(in crate::report_cache) use native::fatal;
 #[cfg(all(test, not(verus_keep_ghost)))]
 use native::prepare;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::report_cache) use native::{fatal, read_fact};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -181,6 +181,19 @@ mod native {
         inspector: Option<File>,
         keys: Keys,
         parents: Graph,
+    }
+
+    pub(in crate::report_cache) fn read_fact(
+        root: &Path,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<Value>> {
+        let store = Store {
+            inspector: inspector(root)?,
+            keys: Keys::from([(name.into(), key.into())]),
+            parents: Graph::new(),
+        };
+        Ok(store.read(name)?.map(|bundle| bundle.decoded))
     }
 
     struct Bundle {

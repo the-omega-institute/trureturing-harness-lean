@@ -6,6 +6,7 @@ mod addresses;
 mod asset_transport;
 #[cfg(any(test, verus_keep_ghost))]
 mod asset_transport_tests;
+pub(crate) mod backfill;
 pub(crate) mod base;
 mod batch;
 #[cfg(not(verus_keep_ghost))]
@@ -50,6 +51,8 @@ mod publish_compilers;
 mod publish_inspector;
 mod publish_inventory;
 mod publish_progress;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use publish_progress::write_checked;
 mod publish_ready;
 mod warm;
 pub(crate) mod warm_session;
@@ -60,12 +63,14 @@ mod read;
 mod receipt;
 mod release;
 pub(crate) mod request;
+pub(crate) mod restore;
 pub(crate) mod reuse;
 mod reuse_groups;
 mod reuse_inputs;
 mod reuse_restore;
 mod reuse_units;
 mod sdk;
+pub(crate) mod seed;
 #[cfg(any(test, verus_keep_ghost))]
 mod service_tests;
 mod transport;

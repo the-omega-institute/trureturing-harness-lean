@@ -3,7 +3,8 @@
 pub(crate) use native::run;
 #[cfg(not(verus_keep_ghost))]
 pub(super) use native::{
-    local_hashes, matches_layout, parent_answer, supervised, Lane, Names, Recovery, Result,
+    local_hashes, matches_layout, parent_answer, supervised, supervised_in, Lane, Names, Recovery,
+    Result,
 };
 
 #[cfg(not(verus_keep_ghost))]
@@ -334,6 +335,24 @@ mod native {
         child: impl FnOnce() -> Result<()>,
         on_cancel: impl FnOnce() -> Result<F>,
     ) -> Result<()> {
+        supervised_in(marker, verb, child, |command| {
+            let cleanup = on_cancel()?;
+            let scratch = tempfile::Builder::new()
+                .prefix(&format!("{verb}-"))
+                .tempdir()?;
+            command.args(env::args_os().skip(1));
+            Ok((scratch, cleanup))
+        })
+    }
+
+    // Report checkout also needs the supervisor to own a frozen PR selection
+    // and the installation stage, which must be on the checkout filesystem.
+    pub(in crate::report_cache) fn supervised_in<F: FnOnce() -> Result<()>>(
+        marker: &str,
+        verb: &str,
+        child: impl FnOnce() -> Result<()>,
+        prepare: impl FnOnce(&mut std::process::Command) -> Result<(tempfile::TempDir, F)>,
+    ) -> Result<()> {
         if let Some(id) = env::var_os(marker) {
             let parent = rustix::process::getppid().ok_or("missing Report supervisor")?;
             if id != std::ffi::OsStr::new(&parent.as_raw_nonzero().get().to_string()) {
@@ -342,13 +361,9 @@ mod native {
             return child();
         }
         let mask = crate::report_shard::InstallMask::block()?;
-        let cleanup = on_cancel()?;
-        let scratch = tempfile::Builder::new()
-            .prefix(&format!("{verb}-"))
-            .tempdir()?;
         let mut command = std::process::Command::new(env::current_exe()?);
+        let (scratch, cleanup) = prepare(&mut command)?;
         command
-            .args(env::args_os().skip(1))
             .env(marker, std::process::id().to_string())
             .env("TMPDIR", scratch.path().canonicalize()?);
         let result = crate::coordinator_io::supervised(&mask, &mut command, verb);

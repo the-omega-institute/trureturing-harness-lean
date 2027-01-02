@@ -23,6 +23,8 @@ mod command;
 mod lane;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use command::run;
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::report_cache) use command::{Inspector, LegacyStage};
 
 #[cfg(any(test, verus_keep_ghost))]
 mod tests;

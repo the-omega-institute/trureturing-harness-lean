@@ -35,14 +35,28 @@ mod native {
         let mut output = io::stdout().lock();
         let (roots, members, parents): (Names, Names, Graph) =
             serde_json::from_str(&input.next().ok_or("missing report graph")??)?;
-        let mut pending: Names = roots.intersection(&members).cloned().collect();
+        let (visited, covered) = traverse(&roots, &members, &parents, |pending| {
+            writeln!(output, "{}", json!({"request":pending}))?;
+            output.flush()?;
+            Ok(serde_json::from_str(
+                &input.next().ok_or("missing report lookup reply")??,
+            )?)
+        })?;
+        writeln!(output, "{}", json!({"visited":visited,"covered":covered}))?;
+        Ok(())
+    }
+
+    pub(crate) fn traverse(
+        roots: &Names,
+        members: &Names,
+        parents: &Graph,
+        mut fetch: impl FnMut(&Names) -> Result<Graph, Box<dyn Error>>,
+    ) -> Result<(Names, Names), Box<dyn Error>> {
+        let mut pending: Names = roots.intersection(members).cloned().collect();
         let mut visited = Names::new();
         let mut covered = Names::new();
         while !pending.is_empty() {
-            writeln!(output, "{}", json!({"request":pending}))?;
-            output.flush()?;
-            let hits: Graph =
-                serde_json::from_str(&input.next().ok_or("missing report lookup reply")??)?;
+            let hits = fetch(&pending)?;
             for (name, rows) in &hits {
                 if !super::report_hit(pending.contains(name), rows.contains(name)) {
                     return Err("unexpected or incomplete report cache hit".into());
@@ -81,7 +95,6 @@ mod native {
                 }
             }
         }
-        writeln!(output, "{}", json!({"visited":visited,"covered":covered}))?;
-        Ok(())
+        Ok((visited, covered))
     }
 }

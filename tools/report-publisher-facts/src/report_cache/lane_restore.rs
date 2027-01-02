@@ -130,6 +130,8 @@ fn extend<K: Copy>(s: &mut Vec<K>, deps: &[K]) {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub(super) use native::install_facets;
+#[cfg(not(verus_keep_ghost))]
 pub(crate) use native::{members, prepare, Facets, Imports};
 
 #[cfg(not(verus_keep_ghost))]
@@ -407,8 +409,31 @@ mod native {
         }
         // The installer restores a pending signal after the directory drops.
         let mut installer = Installer::protected(root, modules, false);
+        hits.extend(install_facets(
+            &mut installer,
+            mathlib,
+            keys,
+            attempt,
+            false,
+        )?);
+        Ok(hits)
+    }
+
+    pub(in crate::report_cache) fn install_facets(
+        installer: &mut Installer<'_>,
+        mathlib: &str,
+        keys: BTreeMap<&str, &String>,
+        attempt: &mut Attempt<'_>,
+        standalone: bool,
+    ) -> Result<Names> {
+        let mut hits = Names::new();
         let dir = tempfile::tempdir()?;
-        let receipts = Batch::facets(dir.path(), keys.keys().copied().collect(), attempt)?;
+        let receipts = Batch::facets(
+            dir.path(),
+            keys.keys().copied().collect(),
+            attempt,
+            standalone,
+        )?;
         for (key, receipt) in receipts
             .as_object()
             .ok_or("invalid Report facet receipts")?

@@ -188,8 +188,14 @@ mod cases {
         let help = invoke(install, "--help", b"");
         assert!(help.status.success() && help.stderr.is_empty());
         let words = String::from_utf8(help.stdout).unwrap();
-        // The protected action checks the words independently for each phase.
+        // Historical callers still inspect the installed command list.
         for name in [
+            "report-action",
+            "report-restore",
+            "report-restore-pr",
+            "report-restore-compilers",
+            "report-seed",
+            "report-backfill",
             "report-publisher-bindings",
             "report-cache",
             "report-cache-batch",

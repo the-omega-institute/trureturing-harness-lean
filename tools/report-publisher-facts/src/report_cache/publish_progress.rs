@@ -72,7 +72,9 @@ fn settle(published: usize, ready: usize, count: usize, total: usize) -> Option<
 mod tests;
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) use native::{line, write_checked, Progress};
+pub(crate) use native::write_checked;
+#[cfg(not(verus_keep_ghost))]
+pub(super) use native::{line, Progress};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -267,7 +269,7 @@ mod native {
         Ok(stdout(bytes, &AtomicBool::new(false), None)?)
     }
 
-    pub(in crate::report_cache) fn write_checked(bytes: &[u8], mask: &InstallMask) -> Result<()> {
+    pub(crate) fn write_checked(bytes: &[u8], mask: &InstallMask) -> Result<()> {
         Ok(stdout(bytes, &AtomicBool::new(false), Some(mask))?)
     }
 

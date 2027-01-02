@@ -80,7 +80,7 @@ fn refresh(interrupted: bool, due: bool, gaps: bool, watermark: bool) -> Refresh
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use reader::run;
 #[cfg(not(verus_keep_ghost))]
-pub(super) use reader::Assigned;
+pub(super) use reader::{Assigned, Backfill};
 
 #[cfg(not(verus_keep_ghost))]
 mod reader {
@@ -373,6 +373,32 @@ mod reader {
     // Start the refresh interval at the handshake, before the worker
     // checks its compiler parent. The ordinary worker polls only once.
     pub(in crate::report_cache) struct Assigned(Reader, Instant);
+
+    // A backfill starts with a cheap poll. It scans the descending inventory
+    // only once and only if a requested receipt is still missing.
+    pub(in crate::report_cache) struct Backfill(Reader, Github);
+
+    impl Backfill {
+        pub(in crate::report_cache) fn new(deadline: Instant) -> Self {
+            Self(
+                Reader::new(None, Instant::now()),
+                Github {
+                    http: Http::new(),
+                    deadline,
+                },
+            )
+        }
+
+        pub(in crate::report_cache) fn entries(&mut self) -> Result<Value> {
+            self.0.poll(&self.1);
+            serde_json::to_value(&self.0.data.entries)
+                .map_err(|_| Failure::invalid("compiler inventory output failed"))
+        }
+
+        pub(in crate::report_cache) fn snapshot(&mut self) -> Result<()> {
+            self.0.snapshot(&self.1, &mut io::sink())
+        }
+    }
 
     impl Assigned {
         pub(in crate::report_cache) fn new(snapshot: &Value, deadline: Instant) -> Result<Self> {

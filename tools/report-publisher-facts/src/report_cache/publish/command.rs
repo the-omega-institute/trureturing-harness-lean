@@ -154,14 +154,14 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) enum Inspector {
+pub(in crate::report_cache) enum Inspector {
     Worker(PathBuf),
     Script(PathBuf, PathBuf),
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Inspector {
-    fn stage(root: &Path) -> IoResult<(PathBuf, PathBuf)> {
+    pub(in crate::report_cache) fn stage(root: &Path) -> IoResult<(PathBuf, PathBuf)> {
         let worker = PathBuf::from(env::var("TRURETURING_REPORT_WORKER_RUNTIME")?);
         let runtime = worker.canonicalize()?;
         let stage = env::split_paths(&env::var_os("PATH").ok_or("missing Report path")?)
@@ -517,7 +517,7 @@ pub(crate) fn run() -> IoResult<()> {
 // terminates that group on cancellation, so the launcher cannot drop its
 // TempDir. Pin that one directory before starting the supervised child.
 #[cfg(not(verus_keep_ghost))]
-pub(super) struct LegacyStage {
+pub(in crate::report_cache) struct LegacyStage {
     path: PathBuf,
     directory: fs::File,
     runtime: PathBuf,
@@ -526,7 +526,7 @@ pub(super) struct LegacyStage {
 
 #[cfg(not(verus_keep_ghost))]
 impl LegacyStage {
-    pub(super) fn open(path: PathBuf, runtime: PathBuf) -> IoResult<Self> {
+    pub(in crate::report_cache) fn open(path: PathBuf, runtime: PathBuf) -> IoResult<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let directory = fs::File::options()
             .read(true)
@@ -565,7 +565,7 @@ impl LegacyStage {
         Ok(())
     }
 
-    pub(super) fn cleanup(self) -> IoResult<()> {
+    pub(in crate::report_cache) fn cleanup(self) -> IoResult<()> {
         self.validate()?;
         for name in self.names {
             rustix::fs::unlinkat(&self.directory, name, rustix::fs::AtFlags::empty())?;

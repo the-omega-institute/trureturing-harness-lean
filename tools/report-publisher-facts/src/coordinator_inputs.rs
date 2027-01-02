@@ -57,7 +57,7 @@ fn apply_poll<K: Ord, T>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{discover, Releases, Selection};
+pub(crate) use native::{discover, receipt_rows, Releases, Selection};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -77,6 +77,48 @@ mod native {
     type Rows = BTreeMap<String, Value>;
     type Pairs = Vec<(String, Value)>;
     const MISSING: &str = "invalid report-inherited-compilers response";
+
+    pub(crate) fn receipt_rows(
+        plan: &Value,
+        entries: Option<&Value>,
+        parts: &[Value],
+    ) -> Result<(
+        Vec<String>,
+        crate::receipt_selection::runtime::Selected,
+        Value,
+        Value,
+    )> {
+        let empty = serde_json::Map::new();
+        let cache = match entries {
+            Some(v) => v.as_object().ok_or("invalid compiler inventory")?,
+            None => &empty,
+        };
+        let mut order = Vec::new();
+        let selected = observed_selection(plan, cache, parts, |key| order.push(key.to_owned()))
+            .ok_or("invalid compiler receipt graph or checkpoint")?;
+        let sizes: Vec<_> = cache
+            .iter()
+            .map(|(id, row)| json!({"id":id,"bytes":row["bytes"]}))
+            .collect();
+        let mut raw = complete_rows(plan, &selected, &Value::Array(sizes), parts)?;
+        for key in &order {
+            let row = &mut raw[key];
+            if row.get("physical").is_none() {
+                let entry = &cache[field(row, "cache_id")?];
+                for (k, v) in entry.as_object().ok_or("invalid compiler cache entry")? {
+                    if row.get(k).is_some()
+                        && matches!(k.as_str(), "cache_id" | "sha256" | "bytes" | "version")
+                        && row[k] != *v
+                    {
+                        return Err("conflicting compiler cache entry".into());
+                    }
+                    row[k] = v.clone();
+                }
+            }
+        }
+        let verified = checked(plan, &raw)?;
+        Ok((order, selected, raw, verified))
+    }
 
     pub(crate) trait Releases {
         fn checkpoints(&mut self, plan: &Value) -> Result<Vec<Value>>;
@@ -174,36 +216,7 @@ mod native {
             parts: Vec<Value>,
             splits: impl FnOnce(&Value) -> Result<Rows>,
         ) -> Result<Pairs> {
-            let empty = serde_json::Map::new();
-            let cache = match entries {
-                Some(v) => v.as_object().ok_or("invalid compiler inventory")?,
-                None => &empty,
-            };
-            let mut order = Vec::new();
-            let selected =
-                observed_selection(plan, cache, &parts, |key| order.push(key.to_owned()))
-                    .ok_or("invalid compiler receipt graph or checkpoint")?;
-            let sizes: Vec<_> = cache
-                .iter()
-                .map(|(id, row)| json!({"id":id,"bytes":row["bytes"]}))
-                .collect();
-            let mut raw = complete_rows(plan, &selected, &Value::Array(sizes), &parts)?;
-            for key in &order {
-                let row = &mut raw[key];
-                if row.get("physical").is_none() {
-                    let entry = &cache[field(row, "cache_id")?];
-                    for (k, v) in entry.as_object().ok_or("invalid compiler cache entry")? {
-                        if row.get(k).is_some()
-                            && matches!(k.as_str(), "cache_id" | "sha256" | "bytes" | "version")
-                            && row[k] != *v
-                        {
-                            return Err("conflicting compiler cache entry".into());
-                        }
-                        row[k] = v.clone();
-                    }
-                }
-            }
-            let mut verified = checked(plan, &raw)?;
+            let (order, selected, mut raw, mut verified) = receipt_rows(plan, entries, &parts)?;
             let mut expected = json!({});
             if !parts.is_empty() {
                 let ready = assembly_rows(plan, &selected, true)?;

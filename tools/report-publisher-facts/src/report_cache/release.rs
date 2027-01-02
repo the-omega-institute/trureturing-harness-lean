@@ -132,6 +132,7 @@ pub(super) struct CompilerTransport {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
 struct Counts {
+    scoped: bool,
     api_get: AtomicU64,
     asset_bytes_read: AtomicU64,
     asset_payload_get: AtomicU64,
@@ -140,6 +141,18 @@ struct Counts {
 
 #[cfg(not(verus_keep_ghost))]
 impl CompilerTransport {
+    pub(super) fn scoped() -> Self {
+        let counts = Counts::new(true);
+        Self {
+            counts: std::sync::Arc::new(counts),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_scoped(&self) -> bool {
+        self.counts.scoped
+    }
+
     pub(super) fn api_get(&self) {
         self.counts.api_get.fetch_add(1, Relaxed);
     }
@@ -161,7 +174,21 @@ impl CompilerTransport {
 
 #[cfg(not(verus_keep_ghost))]
 impl Counts {
+    fn new(scoped: bool) -> Self {
+        Self {
+            scoped,
+            api_get: AtomicU64::new(0),
+            asset_bytes_read: AtomicU64::new(0),
+            asset_payload_get: AtomicU64::new(0),
+            asset_redirect_get: AtomicU64::new(0),
+        }
+    }
+
     fn summary(&self) -> Option<String> {
+        // The scoped launcher promises a single JSON receipt on stdout.
+        if self.scoped {
+            return None;
+        }
         let fields: Vec<_> = [
             ("api_get", &self.api_get),
             ("asset_bytes_read", &self.asset_bytes_read),
@@ -425,6 +452,11 @@ impl Asset<'_> {
                 // The Report publisher refreshes every unsigned redirect
                 // request. Never rewrite the CDN's signed query.
                 let url = signed.clone().unwrap_or_else(|| {
+                    // #837 starts with a plain URL and adds ?retry only
+                    // after a signed location has expired.
+                    if self.compiler.is_some_and(CompilerTransport::is_scoped) {
+                        return format!("{endpoint}{refresh}");
+                    }
                     let separator = if refresh.is_empty() { '?' } else { '&' };
                     let nonce = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -691,6 +723,39 @@ mod tests {
             .status(code)
             .body(Body::builder().data(data))
             .unwrap()
+    }
+
+    #[test]
+    fn scoped_compilers_use_plain_release_urls_until_a_signed_redirect_expires() {
+        let compiler = CompilerTransport::scoped();
+        let digest = format!("{:x}", Sha256::digest(b"123456"));
+        let current = Asset {
+            compiler: Some(&compiler),
+            ..asset(&digest)
+        };
+        let dest = tempfile::tempfile().unwrap();
+        let mut count = 0;
+        current
+            .transfer(
+                &dest,
+                Instant::now() + Duration::from_secs(300),
+                |request| {
+                    count += 1;
+                    if count == 1 {
+                        assert!(!request.api);
+                        assert!(!request.url.contains('?'));
+                        Ok(bytes(403, "denied"))
+                    } else {
+                        assert!(request.api);
+                        assert!(!request.url.contains('?'));
+                        Ok(bytes(200, "123456"))
+                    }
+                },
+                |_| panic!("unexpected retry"),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(compiler.summary().is_none());
     }
 
     #[test]

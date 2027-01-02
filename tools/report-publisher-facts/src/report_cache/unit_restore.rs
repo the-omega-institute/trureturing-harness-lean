@@ -35,6 +35,13 @@ struct Request {
     projection_receipts: bool,
 }
 
+pub(super) struct Selection<'a> {
+    pub(super) units: &'a [(String, Value)],
+    pub(super) wanted: &'a Names,
+    pub(super) addresses: Option<&'a BTreeMap<String, Value>>,
+    pub(super) fact_keys: Option<&'a BTreeMap<String, String>>,
+}
+
 // A completed miss belongs to the same request session as a completed download.
 // Neither the download directory nor its receipts come from the caller.
 pub(super) struct Downloads {
@@ -91,13 +98,33 @@ impl Downloads {
         request: &Request,
         attempt: &mut batch::Attempt<'_>,
         environment: &impl Fn(&str) -> String,
+        install: impl FnMut(&Path, &Value, &Value, &Names) -> Result<Names>,
+    ) -> Result<Names> {
+        self.selected(
+            Selection {
+                units: &request.units,
+                wanted: &request.wanted,
+                addresses: request.addresses.as_ref(),
+                fact_keys: request.fact_keys.as_ref(),
+            },
+            attempt,
+            environment,
+            install,
+        )
+    }
+
+    pub(super) fn selected(
+        &mut self,
+        request: Selection<'_>,
+        attempt: &mut batch::Attempt<'_>,
+        environment: &impl Fn(&str) -> String,
         mut install: impl FnMut(&Path, &Value, &Value, &Names) -> Result<Names>,
     ) -> Result<Names> {
         let mut owners = Owners::new(
-            &request.units,
-            &request.wanted,
-            request.addresses.as_ref(),
-            request.fact_keys.as_ref(),
+            request.units,
+            request.wanted,
+            request.addresses,
+            request.fact_keys,
         )?;
         let mut restored = Names::new();
         loop {

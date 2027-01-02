@@ -394,6 +394,7 @@ pub(crate) mod runtime {
         owner: impl Fn(&str) -> (bool, bool),
         manifest: &BTreeMap<String, Value>,
         modules: &Value,
+        scoped: bool,
     ) -> Result<Selection> {
         let mut selected = BTreeMap::new();
         let mut skipped = BTreeSet::new();
@@ -463,7 +464,10 @@ pub(crate) mod runtime {
                 skipped.insert(name);
                 continue;
             }
-            match output_choice(complete_outputs(name, entry, &paths, traces), candidate) {
+            match output_choice(
+                complete_outputs(name, entry, &paths, traces),
+                candidate && !scoped,
+            ) {
                 RestoreChoice::Use => (),
                 RestoreChoice::Skip => {
                     skipped.insert(name);
@@ -1114,7 +1118,61 @@ pub(crate) mod runtime {
             checkpoint: impl Fn() -> io::Result<()>,
             accepted: impl FnMut(&str, &Value) -> Result<()>,
         ) -> Result<Installed> {
-            let checked = inspect_archive(self.row, archive, true)?;
+            self.install_mode(
+                archive, owner, recheck, read, verify, checkpoint, accepted, false,
+            )
+        }
+
+        // A scoped Lake seed may import a plain primary variant from a richer
+        // historical build. Validate its bytes and its Lake trace before adoption.
+        #[allow(dead_code)]
+        pub(crate) fn install_scoped(
+            &self,
+            archive: fs::File,
+            read: impl FnOnce(&[&PathBuf], &[&PathBuf]) -> Result<Vec<String>>,
+            checkpoint: impl Fn() -> io::Result<()>,
+        ) -> Result<Installed> {
+            self.install_mode(
+                archive,
+                |_| (true, false),
+                || Ok(()),
+                read,
+                || Ok(()),
+                checkpoint,
+                |_, _| Ok(()),
+                true,
+            )
+        }
+
+        fn install_mode(
+            &self,
+            archive: fs::File,
+            owner: impl Fn(&str) -> (bool, bool),
+            recheck: impl Fn() -> Result<()>,
+            read: impl FnOnce(&[&PathBuf], &[&PathBuf]) -> Result<Vec<String>>,
+            verify: impl FnOnce() -> Result<()>,
+            checkpoint: impl Fn() -> io::Result<()>,
+            accepted: impl FnMut(&str, &Value) -> Result<()>,
+            scoped: bool,
+        ) -> Result<Installed> {
+            let mut checked = inspect_archive(self.row, archive, true)?;
+            if scoped {
+                for name in &self.request.lake_seeds {
+                    let entry = checked.manifest.get_mut(name).ok_or("missing Lake seed")?;
+                    if entry["plugin_input"] == true
+                        || entry["build"] != self.modules[name]["build"]
+                    {
+                        continue;
+                    }
+                    // Filter only after authenticating every archived variant.
+                    entry["extra_builds"] = serde_json::json!([]);
+                    let allowed = declared_paths(name, entry, true, false)?;
+                    entry["paths"]
+                        .as_array_mut()
+                        .ok_or("missing archive paths")?
+                        .retain(|path| path.as_str().is_some_and(|p| allowed.contains(p)));
+                }
+            }
             if self.dest.is_symlink() {
                 return Err("unsafe restore destination".into());
             }
@@ -1129,6 +1187,7 @@ pub(crate) mod runtime {
                         owner,
                         &checked.manifest,
                         modules,
+                        scoped,
                     )?;
                     stage_selected(&checked, &root, &selection.files)?;
                     Ok(selection)
@@ -1137,11 +1196,19 @@ pub(crate) mod runtime {
             )?;
             let mut checks = BackendChecks::default();
             for (name, files) in &selection.files {
+                let seed = scoped && self.request.lake_seeds.contains(name);
+                if seed {
+                    let build = field(&checked.manifest[name], "build")?;
+                    let stem = name.replace('.', "/");
+                    checks
+                        .plugins
+                        .push(root.join(build).join(format!("lib/lean/{stem}.trace")));
+                }
                 checks.collect(
                     &root,
                     name,
                     &checked.manifest[name],
-                    modules[name]["conditional_backends"] == true,
+                    seed || modules[name]["conditional_backends"] == true,
                     files,
                 )?;
             }

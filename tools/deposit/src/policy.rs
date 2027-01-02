@@ -1,13 +1,6 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq))]
-pub enum Membership {
-    Present,
-    Absent,
-    Failed(i32),
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (checker && verifier)
 ))]

@@ -3,6 +3,10 @@ mod archive;
 mod assembly;
 mod canonical;
 mod closure;
+#[path = "../../shared/frozen_membership.rs"]
+mod frozen_membership;
+#[path = "../../shared/frozen_path.rs"]
+mod frozen_path;
 mod gid;
 #[path = "../../../compiler-cache/src/git_inventory.rs"]
 mod git_inventory;
@@ -23,7 +27,8 @@ mod utility;
 
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
-    use crate::policy::{deposit_ready, Membership};
+    use crate::frozen_membership::{record::query, status, Membership};
+    use crate::policy::deposit_ready;
     use crate::state::Mode;
     use std::env;
     use std::ffi::OsString;
@@ -244,7 +249,7 @@ mod deposit {
                 )?;
             }
             match crate::state::membership(Path::new("."), &self.module) {
-                Membership::Failed(status) => return Err(Failure(status)),
+                Membership::Failed => return Err(Failure(2)),
                 Membership::Present => {
                     // Preserve the membership-precheck and skipped-writer notifications.
                     for _ in 0..2 {
@@ -271,25 +276,9 @@ mod deposit {
         let args: Vec<_> = env::args_os().skip(1).collect();
         if let [verb, module] = args.as_slice() {
             if verb == "membership" {
-                let Some((module, path)) = module
-                    .to_str()
-                    .and_then(|m| crate::state::relative_path(m).ok().map(|path| (m, path)))
-                else {
-                    eprintln!("USAGE: StrataLint ledger-frozen --target D5/.../*.lean");
-                    return Err(Failure(2));
-                };
-                let literal = format!(":(literal){path}");
-                let entries = crate::git_inventory::inventory(&[&literal], false).map_err(|e| {
-                    eprintln!("LEDGER_FROZEN_INVALID {e}");
-                    Failure(2)
-                })?;
-                if !entries.contains_key(&path) {
-                    return Err(Failure(1));
-                }
-                return match crate::state::membership(Path::new("."), module) {
-                    Membership::Present => Ok(()),
-                    Membership::Absent => Err(Failure(1)),
-                    Membership::Failed(code) => Err(Failure(code)),
+                return match status(query(module)) {
+                    0 => Ok(()),
+                    code => Err(Failure(code)),
                 };
             }
         }
@@ -546,7 +535,7 @@ fn command_cases() -> &'static str {
 
 #[cfg(test)]
 mod admission_tests {
-    use super::{deposit, policy::Membership, state};
+    use super::{deposit, frozen_membership::Membership, state};
     use std::fs;
 
     #[test]
@@ -583,7 +572,7 @@ mod admission_tests {
             let expected = match code {
                 "0" => Membership::Present,
                 "1" => Membership::Absent,
-                "2" => Membership::Failed(2),
+                "2" => Membership::Failed,
                 _ => panic!("unexpected membership status {code}"),
             };
             assert_eq!(state::membership(root, module), expected, "{case}");

@@ -1,10 +1,10 @@
 name: Lean module deposit
 on:
   pull_request:
-    paths: ['.github/workflows/deposit.yml', 'tools/deposit/**', 'compiler-cache/src/git_inventory.rs', 'compiler-cache/src/lean_imports.rs', 'compiler-cache/src/report_glob.rs', 'tests/deposit.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/deposit.yml', 'tools/deposit/**', 'compiler-cache/src/git_inventory.rs', 'compiler-cache/src/lean_imports.rs', 'compiler-cache/src/report_glob.rs', 'tests/deposit.py', 'tools/shared/frozen_membership.rs', 'tools/shared/frozen_path.rs', '.config/mise/conf.d/**']
   push:
     branches: [dev]
-    paths: ['.github/workflows/deposit.yml', 'tools/deposit/**', 'compiler-cache/src/git_inventory.rs', 'compiler-cache/src/lean_imports.rs', 'compiler-cache/src/report_glob.rs', 'tests/deposit.py', '.config/mise/conf.d/**']
+    paths: ['.github/workflows/deposit.yml', 'tools/deposit/**', 'compiler-cache/src/git_inventory.rs', 'compiler-cache/src/lean_imports.rs', 'compiler-cache/src/report_glob.rs', 'tests/deposit.py', 'tools/shared/frozen_membership.rs', 'tools/shared/frozen_path.rs', '.config/mise/conf.d/**']
 permissions:
   contents: read
 jobs:

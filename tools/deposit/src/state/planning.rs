@@ -70,8 +70,9 @@ pub use runtime::plans;
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::Mode;
+    use crate::frozen_membership::record::{decode, encode, read, Declaration, Record};
     use crate::state::measurement::{run, Official, Report};
-    use crate::state::reader::{decode, encode, read, Declaration, Plan, Record};
+    use crate::state::writer::Plan;
     use crate::truth::Module;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;

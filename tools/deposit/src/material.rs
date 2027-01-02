@@ -161,6 +161,21 @@ mod stream {
     }
 
     #[test]
+    fn empty_statement_still_checks_both_digests() {
+        let row = Header {
+            path: "D5/A.lean".into(),
+            kind: "theorem".into(),
+            name_key: "x".into(),
+            address: "sha256:0585cd9af50587936f99c3add01d6936a1fefaf5c7660b9e1e883ed2d07b6322"
+                .into(),
+            statement_id: "sha256:1b21ceb1b7e75ee06db55a3ab46342a6651b66d375e9401db4ec9af08a111e75"
+                .into(),
+            length: 0,
+        };
+        verify(&mut std::io::empty(), row, &mut [0; 8]).unwrap();
+    }
+
+    #[test]
     fn reject_incomplete_or_invalid_utf8_before_comparing_hashes() {
         let mut buffer = [0; 8];
         for bytes in [b"x".as_slice(), b"y\xff", b"z\xf0"] {

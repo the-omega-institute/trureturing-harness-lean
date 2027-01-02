@@ -27,7 +27,7 @@ mod utility;
 
 #[cfg(not(verus_keep_ghost))]
 mod deposit {
-    use crate::frozen_membership::{record::query, status, Membership};
+    use crate::frozen_membership::Membership;
     use crate::policy::deposit_ready;
     use crate::state::Mode;
     use std::env;
@@ -274,14 +274,6 @@ mod deposit {
 
     pub fn execute() -> Result<(), Failure> {
         let args: Vec<_> = env::args_os().skip(1).collect();
-        if let [verb, module] = args.as_slice() {
-            if verb == "membership" {
-                return match status(query(module)) {
-                    0 => Ok(()),
-                    code => Err(Failure(code)),
-                };
-            }
-        }
         if let [verb, destination, previous] = args.as_slice() {
             if verb == "assemble-publication-report" {
                 return crate::assembly::assemble(
@@ -529,7 +521,7 @@ fn main() {
 
 #[cfg(any(test, verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn command_cases() -> &'static str {
+fn command_fixture() -> &'static str {
     include_str!("../../../tests/deposit.py")
 }
 
@@ -540,16 +532,20 @@ mod admission_tests {
 
     #[test]
     fn ledger_query_matches_command_cases() {
-        let cases = super::command_cases()
+        let stem = super::command_fixture()
             .lines()
-            .find_map(|line| line.strip_prefix("QUERY_CASES = \""))
+            .find_map(|line| line.strip_prefix("MODULE = \""))
             .unwrap()
             .strip_suffix('"')
             .unwrap();
-        let module = "D5/Selected.lean";
-        let mut count = 0;
-        for case in cases.split_whitespace() {
-            let (kind, code) = case.split_once(':').unwrap();
+        let module = &format!("{stem}.lean");
+        for (kind, expected) in [
+            ("missing", Membership::Absent),
+            ("valid", Membership::Present),
+            ("unterminated", Membership::Failed),
+            ("malformed", Membership::Failed),
+            ("symlink", Membership::Failed),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let file = root.join(state::relative_path(module).unwrap());
@@ -569,21 +565,17 @@ mod admission_tests {
                 "symlink" => std::os::unix::fs::symlink("missing", &file).unwrap(),
                 _ => panic!("unknown ledger case {kind}"),
             }
-            let expected = match code {
-                "0" => Membership::Present,
-                "1" => Membership::Absent,
-                "2" => Membership::Failed,
-                _ => panic!("unexpected membership status {code}"),
-            };
-            assert_eq!(state::membership(root, module), expected, "{case}");
+            assert_eq!(state::membership(root, module), expected, "{kind}");
             let confirmed = deposit::confirm_write(root, module).map_err(|e| e.0);
             assert_eq!(
                 confirmed,
-                if code == "0" { Ok(()) } else { Err(1) },
-                "{case}"
+                if expected == Membership::Present {
+                    Ok(())
+                } else {
+                    Err(1)
+                },
+                "{kind}"
             );
-            count += 1;
         }
-        assert_eq!(count, 5);
     }
 }

@@ -22,36 +22,6 @@ pub fn state_membership(readable: bool, found: bool, valid: bool) -> Membership 
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures match answer {
-    Membership::Present => code == 0,
-    Membership::Absent => code == 1,
-    Membership::Failed => code == 2,
-}))]
-pub fn status(answer: Membership) -> i32 {
-    match answer {
-        Membership::Present => 0,
-        Membership::Absent => 1,
-        Membership::Failed => 2,
-    }
-}
-
-// Only a successful miss may bypass record validation and report absence.
-#[cfg_attr(verus_keep_ghost, verus_spec(answer =>
-    requires read.requires(()),
-    ensures match visible {
-        Err(_) => answer == Membership::Failed,
-        Ok(false) => answer == Membership::Absent,
-        Ok(true) => read.ensures((), answer),
-    },
-))]
-fn selected<E>(visible: Result<bool, E>, read: impl Fn() -> Membership) -> Membership {
-    match visible {
-        Err(_) => Membership::Failed,
-        Ok(false) => Membership::Absent,
-        Ok(true) => read(),
-    }
-}
-
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod record {
     use super::{state_membership, Membership};
@@ -301,22 +271,5 @@ pub(crate) mod record {
             eprintln!("LEDGER_FROZEN_INVALID malformed Golden state for {module}");
         }
         outcome
-    }
-
-    // The command queries Git-visible records. The writer also uses membership
-    // directly to check an on-disk record before and after its own writes.
-    pub fn query(module: &std::ffi::OsStr) -> Membership {
-        let Some((module, path)) = module
-            .to_str()
-            .and_then(|m| relative_path(m).ok().map(|path| (m, path)))
-        else {
-            eprintln!("USAGE: StrataLint ledger-frozen --target D5/.../*.lean");
-            return Membership::Failed;
-        };
-        let literal = format!(":(literal){path}");
-        let visible = crate::git_inventory::inventory(&[&literal], false)
-            .map(|entries| entries.contains_key(&path))
-            .inspect_err(|e| eprintln!("LEDGER_FROZEN_INVALID {e}"));
-        super::selected(visible, || membership(Path::new("."), module))
     }
 }

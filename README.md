@@ -25,7 +25,7 @@ Use `trureturing-lean-deposit ledger-align --refresh-annotations --candidate-lea
 
 Run from the consumer repository root. Keep all three executables from the archive together. Both `deposit` and `deposit-uncovered` require the adjacent FILEMAP checker and scoped report verifier, with or without `--packaged`. If either executable is missing, disabled or a symbolic link, the command exits 2 before running Git or Make. These builds no longer run a host StrataLint project or install historical Tools. Existing releases are unchanged.
 
-The standalone `membership` command still works without either companion. It exits silently with 0 for a visible valid record or 1 for an absent record. Invalid input or an unreadable ledger returns 2 with a diagnostic.
+Before editing an existing module, run `trureturing-frozen-refresh membership MODULE.lean` from the repository root. Keep the driver and its private reader together. A valid Git-visible record returns 0 and an absent record returns 1, both silently. Invalid input or a failed lookup returns 2 with a diagnostic. New deposit packages no longer provide the separate `membership` command. The writer still checks the on-disk record before and after a deposit.
 
 ```bash
 set -e

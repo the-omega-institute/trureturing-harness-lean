@@ -47,7 +47,11 @@ const STATE: &str = "Golden/Frozen/state/D5/Example.lean.json";
 fn git(args: &[String]) {
     assert_eq!(env::var("GIT_INDEX_FILE").unwrap(), "selected index");
     assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    let mode = env::var("MODE").unwrap();
     if args == ["rev-parse", "--show-prefix"] {
+        if mode == "outside repository" {
+            process::exit(1);
+        }
         println!();
         return;
     }
@@ -58,7 +62,6 @@ fn git(args: &[String]) {
         ["--no-optional-locks", "ls-files", "-z", "--full-name"]
     );
     assert_eq!(&args[args.len() - 2..], ["--", &literal]);
-    let mode = env::var("MODE").unwrap();
     match &args[4..args.len() - 2] {
         flags if flags == ["--stage"] => match mode.as_str() {
             "tracked" | "failed others" => print!("100644 object 0\t{STATE}\0"),
@@ -120,6 +123,7 @@ fn installed_pair(root: &Path, bin: &Path, driver: &Path, reader: &Path) {
     let args = ["membership", MODULE];
     check(reader, &args, "tracked", 0);
     for (mode, code) in [
+        ("outside repository", 2),
         ("ignored", 1),
         ("tracked", 0),
         ("untracked", 0),
@@ -130,10 +134,22 @@ fn installed_pair(root: &Path, bin: &Path, driver: &Path, reader: &Path) {
         check(driver, &args, mode, code);
     }
     assert_eq!(fs::read_to_string(&state).unwrap(), record);
-    fs::write(&state, record.trim_end()).unwrap();
-    check(driver, &args, "tracked", 2);
+    for invalid in ["D5/notcanonical.lean", "D5/../Example.lean"] {
+        check(driver, &["membership", invalid], "tracked", 2);
+    }
+    for invalid in [record.trim_end(), "{}\n"] {
+        fs::write(&state, invalid).unwrap();
+        check(driver, &args, "tracked", 2);
+    }
     fs::remove_file(&state).unwrap();
     check(driver, &args, "tracked", 1);
+    let target = root.join("target");
+    symlink(&target, &state).unwrap();
+    check(driver, &args, "untracked", 2);
+    fs::write(&target, &record).unwrap();
+    check(driver, &args, "tracked", 2);
+    assert_eq!(fs::read_to_string(&target).unwrap(), record);
+    fs::remove_file(&state).unwrap();
     fs::write(&state, &record).unwrap();
     check(driver, &args, "tracked", 0);
     let withdrawn = root.join("withdrawn");

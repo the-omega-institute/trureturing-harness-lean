@@ -8,7 +8,7 @@ mod supervisor;
 mod unique_json;
 #[cfg(not(verus_keep_ghost))]
 mod refresh {
-    use crate::policy::{batch_end, module_segment};
+    use crate::policy::{batch_end, module_segment, preparer};
     use std::env;
     use std::fs;
     use std::io;
@@ -87,7 +87,6 @@ mod refresh {
 
     const RUNTIME: &str = "TRURETURING_FROZEN_RUNTIME";
     const READER: &str = "trureturing-compiled-judge-runtime";
-    const PREPARE: &str = "trureturing-report-prepare";
     const REPORT: &str = "trureturing-lean-report";
     const SLOT: &str = "trureturing-lean-slot";
     const SLOT_PROFILE: &str = "Meta/lean-report-slot";
@@ -95,29 +94,6 @@ mod refresh {
     fn executable(path: &Path) -> bool {
         use rustix::fs::{access, Access};
         path.is_absolute() && path.is_file() && access(path, Access::EXEC_OK).is_ok()
-    }
-
-    // The HTTP release profiles use a full numeric version and an
-    // optional release suffix. Do not let mise expand an alias or range.
-    fn release_version(version: &str) -> bool {
-        let core = match version.split_once(['-', '+']) {
-            Some((core, suffix))
-                if !suffix.is_empty()
-                    && suffix
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+')) =>
-            {
-                core
-            }
-            Some(_) => return false,
-            None => version,
-        };
-        let mut parts = core.split('.');
-        (0..3).all(|_| {
-            parts
-                .next()
-                .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        }) && parts.next().is_none()
     }
 
     // 'which' can find a different package's executable even with --tool.
@@ -135,13 +111,7 @@ mod refresh {
 
     fn installation_root(profile: &Path, tool: &str, spec: &str) -> io::Result<PathBuf> {
         let version = spec.split_once('@').map_or("", |(_, version)| version);
-        // The first seven published preparers all accept --targets but
-        // would launch dotnet instead of handing off to the supervisor.
-        let previous = version
-            .strip_prefix("0.1.0-alpha.")
-            .and_then(|suffix| suffix.split_once(".pr."))
-            .is_some_and(|(index, _)| matches!(index, "1" | "2" | "3" | "4" | "5" | "6" | "7"));
-        if !crate::policy::allow_installation(release_version(version), tool == PREPARE, previous) {
+        if !crate::policy::allow_installation(tool.as_bytes(), version.as_bytes()) {
             return Err(io::Error::other(format!(
                 "expected a compatible fixed frozen {tool} version"
             )));
@@ -230,8 +200,8 @@ mod refresh {
                 )));
             }
             let profile = root.join("Meta/report-prepare");
-            let (spec, dir) = installation(&profile, PREPARE)?;
-            let prepare = installed(&dir, PREPARE)?;
+            let (spec, dir) = installation(&profile, preparer())?;
+            let prepare = installed(&dir, preparer())?;
             let (inspector_spec, package) =
                 installation(&root.join("Meta/frozen-membership"), REPORT)?;
             let inspector = package.join("tools/lean-inspector");
@@ -598,6 +568,72 @@ mod membership_cases;
 
 #[cfg(test)]
 mod admission_tests {
+    #[test]
+    fn fixed_release_versions() {
+        use super::policy::{allow_installation, preparer};
+        for version in [
+            "0.0.0",
+            "001.02.3",
+            "1.2.3+build.4",
+            "1.2.3-rc.1+build-2",
+            "1.2.3--",
+            "0.1.0-alpha.1",
+            "0.1.0-alpha.0.pr.87",
+            "0.1.0-alpha.01.pr.87",
+            "0.1.0-alpha.10.pr.1342",
+            "0.1.0-alpha.8.pr.1323",
+            "0.1.0-alpha.9.pr.1332",
+            "1.1.0-alpha.7.pr.233",
+        ] {
+            assert!(
+                allow_installation(preparer().as_bytes(), version.as_bytes()),
+                "{version}"
+            );
+        }
+        for version in [
+            "",
+            "latest",
+            "1",
+            "1.2",
+            ".2.3",
+            "1..3",
+            "1.2.",
+            "1.2.3.4",
+            "v1.2.3",
+            "1.2.*",
+            "1.2.3-",
+            "1.2.3+",
+            "1.2.3-rc_2",
+            "1.2.3+ä",
+            "１.2.3",
+            "1.2.3/x",
+        ] {
+            assert!(
+                !allow_installation(preparer().as_bytes(), version.as_bytes()),
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_preparer_excludes_the_early_pr_series() {
+        use super::policy::{allow_installation, preparer};
+        for version in [
+            "0.1.0-alpha.1.pr.94",
+            "0.1.0-alpha.7.pr.",
+            "0.1.0-alpha.3.pr.test+4",
+        ] {
+            assert!(
+                !allow_installation(preparer().as_bytes(), version.as_bytes()),
+                "{version}"
+            );
+            assert!(
+                allow_installation(b"trureturing-lean-slot", version.as_bytes()),
+                "{version}"
+            );
+        }
+    }
+
     #[test]
     fn only_ordinary_batches_under_the_frozen_runtime_can_proceed() {
         for runtime in [false, true] {

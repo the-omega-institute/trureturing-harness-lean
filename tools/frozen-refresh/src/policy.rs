@@ -1,5 +1,5 @@
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 /// One directory or module stem in an existing Lean state selector.
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
@@ -100,12 +100,144 @@ pub fn allow_batch(runtime: bool, driver: bool, manifest: bool) -> bool {
     runtime && !driver && !manifest
 }
 
-/// The host owns the release pairing. A single-component rollback to
-/// a known pre-handoff preparer must stop before activation.
+#[cfg_attr(verus_keep_ghost, verus_spec(name => ensures name == "trureturing-report-prepare"))]
+pub fn preparer() -> &'static str {
+    "trureturing-report-prepare"
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub open spec fn digit_run(v: Seq<u8>, start: int, end: int) -> bool {
+        0 <= start <= end <= v.len()
+            && (forall|i: int| start <= i < end ==> 48 <= #[trigger] v[i] <= 57)
+            && (end == v.len() || !(48 <= v[end] <= 57))
+    }
+
+    // The first non-digit, or the end of the input. digits_until proves
+    // existence and uniqueness at every start used by the parser.
+    pub open spec fn digits_end(v: Seq<u8>, start: int) -> int {
+        choose|end: int| digit_run(v, start, end)
+    }
+
+    pub open spec fn suffix_byte(b: u8) -> bool {
+        48 <= b <= 57 || 65 <= b <= 90 || 97 <= b <= 122 || b == 46 || b == 45 || b == 43
+    }
+
+    pub open spec fn fixed_release(v: Seq<u8>) -> bool {
+        let a = digits_end(v, 0);
+        let b = digits_end(v, a + 1);
+        let c = digits_end(v, b + 1);
+        0 < a < v.len() && v[a] == 46
+            && a + 1 < b < v.len() && v[b] == 46
+            && b + 1 < c <= v.len()
+            && (c == v.len() || (c + 1 < v.len() && (v[c] == 45 || v[c] == 43)
+                && forall|i: int| c < i < v.len() ==> suffix_byte(#[trigger] v[i])))
+    }
+
+    pub open spec fn pre_handoff(v: Seq<u8>) -> bool {
+        v.len() >= 17 && v.subrange(0, 12) == "0.1.0-alpha.".spec_bytes()
+            && 49 <= v[12] <= 55 && v.subrange(13, 17) == ".pr.".spec_bytes()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(end =>
+    requires start <= v.len(),
+    ensures start <= end <= v.len(), end == digits_end(v@, start as int),
+))]
+fn digits_until(v: &[u8], start: usize) -> usize {
+    let mut i = start;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant start <= i <= v.len(),
+            forall|j: int| start <= j < i ==> 48 <= #[trigger] v@[j] <= 57,
+        decreases v.len() - i,
+    ))]
+    while i < v.len() && (48..=57).contains(&v[i]) {
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(digit_run(v@, start as int, i as int));
+        assert(exists|j: int| #[trigger] digit_run(v@, start as int, j));
+        let j = digits_end(v@, start as int);
+        assert(digit_run(v@, start as int, j));
+        assert(j == i) by {
+            if j < i { assert(48 <= v@[j] <= 57); }
+            if i < j { assert(48 <= v@[i as int] <= 57); }
+        }
+    }
+    i
+}
+
+// HTTP profiles require three decimal fields and permit a nonempty release
+// suffix. Keep the profile grammar, including leading zeroes and '+'.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == fixed_release(v@)))]
+fn release_version(v: &[u8]) -> bool {
+    // ASCII separators are dot (46), minus (45) and plus (43).
+    let major = digits_until(v, 0);
+    if major == 0 || major == v.len() || v[major] != 46 {
+        return false;
+    }
+    let minor = digits_until(v, major + 1);
+    if minor == major + 1 || minor == v.len() || v[minor] != 46 {
+        return false;
+    }
+    let patch = digits_until(v, minor + 1);
+    if patch == minor + 1 {
+        return false;
+    }
+    if patch == v.len() {
+        return true;
+    }
+    if patch + 1 == v.len() || (v[patch] != 45 && v[patch] != 43) {
+        return false;
+    }
+    suffix_chars(v, patch)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires patch < v.len(),
+    ensures ok == (forall|j: int| patch < j < v.len() ==> suffix_byte(#[trigger] v@[j])),
+))]
+fn suffix_chars(v: &[u8], patch: usize) -> bool {
+    let mut i = patch + 1;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant patch < i <= v.len(),
+            forall|j: int| patch < j < i ==> suffix_byte(#[trigger] v@[j]),
+        decreases v.len() - i,
+    ))]
+    while i < v.len() {
+        let b = v[i];
+        if !((48..=57).contains(&b)
+            || (65..=90).contains(&b)
+            || (97..=122).contains(&b)
+            || b == 46
+            || b == 45
+            || b == 43)
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(!suffix_byte(v@[i as int]));
+                assert(!(forall|j: int| patch < j < v.len() ==> suffix_byte(#[trigger] v@[j])));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Preparers 0.1.0-alpha.[1-7].pr.* start a managed build. Other tools
+/// have their own version series. The host still owns the release pairing.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (fixed && !(preparer && pre_handoff))))]
-pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> bool {
-    fixed && !(preparer && pre_handoff)
+    ok == (fixed_release(version@) && !(tool@ == "trureturing-report-prepare".spec_bytes()
+        && pre_handoff(version@)))))]
+pub fn allow_installation(tool: &[u8], version: &[u8]) -> bool {
+    release_version(version)
+        && !(same_bytes(tool, preparer().as_bytes())
+            && version.len() >= 17
+            && same_bytes(&version[0..12], "0.1.0-alpha.".as_bytes())
+            && (49..=55).contains(&version[12])
+            && same_bytes(&version[13..17], ".pr.".as_bytes()))
 }
 
 /// Accept only the requested physical member. The filesystem supplies the
@@ -113,7 +245,12 @@ pub fn allow_installation(fixed: bool, preparer: bool, pre_handoff: bool) -> boo
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (executable && expected@ == resolved@)))]
 pub fn installed_member(executable: bool, expected: &[u8], resolved: &[u8]) -> bool {
-    if !executable || expected.len() != resolved.len() {
+    executable && same_bytes(expected, resolved)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (expected@ == resolved@)))]
+fn same_bytes(expected: &[u8], resolved: &[u8]) -> bool {
+    if expected.len() != resolved.len() {
         return false;
     }
     let mut i = 0;

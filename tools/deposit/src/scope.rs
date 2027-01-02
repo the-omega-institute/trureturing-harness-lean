@@ -23,15 +23,8 @@ fn registered(optional: bool, matched: bool) -> bool {
     optional || matched
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (lean && !unavailable)
-))]
-fn readable(lean: bool, unavailable: bool) -> bool {
-    lean && !unavailable
-}
-
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use runtime::{collect, select, Inventory, Scope};
+pub(crate) use runtime::{collect, Inventory, Scope};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
@@ -40,27 +33,23 @@ mod runtime {
     use crate::report_glob::matches_glob;
     use crate::utility::scope_references;
     use rustix::fs::{openat, Mode, OFlags};
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::File;
-    use std::io::{Read, Write};
+    use std::io::Read;
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Default)]
     pub(crate) struct Inventory {
         pub targets: Vec<String>,
         pub paths: BTreeSet<String>,
         pub manifest: Option<String>,
-        pub unavailable: BTreeSet<String>,
         pub supplied: BTreeMap<String, String>,
     }
 
-    #[derive(Serialize)]
     pub(crate) struct Scope {
         pub targets: Vec<String>,
         pub paths: BTreeSet<String>,
-        dependencies: BTreeSet<String>,
         pub loaded: BTreeMap<String, String>,
     }
 
@@ -143,7 +132,7 @@ mod runtime {
                         continue 'paths;
                     }
                 }
-                if !readable(path.ends_with(".lean"), request.unavailable.contains(path)) {
+                if !path.ends_with(".lean") {
                     return Err(format!(
                         "dependency_sources must contain readable Lean source: {path}"
                     )
@@ -248,7 +237,7 @@ mod runtime {
         let mut pending = targets.clone();
         let mut visited = BTreeSet::new();
         let mut selected = BTreeSet::new();
-        let mut loaded = BTreeMap::new();
+        let mut loaded = supplied;
         while let Some(path) = pending.pop() {
             if !visited.insert(path.clone()) {
                 continue;
@@ -256,13 +245,13 @@ mod runtime {
             if report(&path) {
                 selected.insert(path.clone());
             }
-            let text = if let Some(value) = supplied.get(&path) {
-                value
-            } else {
-                let bytes = read(root, &path).map_err(|err| {
-                    format!("scoped Lean report source bytes are unavailable: {path}: {err}")
-                })?;
-                loaded.entry(path.clone()).or_insert(bytes)
+            let text = match loaded.entry(path.clone()) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(read(root, &path).map_err(|err| {
+                        format!("scoped Lean report source bytes are unavailable: {path}: {err}")
+                    })?)
+                }
             };
             for input in scope_references(text, targets.contains(&path)) {
                 if !allowed.contains(input.as_str()) {
@@ -288,14 +277,160 @@ mod runtime {
         Ok(Scope {
             targets,
             paths: selected,
-            dependencies,
             loaded,
         })
     }
 
-    pub fn select(input: impl Read, output: impl Write) -> Result<()> {
-        let snapshot = collect(&File::open(".")?, serde_json::from_reader(input)?)?;
-        serde_json::to_writer(output, &snapshot)?;
-        Ok(())
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        #[test]
+        fn walk_reads_only_reachable_sources_and_rejects_replaced_paths() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = File::open(dir.path()).unwrap();
+            let (a, b, extra) = ("D5/A.lean", "Reg/B.lean", "D5/Other.lean");
+            let interface = "tools/lean-inspector-interface/C.lean";
+            for subdir in ["D5", "Reg"] {
+                fs::create_dir(dir.path().join(subdir)).unwrap();
+            }
+            fs::write(
+                dir.path().join(a),
+                "module\n/- import D5.Other -/\npublic meta import all Reg.B\nimport Mathlib\n",
+            )
+            .unwrap();
+            fs::write(dir.path().join(b), "import C\n").unwrap();
+            fs::write(dir.path().join(extra), [255]).unwrap();
+            let request = || {
+                Inventory {
+                targets: vec![a.into(),a.into()],
+                paths: [a,b,extra,interface,"tools/lean-inspector-interface/.lake/Bad.lean"].map(String::from).into(),
+                supplied: [(interface.into(), "import D5.A\n".into())].into(),
+                manifest: Some(r#"{"dependency_sources":{"include":[{"pattern":"tools/lean-inspector-interface/**/*.lean","optional":false},{"pattern":"tools/lean-inspector-interface/C.lean","optional":false},{"pattern":"tools/lean-inspector/**/*.lean","optional":true}],"exclude":["**/.lake/**"]}}"#.into()),
+            }
+            };
+            let good = collect(&root, request()).unwrap();
+            assert_eq!(good.targets, [a]);
+            assert_eq!(good.paths, [a.into(), b.into()].into());
+            assert_eq!(good.loaded.len(), 3);
+            assert_eq!(good.loaded[interface], "import D5.A\n");
+            for name in [a, b] {
+                assert_eq!(
+                    good.loaded[name],
+                    fs::read_to_string(dir.path().join(name)).unwrap()
+                );
+            }
+            let fails = |input, why: &str| {
+                let err = collect(&root, input).err().unwrap().to_string();
+                assert!(err.contains(why), "{err}");
+            };
+            for (targets, error) in [
+                (vec![], "targets must be nonempty"),
+                (vec![interface.into()], "not a report module"),
+                (vec![extra.into()], "source bytes are unavailable"),
+            ] {
+                fails(
+                    Inventory {
+                        targets,
+                        ..request()
+                    },
+                    error,
+                );
+            }
+            let mut missing = request();
+            missing.paths.remove(b);
+            fails(missing, "missing module Reg.B");
+            let mut escape = request();
+            escape.paths.insert("D5/../escape.lean".into());
+            fails(escape, "invalid Lean source path");
+            let mut unknown = request();
+            unknown
+                .supplied
+                .insert("D5/Unknown.lean".into(), String::new());
+            fails(unknown, "outside the selected");
+            fs::remove_file(dir.path().join(b)).unwrap();
+            symlink("../D5/A.lean", dir.path().join(b)).unwrap();
+            fails(request(), "source bytes are unavailable");
+            fs::rename(dir.path().join("Reg"), dir.path().join("old")).unwrap();
+            symlink("D5", dir.path().join("Reg")).unwrap();
+            fs::write(dir.path().join("D5/B.lean"), "").unwrap();
+            fails(request(), "source bytes are unavailable");
+        }
+
+        #[test]
+        fn registrations_match_the_inventory_before_imports_are_resolved() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = File::open(dir.path()).unwrap();
+            let select = |manifest| {
+                collect(
+                    &root,
+                    Inventory {
+                        paths: ["D5/A.lean", "Pkg/B.lean", "Pkg/readme.md"]
+                            .map(String::from)
+                            .into(),
+                        targets: vec!["D5/A.lean".into()],
+                        supplied: [
+                            ("D5/A.lean".into(), "import Pkg.B\n".into()),
+                            ("Pkg/B.lean".into(), "import Reg.Missing\n".into()),
+                        ]
+                        .into(),
+                        manifest,
+                    },
+                )
+            };
+            let register = |pattern: &str, exclude: &[&str], optional: bool| {
+                Some(serde_json::json!({
+                "dependency_sources":{"include":[{"pattern":pattern,"optional":optional}],"exclude":exclude}
+            }).to_string())
+            };
+            for manifest in [
+                None,
+                Some(r#"{"other":42}"#.into()),
+                register("pkg/*.lean", &[], true),
+            ] {
+                assert!(select(manifest).is_ok());
+            }
+            for (manifest, expected) in [
+                (
+                    register("Pkg/*.lean", &[], false),
+                    "missing module Reg.Missing",
+                ),
+                (
+                    register("Pkg/*", &[], true),
+                    "readable Lean source: Pkg/readme.md",
+                ),
+                (
+                    register("Pkg/B.lean", &["**/B.lean"], false),
+                    "registration has no files",
+                ),
+                (register("Pkg/../*.lean", &[], true), "unsafe"),
+                (register("Missing", &["?"], true), "unsafe"),
+            ] {
+                let error = select(manifest).err().unwrap().to_string();
+                assert!(error.contains(expected), "{error}");
+            }
+            for bad in [
+                "null",
+                "[]",
+                r#"{"dependency_sources":null}"#,
+                r#"{"dependency_sources":[[],[]]}"#,
+                r#"{"dependency_sources":{"include":[["Pkg/*",true]],"exclude":[]}}"#,
+                r#"{"dependency_sources":{"include":[],"exclude":[],"other":true}}"#,
+                r#"{"dependency_sources":{"include":[],"include":[],"exclude":[]}}"#,
+                r#"{"dependency_sources":{"include":[],"exclude":[]},"dependency_sources":{}}"#,
+                r#"{"dependency_sources":{"include":[{"pattern":"Pkg/*"}],"exclude":[]}}"#,
+            ] {
+                assert!(
+                    select(Some(bad.into()))
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("invalid lean-report-inputs.json"),
+                    "{bad}"
+                );
+            }
+        }
     }
 }

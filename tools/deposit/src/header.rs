@@ -48,7 +48,6 @@ fn owns_gid(different_module: bool, same_gid: bool, canonical: bool) -> bool {
 mod runtime {
     use super::{decide, owns_gid, shape, Decision};
     use crate::{native, snapshot, state};
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use std::collections::{BTreeMap, HashSet};
     use std::path::Path;
     use std::process::Command;
@@ -106,14 +105,16 @@ mod runtime {
         let mut sources = Sources::new();
         let mut seen = HashSet::new();
         for row in snapshot::header_sources()? {
-            if row.mode.is_none() {
+            if row.kind.is_none() {
                 continue;
             }
             let path = row.path;
-            if row.mode == Some("120000") || !seen.insert(native::folded(&path)) {
+            if row.kind == Some(rustix::fs::FileType::Symlink)
+                || !seen.insert(native::folded(&path))
+            {
                 return Err(format!("invalid or case-colliding header source: {path}").into());
             }
-            let text = String::from_utf8(STANDARD.decode(row.body.ok_or("missing header bytes")?)?)
+            let text = String::from_utf8(row.body.ok_or("missing header bytes")?)
                 .map_err(|_| format!("Repository file must be strict UTF-8: {path}."))?;
             sources.insert(path, text);
         }

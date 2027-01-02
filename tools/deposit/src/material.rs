@@ -1,4 +1,4 @@
-//! Verify each statement in bounded chunks, from a ZIP member or a framed stream.
+//! Verify each statement in bounded chunks, from its ZIP member.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -25,20 +25,15 @@ fn classify(address: bool, declaration: bool) -> Verdict {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use stream::check;
-#[cfg(not(verus_keep_ghost))]
 pub(crate) use stream::{append, digest, encode, verify, Header};
 
 #[cfg(not(verus_keep_ghost))]
 mod stream {
     use super::{classify, Verdict};
-    use serde::Deserialize;
     use sha2::{Digest, Sha256};
-    use std::io::{BufRead, Read};
+    use std::io::Read;
     use unicode_general_category::{get_general_category, GeneralCategory::*};
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(crate) struct Header {
         pub path: String,
         pub kind: String,
@@ -165,24 +160,23 @@ mod stream {
         }
     }
 
-    pub fn check(mut reader: impl BufRead) -> Result<usize, String> {
-        let mut count = 0;
-        let mut buffer = vec![0; 64 * 1024];
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            reader
-                .read_until(b'\n', &mut line)
-                .map_err(|e| e.to_string())?;
-            if line.is_empty() {
-                return Ok(count);
+    #[test]
+    fn reject_incomplete_or_invalid_utf8_before_comparing_hashes() {
+        let mut buffer = [0; 8];
+        for bytes in [b"x".as_slice(), b"y\xff", b"z\xf0"] {
+            let row = Header {
+                path: "D5/A.lean".into(),
+                kind: "theorem".into(),
+                name_key: "x".into(),
+                address: String::new(),
+                statement_id: String::new(),
+                length: 2,
+            };
+            let reason = verify(&mut &bytes[..], row, &mut buffer).unwrap_err();
+            assert!(!reason.contains("hash mismatch"), "{reason}");
+            if bytes.len() == 2 {
+                assert!(reason.contains("strict UTF-8"), "{reason}");
             }
-            if line.pop() != Some(b'\n') {
-                return Err("incomplete material header".into());
-            }
-            let row = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
-            verify(&mut reader, row, &mut buffer)?;
-            count += 1;
         }
     }
 }

@@ -3,10 +3,10 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(read => ensures
-    read == (policy || fixed || (lean && (all || interface)))
+    read == (header || policy || fixed || (lean && interface))
 ))]
-fn requested(policy: bool, fixed: bool, lean: bool, all: bool, interface: bool) -> bool {
-    policy || fixed || (lean && (all || interface))
+fn requested(header: bool, policy: bool, fixed: bool, lean: bool, interface: bool) -> bool {
+    header || policy || fixed || (lean && interface)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -17,15 +17,13 @@ fn stable(regular: bool, same_device: bool, same_inode: bool) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub use runtime::{capture, header_sources, snapshot, validate_policy};
+pub use runtime::{capture, header_sources, validate_policy};
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
     use rustix::io::Errno;
-    use serde::Serialize;
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
@@ -37,12 +35,10 @@ mod runtime {
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
 
-    #[derive(Serialize)]
     pub(crate) struct Entry {
         pub path: String,
-        index: Option<String>,
-        pub mode: Option<&'static str>,
-        pub body: Option<String>,
+        pub kind: Option<FileType>,
+        pub body: Option<Vec<u8>>,
     }
 
     fn policy(path: &str) -> bool {
@@ -60,8 +56,9 @@ mod runtime {
             })
     }
 
-    fn selected(path: &str, all: bool) -> bool {
+    fn selected(path: &str, header: bool) -> bool {
         requested(
+            header,
             policy(path),
             matches!(
                 path,
@@ -72,7 +69,6 @@ mod runtime {
                     | "lean-report-inputs.json"
             ) || path.starts_with("Golden/Frozen/state/"),
             path.ends_with(".lean"),
-            all,
             path.starts_with("tools/lean-inspector-interface/"),
         )
     }
@@ -93,9 +89,8 @@ mod runtime {
         dir: &File,
         name: &str,
         path: &str,
-        all: bool,
         header: bool,
-    ) -> Result<(Option<&'static str>, Option<String>)> {
+    ) -> Result<(Option<FileType>, Option<Vec<u8>>)> {
         let stat = match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(value) => value,
             Err(Errno::NOENT) => return Ok((None, None)),
@@ -105,16 +100,11 @@ mod runtime {
             FileType::Symlink => {
                 let target = fs::readlinkat(dir, name, Vec::new())?;
                 let bytes = target.to_str()?.as_bytes();
-                Ok((Some("120000"), Some(STANDARD.encode(bytes))))
+                Ok((Some(FileType::Symlink), Some(bytes.to_vec())))
             }
             FileType::RegularFile => {
-                let mode = if stat.st_mode & 0o111 != 0 {
-                    "100755"
-                } else {
-                    "100644"
-                };
-                if !header && !selected(path, all) {
-                    return Ok((Some(mode), None));
+                if !selected(path, header) {
+                    return Ok((Some(FileType::RegularFile), None));
                 }
                 let mut file = File::from(fs::openat(dir, name, READ, Mode::empty())?);
                 let loaded = file.metadata()?;
@@ -127,25 +117,31 @@ mod runtime {
                 }
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
-                Ok((Some(mode), Some(STANDARD.encode(bytes))))
+                Ok((Some(FileType::RegularFile), Some(bytes)))
             }
             _ => Err("non-regular repository entry".into()),
         }
     }
 
-    fn check_links(entries: &[Entry]) -> Result<()> {
-        if !entries.iter().any(|row| row.mode == Some("120000")) {
+    fn check_links(
+        entries: &[Entry],
+        check: impl FnOnce(&str, &serde_json::Value) -> Result<()>,
+    ) -> Result<()> {
+        if !entries
+            .iter()
+            .any(|row| row.kind == Some(FileType::Symlink))
+        {
             return Ok(());
         }
         let mut regular = Vec::new();
         let mut links = Vec::new();
         let mut documents = Vec::new();
-        for row in entries.iter().filter(|row| row.mode.is_some()) {
+        for row in entries.iter().filter(|row| row.kind.is_some()) {
             let pair = || -> Result<_> {
                 let body = row.body.as_ref().ok_or("missing link or FILEMAP bytes")?;
-                Ok((&row.path, String::from_utf8(STANDARD.decode(body)?)?))
+                Ok((&row.path, std::str::from_utf8(body)?))
             };
-            if row.mode == Some("120000") {
+            if row.kind == Some(FileType::Symlink) {
                 links.push(pair()?);
             } else {
                 regular.push(&row.path);
@@ -154,7 +150,7 @@ mod runtime {
                 }
             }
         }
-        run_checker(
+        check(
             "filemap-snapshot-links",
             &serde_json::json!({
                 "regular": regular, "links": links, "documents": documents
@@ -213,52 +209,128 @@ mod runtime {
     }
 
     pub fn header_sources() -> Result<Vec<Entry>> {
-        capture_paths(
-            true,
-            &[
-                ":(glob)D5/**/*.lean",
-                ":(glob)Reg/**/*.lean",
-                "Trureturing.lean",
-                "Meta/FILEMAP.toml",
-                ":(glob)Meta/FILEMAP.*.toml",
-                "Meta/domains.yaml",
-            ],
-        )
+        capture_paths(&[
+            ":(glob)D5/**/*.lean",
+            ":(glob)Reg/**/*.lean",
+            "Trureturing.lean",
+            "Meta/FILEMAP.toml",
+            ":(glob)Meta/FILEMAP.*.toml",
+            "Meta/domains.yaml",
+        ])
     }
 
-    pub fn capture(all: bool) -> Result<Vec<Entry>> {
-        capture_paths(all, &[])
+    pub fn capture() -> Result<Vec<Entry>> {
+        capture_paths(&[])
     }
 
-    fn capture_paths(all: bool, patterns: &[&str]) -> Result<Vec<Entry>> {
+    fn capture_paths(patterns: &[&str]) -> Result<Vec<Entry>> {
         let root = File::open(".")?;
         let mut entries = Vec::new();
         let mut last: Option<(String, Option<File>)> = None;
-        for (path, index) in crate::git_inventory::inventory(patterns, true)? {
+        for path in crate::git_inventory::inventory(patterns, true)?.into_keys() {
             let (prefix, name) = path.rsplit_once('/').unwrap_or(("", &path));
             if last.as_ref().is_none_or(|(p, _)| p != prefix) {
                 let dir = directory(&root, prefix)
                     .map_err(|error| format!("invalid ancestor of {path}: {error}"))?;
                 last = Some((prefix.to_owned(), dir));
             }
-            let (mode, body) = match &last {
-                Some((_, Some(dir))) => inspect(dir, name, &path, all, !patterns.is_empty())
+            let (kind, body) = match &last {
+                Some((_, Some(dir))) => inspect(dir, name, &path, !patterns.is_empty())
                     .map_err(|error| format!("{path}: {error}"))?,
                 _ => (None, None),
             };
-            entries.push(Entry {
-                path,
-                index,
-                mode,
-                body,
-            });
+            entries.push(Entry { path, kind, body });
         }
-        check_links(&entries)?;
+        check_links(&entries, run_checker)?;
         Ok(entries)
     }
 
-    pub fn snapshot(all: bool, output: impl Write) -> Result<()> {
-        serde_json::to_writer(output, &capture(all)?)?;
-        Ok(())
+    #[test]
+    fn inventory_opens_only_requested_bodies_and_never_follows_a_directory_link() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = File::open(tmp.path()).unwrap();
+        let path = tmp.path().join("target");
+        std::fs::write(&path, [255]).unwrap();
+        for key in [
+            "tools/lean-inspector-interface/M.lean",
+            "Meta/FILEMAP.toml",
+            "Meta/FILEMAP.part.a2.toml",
+            "Golden/Frozen/state/A.json",
+            "lean-report-inputs.json",
+            "D5/X_Assumptions/REGISTRY.md",
+        ] {
+            assert_eq!(
+                inspect(&root, "target", key, false).unwrap().1,
+                Some(vec![255]),
+                "{key}"
+            );
+        }
+        for key in [
+            "Meta/FILEMAP.A.toml",
+            "Meta/FILEMAP..toml",
+            "D5/A.lean",
+            "other.txt",
+        ] {
+            assert!(
+                inspect(&root, "target", key, false).unwrap().1.is_none(),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            inspect(&root, "target", "D5/A.lean", true).unwrap().1,
+            Some(vec![255])
+        );
+        assert_eq!(
+            inspect(&root, "absent", "absent", false).unwrap(),
+            (None, None)
+        );
+        symlink(".", tmp.path().join("alias")).unwrap();
+        assert!(directory(&root, "alias").is_err());
+        let (kind, body) = inspect(&root, "alias", "alias", false).unwrap();
+        assert_eq!(kind, Some(FileType::Symlink));
+        let mut entries = vec![
+            Entry {
+                path: "target".into(),
+                kind: Some(FileType::RegularFile),
+                body: None,
+            },
+            Entry {
+                path: "absent".into(),
+                kind: None,
+                body: None,
+            },
+            Entry {
+                path: "new file".into(),
+                kind: Some(FileType::RegularFile),
+                body: None,
+            },
+            Entry {
+                path: "Meta/FILEMAP.toml".into(),
+                kind: Some(FileType::RegularFile),
+                body: Some(b"rules".to_vec()),
+            },
+        ];
+        check_links(&entries, |_, _| panic!("unexpected FILEMAP call")).unwrap();
+        entries.push(Entry {
+            path: "alias".into(),
+            kind,
+            body,
+        });
+        check_links(&entries, |verb, payload| {
+            assert_eq!(verb, "filemap-snapshot-links");
+            assert_eq!(
+                payload,
+                &serde_json::json!({
+                    "regular":["target","new file","Meta/FILEMAP.toml"],
+                    "links":[["alias","."]], "documents":[["Meta/FILEMAP.toml","rules"]]
+                })
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(check_links(&entries, |_, _| Err("FILEMAP rejected link".into())).is_err());
+        entries.last_mut().unwrap().body = Some(vec![255]);
+        assert!(check_links(&entries, |_, _| panic!("invalid bytes reached checker")).is_err());
     }
 }

@@ -123,4 +123,47 @@ mod json {
         };
         raw.get().as_bytes() == body && valid(raw, 0).is_some()
     }
+
+    #[test]
+    fn report_tokens_require_exact_encoding_and_one_final_newline() {
+        for token in [
+            "0",
+            "-1",
+            "1.23",
+            "0.0001",
+            "1e-5",
+            "-1.2e-27",
+            "1e-28",
+            "79228162514264337593543950335",
+            r#"{"a": [true, false, null], "z": "<&+"}"#,
+            r#"{"\uD800\uDC00": "\uD83D\uDE00", "\uE000": "\u00A0"}"#,
+            r#""中文""#,
+        ] {
+            assert!(check(format!("{token}\n").as_bytes()), "{token}");
+        }
+        for token in [
+            "-0",
+            "0.0",
+            "1.230",
+            "0.00001",
+            "1e-4",
+            "1e-05",
+            "1E-5",
+            "1e-29",
+            "1.2e-28",
+            "79228162514264337593543950336",
+            r#"{"a": 1, "a": 1}"#,
+            r#"{"z": 0, "a": 0}"#,
+            r#"{"x":1}"#,
+            r#""\ud83d\ude00""#,
+            r#""\u0061""#,
+            r#""\u000A""#,
+            r#""\uD800""#,
+        ] {
+            assert!(!check(format!("{token}\n").as_bytes()), "{token}");
+        }
+        for input in [b"\xff\n".as_slice(), b"{}", b"{}\n\n", b" {}\n", b"[1,2]\n"] {
+            assert!(!check(input));
+        }
+    }
 }

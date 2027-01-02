@@ -293,25 +293,6 @@ mod deposit {
                 };
             }
         }
-        if matches!(args.as_slice(), [verb] if verb == "inventory-frozen" || verb == "inventory-frozen-all")
-        {
-            return crate::snapshot::snapshot(
-                args[0] == "inventory-frozen-all",
-                io::stdout().lock(),
-            )
-            .map_err(|reason| {
-                eprintln!("LEDGER_INVENTORY_INVALID {reason}");
-                Failure(2)
-            });
-        }
-        if matches!(args.as_slice(), [verb] if verb == "scope-frozen") {
-            return crate::scope::select(io::stdin().lock(), io::stdout().lock()).map_err(
-                |reason| {
-                    eprintln!("LEDGER_SCOPE_INVALID {reason}");
-                    Failure(2)
-                },
-            );
-        }
         if let [verb, destination, previous] = args.as_slice() {
             if verb == "assemble-publication-report" {
                 return crate::assembly::assemble(
@@ -325,14 +306,6 @@ mod deposit {
                 });
             }
         }
-        if matches!(args.as_slice(), [verb] if verb == "check-scoped-report") {
-            let count = crate::closure::report(io::stdin().lock()).map_err(|reason| {
-                eprintln!("LEDGER_REPORT_INVALID {reason}");
-                Failure(2)
-            })?;
-            println!("accepted {count}");
-            return Ok(());
-        }
         if matches!(args.as_slice(), [verb] if verb == "project-frozen") {
             return crate::truth::project(io::stdin().lock(), io::stdout().lock()).map_err(
                 |reason| {
@@ -341,48 +314,13 @@ mod deposit {
                 },
             );
         }
-        if matches!(args.as_slice(), [verb] if verb == "check-scoped-closure" || verb == "check-publication-closure")
-        {
-            let count =
-                crate::closure::check(io::stdin().lock(), args[0] == "check-publication-closure")
-                    .map_err(|reason| {
-                    eprintln!("LEDGER_CLOSURE_INVALID {reason}");
-                    Failure(2)
-                })?;
-            println!("accepted {count}");
-            return Ok(());
-        }
-        if matches!(args.as_slice(), [verb] if verb == "check-materials") {
-            let count = crate::material::check(io::stdin().lock()).map_err(|reason| {
-                eprintln!("LEDGER_MATERIAL_INVALID {reason}");
+        if matches!(args.as_slice(), [verb] if verb == "check-publication-closure") {
+            let count = crate::closure::check(io::stdin().lock()).map_err(|reason| {
+                eprintln!("LEDGER_CLOSURE_INVALID {reason}");
                 Failure(2)
             })?;
             println!("accepted {count}");
             return Ok(());
-        }
-        if let [verb, directory] = args.as_slice() {
-            if verb == "select-frozen-interface" {
-                return crate::interface::snapshot(
-                    io::stdin().lock(),
-                    io::stdout().lock(),
-                    Path::new(directory),
-                )
-                .map_err(|reason| {
-                    eprintln!("LEDGER_INTERFACE_INVALID {reason}");
-                    Failure(2)
-                });
-            }
-            if verb == "read-scoped-report" {
-                return crate::archive::read(
-                    Path::new(directory),
-                    io::stdin().lock(),
-                    io::stdout().lock(),
-                )
-                .map_err(|reason| {
-                    eprintln!("LEDGER_REPORT_INVALID {reason}");
-                    Failure(2)
-                });
-            }
         }
         if matches!(args.as_slice(), [verb] if verb == "first-freeze-utility") {
             return crate::utility::first_freeze().map_err(|reason| {

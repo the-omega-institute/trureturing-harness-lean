@@ -17,7 +17,6 @@ mod runtime {
     use crate::{
         archive, closure, interface, lean_imports, scope, snapshot, state, truth, utility,
     };
-    use base64::{engine::general_purpose::STANDARD, Engine};
     use serde::Serialize;
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, HashSet};
@@ -87,21 +86,18 @@ mod runtime {
             std::env::var_os("TRURETURING_FROZEN_INTERFACE_INVENTORY").filter(|v| !v.is_empty());
         let mut request = scope::Inventory {
             targets,
-            paths: Default::default(),
-            manifest: None,
-            supplied: Default::default(),
-            unavailable: Default::default(),
+            ..Default::default()
         };
         let mut seen = HashSet::new();
         let mut listed = false;
         let mut installed = Vec::new();
-        for row in snapshot::capture(false)? {
+        for row in snapshot::capture()? {
             let interface = is_interface(&row.path);
             listed |= interface;
-            if row.mode.is_none() {
+            if row.kind.is_none() {
                 continue;
             }
-            let bytes = row.body.map(|b| STANDARD.decode(b)).transpose()?;
+            let bytes = row.body;
             if interface && tool.is_some() {
                 installed.push(interface::Source {
                     path: row.path,
@@ -127,10 +123,7 @@ mod runtime {
                 request.supplied.insert(path.clone(), text.clone());
             }
         }
-        let mut supplied = request.supplied.clone();
-        let mut selected = scope::collect(&File::open(".")?, request)?;
-        selected.loaded.append(&mut supplied);
-        Ok(selected)
+        scope::collect(&File::open(".")?, request)
     }
 
     fn hash(source: &str) -> String {
@@ -234,7 +227,7 @@ mod runtime {
 
     pub fn header_report(path: &Path, target: &str, captured: &Sources) -> Result<closure::Report> {
         let scope = collect(vec![target.to_owned()], Some(captured))?;
-        let (report, _) = archive::verified(path, &HashSet::from([target.to_owned()]))?;
+        let report = archive::verified(path, &HashSet::from([target.to_owned()]))?;
         verify(&scope, &report)?;
         Ok(report)
     }
@@ -243,7 +236,7 @@ mod runtime {
         crate::deposit::companion(crate::deposit::VERIFIER)?;
         let mut scope = collect(targets.iter().map(|s| s.to_string()).collect(), None)?;
         let targets = scope.targets.iter().cloned().collect();
-        let (report, _) = archive::verified(path, &targets)?;
+        let report = archive::verified(path, &targets)?;
         verify(&scope, &report)?;
         let mut rows = Vec::new();
         for row in report.modules {
@@ -328,10 +321,7 @@ mod runtime {
 
         #[test]
         fn decode_rejects_case_collisions_and_bad_utf8_except_opaque_history() {
-            let mut request: scope::Inventory = serde_json::from_value(json!({
-                "paths":[], "targets":[], "supplied":{}, "unavailable":[]
-            }))
-            .unwrap();
+            let mut request = scope::Inventory::default();
             let mut seen = HashSet::new();
             let mut add = |path: &str, bytes| insert(&mut request, &mut seen, path.into(), bytes);
             add("D5/A.lean", None).unwrap();

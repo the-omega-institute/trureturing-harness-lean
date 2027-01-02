@@ -72,7 +72,16 @@ fn git(args: &[String]) {
         ] {
             assert!(env::var_os(key).is_none());
         }
+        fs::File::create_new("ignore checked").unwrap();
         process::exit(match mode.as_str() {
+            "ignore warning" => {
+                eprintln!("unreadable nested ignore rule");
+                0
+            }
+            "ignore noise" => {
+                println!("unexpected match");
+                0
+            }
             "ignored" => 0,
             "incomplete" | "unlisted" => 1,
             "ignore failed" => 128,
@@ -93,17 +102,20 @@ fn git(args: &[String]) {
             "failed index" => process::exit(1),
             _ => (),
         },
-        flags if flags == ["-t"] => match mode.as_str() {
-            "tracked" => print!("H {STATE}\0"),
-            "skip" => print!("S {STATE}\0"),
-            "failed with row" => {
-                print!("H {STATE}\0");
-                process::exit(1);
+        flags if flags == ["-t"] => {
+            fs::File::create_new("index checked").unwrap();
+            match mode.as_str() {
+                "tracked" => print!("H {STATE}\0"),
+                "skip" => print!("S {STATE}\0"),
+                "failed with row" => {
+                    print!("H {STATE}\0");
+                    process::exit(1);
+                }
+                "wrong entry" => print!("H {STATE}.other\0"),
+                "index check failed" => process::exit(1),
+                _ => panic!("unexpected deletion check for {mode}"),
             }
-            "wrong entry" => print!("H {STATE}.other\0"),
-            "index check failed" => process::exit(1),
-            _ => panic!("unexpected deletion check for {mode}"),
-        },
+        }
         flags if flags == ["--others", "--exclude-standard"] => match mode.as_str() {
             "incomplete" | "tracked warning" => eprintln!("cannot enumerate the state directory"),
             "untracked" => print!("{STATE}\0"),
@@ -142,6 +154,38 @@ fn installed_pair(root: &Path, bin: &Path, driver: &Path, reader: &Path) {
             Some(code),
             "{args:?} {mode}: {result:?}"
         );
+        for (name, expected) in [
+            (
+                "ignore checked",
+                matches!(
+                    mode,
+                    "ignored"
+                        | "incomplete"
+                        | "unlisted"
+                        | "ignore failed"
+                        | "ignore warning"
+                        | "ignore noise"
+                ),
+            ),
+            (
+                "index checked",
+                !state.try_exists().unwrap()
+                    && matches!(
+                        mode,
+                        "tracked"
+                            | "skip"
+                            | "index check failed"
+                            | "failed with row"
+                            | "wrong entry"
+                    ),
+            ),
+        ] {
+            let marker = root.join(name);
+            assert_eq!(marker.try_exists().unwrap(), expected, "{mode}: {name}");
+            if expected {
+                fs::remove_file(marker).unwrap();
+            }
+        }
         assert!(result.stdout.is_empty(), "{args:?} {mode}: {result:?}");
         assert_eq!(
             result.stderr.is_empty(),
@@ -167,6 +211,8 @@ fn installed_pair(root: &Path, bin: &Path, driver: &Path, reader: &Path) {
         ("incomplete", 2),
         ("unlisted", 2),
         ("ignore failed", 2),
+        ("ignore warning", 2),
+        ("ignore noise", 2),
         ("tracked warning", 0),
         ("skip", 0),
         ("tracked", 0),

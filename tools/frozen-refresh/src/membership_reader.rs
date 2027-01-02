@@ -28,19 +28,19 @@ fn status(answer: Membership) -> i32 {
 // Conversely a tracked file may be absent because Git skipped its checkout.
 enum Miss {
     Missing,
-    Ignore(bool),
+    Ignore { success: bool, quiet: bool },
     Index { success: bool, ordinary: bool },
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == match evidence {
     Miss::Missing => !listed,
-    Miss::Ignore(ignored) => !listed && ignored,
+    Miss::Ignore { success, quiet } => !listed && success && quiet,
     Miss::Index { success, ordinary } => listed && success && ordinary,
 }))]
 fn confirmed(listed: bool, evidence: Miss) -> bool {
     match evidence {
         Miss::Missing => !listed,
-        Miss::Ignore(ignored) => !listed && ignored,
+        Miss::Ignore { success, quiet } => !listed && success && quiet,
         Miss::Index { success, ordinary } => listed && success && ordinary,
     }
 }
@@ -107,7 +107,12 @@ fn check_miss(path: &str, literal: &str, listed: bool) -> std::io::Result<Miss> 
                 .env_remove("GIT_ICASE_PATHSPECS")
                 .args(["check-ignore", "--quiet", "--", path])
                 .output()?;
-            Ok(Miss::Ignore(result.status.success()))
+            // An unreadable nested .gitignore can leave a parent exclusion
+            // in force and still return success with a warning.
+            Ok(Miss::Ignore {
+                success: result.status.success(),
+                quiet: result.stdout.is_empty() && result.stderr.is_empty(),
+            })
         }
     }
 }

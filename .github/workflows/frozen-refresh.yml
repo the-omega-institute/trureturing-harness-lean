@@ -67,7 +67,7 @@ jobs:
           FROZEN_REFRESH_BINARY: ${{ runner.temp }}/installed/trureturing-frozen-refresh
           FROZEN_MEMBERSHIP_BINARY: ${{ runner.temp }}/installed/libexec/trureturing-lean-deposit
         run: cargo +1.95.0 test --locked --release --manifest-path tools/frozen-refresh/Cargo.toml --bins --test measurement --test membership --test refresh --test supervisor
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7
         if: matrix.platform != 'linux-aarch64'
         with:
           env: false

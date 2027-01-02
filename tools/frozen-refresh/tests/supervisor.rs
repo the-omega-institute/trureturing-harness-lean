@@ -1,7 +1,7 @@
 #![cfg(not(verus_keep_ghost))]
 
 //! Exercise the supervisor entry in the selected frozen-refresh executable.
-//! The worker and PATH tools are symlinks to this test. Use real child
+//! The worker is a copy and PATH tools are symlinks to this test. Use real child
 //! processes, shared slot records, descriptor inheritance and per-run scratch.
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 use rustix::io::{fcntl_dupfd_cloexec, fcntl_setfd, FdFlags};
@@ -45,6 +45,13 @@ fn double(tool: &str, args: &[String]) {
             if env::var_os("INVALID_CLOCK").is_some() {
                 println!("not an epoch");
                 return;
+            }
+            if let Some(worker) = env::var_os("REDIRECT_ON_ADMISSION") {
+                let worker = PathBuf::from(worker);
+                if Path::new("state/slots/slot-1.lock/owner").is_file() && !worker.is_symlink() {
+                    fs::rename(&worker, worker.with_extension("backup")).unwrap();
+                    symlink(worker.with_extension("backup"), worker).unwrap();
+                }
             }
             let ready = batch().join("ready").exists();
             println!("{}", if ready { 2_000_100_000 } else { 2_000_000_000 });
@@ -408,6 +415,16 @@ fn admission(f: &Fixture) {
         .run(126, false, PREPARER);
     stalled_start(f, "nonexecutable", 126);
     fs::rename(&backup, &tool).unwrap();
+    let mut redirected = f.case("redirect after admission", true);
+    redirected
+        .cmd
+        .env(CLOCK, f.root.join("bin/clock"))
+        .env("REDIRECT_ON_ADMISSION", &tool);
+    redirected.run(126, false, PREPARER);
+    assert!(tool.is_symlink());
+    fs::remove_file(&tool).unwrap();
+    fs::rename(&backup, &tool).unwrap();
+    f.clean();
     let ps = f.root.join("bin/ps");
     let hidden = ps.with_extension("backup");
     fs::rename(&ps, &hidden).unwrap();
@@ -766,7 +783,7 @@ fn main() {
         )
         .unwrap();
     }
-    symlink(
+    fs::copy(
         env::current_exe().unwrap(),
         fixture.root.join("pinned tools").join(PREPARER),
     )

@@ -725,6 +725,8 @@ class DepositCommand(DepositFixture):
         verifier = package / "trureturing-scoped-report"
         pin = self.root / "Meta/tools-release.json"
         state = self.root / "Golden/Frozen/state" / (MODULE + ".lean.json")
+        # Record every Git call during refusal, including inventory and blob reads.
+        git = self.env.pop("REAL_GIT")
         for missing in [(checker, verifier), (checker,), (verifier,)]:
             for tool in missing:
                 tool.rename(self.bin / tool.name)
@@ -741,6 +743,7 @@ class DepositCommand(DepositFixture):
                 pin.unlink(missing_ok=True)
             for tool in missing:
                 (self.bin / tool.name).rename(tool)
+        self.env["REAL_GIT"] = git
         self.run_deposit()
         self.assertIn("added=1", self.stdout)
         self.assertTrue(state.is_file())

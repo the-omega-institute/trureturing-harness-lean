@@ -16,6 +16,22 @@ fn index_entry(
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn ls_files(patterns: &[&str], tracked: bool) -> std::process::Command {
+    let mut git = std::process::Command::new("git");
+    // Callers supply their own :(glob) and :(literal) prefixes. Global literal
+    // mode would make those prefixes part of the filenames in both passes.
+    git.env_remove("GIT_LITERAL_PATHSPECS");
+    git.args(["--no-optional-locks", "ls-files", "-z", "--full-name"]);
+    if tracked {
+        git.arg("--stage");
+    } else {
+        git.args(["--others", "--exclude-standard"]);
+    }
+    git.arg("--").args(patterns);
+    git
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub fn inventory(
     patterns: &[&str],
     allow_links: bool,
@@ -30,14 +46,7 @@ pub fn inventory(
     }
     let mut paths = std::collections::BTreeMap::new();
     for tracked in [true, false] {
-        let mut git = Command::new("git");
-        git.args(["--no-optional-locks", "ls-files", "-z", "--full-name"]);
-        if tracked {
-            git.arg("--stage");
-        } else {
-            git.args(["--others", "--exclude-standard"]);
-        }
-        let output = git.arg("--").args(patterns).output()?;
+        let output = ls_files(patterns, tracked).output()?;
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }
@@ -74,4 +83,19 @@ pub fn inventory(
         }
     }
     Ok(paths)
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn inventory_uses_its_own_pathspecs_for_both_passes() {
+    use std::ffi::OsStr;
+
+    let patterns = [":(glob)src/**/*.rs", ":(literal)state/[item]"];
+    for tracked in [true, false] {
+        let git = ls_files(&patterns, tracked);
+        let supplied = git.get_args().skip_while(|arg| *arg != "--").skip(1);
+        assert!(supplied.eq(patterns));
+        let changes = git.get_envs().collect::<Vec<_>>();
+        assert_eq!(changes, [(OsStr::new("GIT_LITERAL_PATHSPECS"), None)]);
+    }
 }

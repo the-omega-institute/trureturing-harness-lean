@@ -2,7 +2,7 @@
 //! Recover early groups, canonical owners and published Report shards. The
 //! only cross-batch reuse is an exact address of an immutable published shard.
 use super::super::{
-    base::{Publications, Reader},
+    base::Reader,
     batch,
     evidence::Checkpoints,
     evidence_current::catalog_rows,
@@ -15,14 +15,102 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs,
+    env, fs,
     path::Path,
     rc::Rc,
+    time::Instant,
 };
 use tempfile::{NamedTempFile, TempPath};
 
 type Selections = BTreeMap<String, Names>;
 type Modules = BTreeMap<String, (String, Value)>;
+
+fn observed() -> bool {
+    super::observing(
+        env::var_os("LEAN_CACHE_OBSERVE").map(|v| v == "1"),
+        env::var("GITHUB_ACTIONS").as_deref() == Ok("true"),
+        env::var("GITHUB_JOB").as_deref() == Ok("current"),
+    )
+}
+
+pub(super) fn observe(kind: &str, name: &str, reason: &str) {
+    if observed() {
+        eprintln!(
+            "LEAN_CACHE_OBSERVATION {}",
+            json!({"kind":kind,"module":name,"reason":reason})
+        );
+    }
+}
+
+// Keep download time separate from the wait in the prefetch queue. A failed
+// download has no verified transport, size, or local restore time.
+pub(super) struct Transfer<'a, M> {
+    kind: &'static str,
+    shard: &'a str,
+    members: M,
+    cached: Option<bool>,
+    size: Option<u64>,
+    download: u128,
+}
+
+impl<'a, M: ExactSizeIterator<Item = &'a String> + Clone> Transfer<'a, M> {
+    fn report(&self, status: &str) {
+        for name in self.members.clone() {
+            observe(self.kind, name, status);
+        }
+    }
+
+    fn finish(&self, restore: Option<u128>, ok: bool) {
+        if observed() {
+            let transport = self.cached.map(|hit| {
+                if hit {
+                    "actions-cache"
+                } else {
+                    "github-release"
+                }
+            });
+            eprintln!(
+                "LEAN_CACHE_TRANSFER {}",
+                json!({"kind":self.kind,"shard":self.shard,"selected":self.members.len(),
+                "transport":transport,"archive_bytes":self.size,"download_ns":self.download,
+                "restore_ns":restore,"status":if ok{"completed"}else{"failed"}})
+            );
+        }
+    }
+
+    pub(super) fn fetch<T>(
+        kind: &'static str,
+        shard: &'a str,
+        members: M,
+        fetch: impl FnOnce() -> Result<(T, Option<bool>, u64)>,
+    ) -> Result<(T, Self)> {
+        let start = Instant::now();
+        let result = fetch();
+        let mut transfer = Self {
+            kind,
+            shard,
+            members,
+            cached: None,
+            size: None,
+            download: start.elapsed().as_nanos(),
+        };
+        let (file, cached, size) = result.inspect_err(|_| {
+            transfer.report("download-failed");
+            transfer.finish(None, false);
+        })?;
+        transfer.cached = cached;
+        transfer.size = Some(size);
+        transfer.report("fetched");
+        Ok((file, transfer))
+    }
+
+    pub(super) fn install<T>(self, install: impl FnOnce() -> Result<T>) -> Result<T> {
+        let start = Instant::now();
+        let result = install().inspect_err(|_| self.report("restore-failed"));
+        self.finish(Some(start.elapsed().as_nanos()), result.is_ok());
+        result
+    }
+}
 
 pub(in crate::report_cache) fn matching(
     layout: &Value,
@@ -60,18 +148,22 @@ struct Address {
 }
 
 impl Address {
-    fn download(&self, reader: &mut impl Publications, parent: &Path) -> Result<Rc<TempPath>> {
+    fn download(&self, reader: &mut Reader, parent: &Path) -> Result<(Rc<TempPath>, bool)> {
         let file = NamedTempFile::new_in(parent)?;
-        reader.shard(
-            false,
+        let hit = self.fetch(reader, false, file.as_file())?;
+        Ok((Rc::new(file.into_temp_path()), hit))
+    }
+
+    fn fetch(&self, reader: &mut Reader, combined: bool, file: &fs::File) -> Result<bool> {
+        reader.read_shard(
+            combined,
             &self.version,
             &self.asset,
             &self.key,
             &self.sha256,
             self.bytes,
-            file.as_file(),
-        )?;
-        Ok(Rc::new(file.into_temp_path()))
+            file,
+        )
     }
 }
 
@@ -98,26 +190,31 @@ impl Archives {
     }
     fn get(
         &mut self,
-        reader: &mut impl Publications,
+        reader: &mut Reader,
         parent: &Path,
         address: Address,
-    ) -> Result<Rc<TempPath>> {
+    ) -> Result<(Rc<TempPath>, Option<bool>)> {
         let limit = (u128::from(self.bytes) + Self::free(parent)?).saturating_sub(6 << 30);
         self.evict(limit);
         if let Some(i) = self.files.iter().position(|(a, _)| a == &address) {
             let (_, path) = self.files.remove(i).ok_or("missing cached Report shard")?;
             self.files.push_back((address, path.clone()));
-            return Ok(path);
+            return Ok((path, None));
         }
         self.evict(limit.saturating_sub(u128::from(address.bytes)));
-        let file = address.download(reader, parent)?;
+        let (file, hit) = address.download(reader, parent)?;
         if super::retain(address.bytes, Self::free(parent)?) {
             self.evict((2 << 30) - u128::from(address.bytes));
             self.bytes += address.bytes;
             self.files.push_back((address, file.clone()));
         }
-        Ok(file)
+        Ok((file, Some(hit)))
     }
+}
+
+enum Published {
+    Separate(Rc<TempPath>),
+    Combined(fs::File),
 }
 
 pub(in crate::report_cache) struct Recovery<'a> {
@@ -292,7 +389,7 @@ impl<'a> Recovery<'a> {
             row["bytes"] = json!(size);
             row["sha256"] = json!(digest);
             let read = (|| {
-                let file = Address::deserialize(&row)?.download(reader, &self.parent()?)?;
+                let (file, _) = Address::deserialize(&row)?.download(reader, &self.parent()?)?;
                 self.install(&file, &row, &selections[group], Names::new())
             })();
             hits.extend(admit(false, read, group)?);
@@ -356,7 +453,7 @@ impl<'a> Recovery<'a> {
         for (asset, (tag, size, digest)) in archives::candidates(&candidates).0 {
             let read = (|| {
                 let mut row = json!({"key":asset,"asset":asset,"version":tag,"sha256":digest,"bytes":size,"artifact_kind":"report"});
-                let file = Address::deserialize(&row)?.download(reader, &self.parent()?)?;
+                let (file, _) = Address::deserialize(&row)?.download(reader, &self.parent()?)?;
                 let members: Names =
                     serde_json::from_value(report_shard::members(json!(&**file))?)?;
                 if members.is_empty() || members.iter().any(|n| !keys.contains_key(n)) {
@@ -420,12 +517,15 @@ impl<'a> Recovery<'a> {
                 .map(|old| json!([old["key"], old["shard"], old.get("report_inputs").is_some()]));
             rows[n] = json!([self.targets[n]["key"], published]);
         }
-        let (groups, candidates, _): (Vec<(String, Names)>, Names, Value) =
+        let (groups, candidates, reasons): (Vec<(String, Names)>, Names, BTreeMap<String, String>) =
             serde_json::from_value(archives::published_reports(json!([
                 separate,
                 self.projections,
                 rows
             ]))?)?;
+        for (module, reason) in reasons {
+            observe("report", &module, &reason);
+        }
         let sizes = groups
             .iter()
             .map(|(group, _)| index["shards"][group]["bytes"].as_u64().unwrap_or(u64::MAX))
@@ -433,55 +533,78 @@ impl<'a> Recovery<'a> {
         let ahead = final_report::prefetch(&sizes);
         let mut pending = Vec::new();
         let mut lake_reader = None;
-        let project = |names: &Names| candidates.intersection(names).cloned().collect::<Names>();
-        for (group, names) in groups {
+        for (position, (group, names)) in groups.iter().enumerate() {
             let row = &index["shards"][group];
-            if !separate {
-                let mut modules = BTreeMap::new();
-                for n in names {
-                    let key = self.targets[&n]["key"]
-                        .as_str()
-                        .ok_or("missing report key")?;
-                    let binding = &self.modules[&n];
-                    let path = binding[0].as_str().ok_or("missing report source")?;
-                    modules.insert(n, (key.to_owned(), path.to_owned(), binding[2].clone()));
-                }
-                restored.extend(final_report::restore_download(
-                    self.root,
-                    reader,
-                    row,
-                    modules,
-                    true,
-                    &mut lake_reader,
-                )?);
-                continue;
-            }
-            let fetch = (|| {
-                if row["artifact_kind"] != "report"
+            let fetch = Transfer::fetch("report", group, names.iter(), || {
+                if row["artifact_kind"] != index["kind"]
                     || !names.is_subset(&Names::deserialize(&row["members"])?)
                 {
                     return Err("shard content differs from publication index".into());
                 }
                 let parent = self.parent()?;
-                self.archives
-                    .get(reader, &parent, Address::deserialize(row)?)
-            })();
-            match fetch {
-                Ok(file) if ahead => pending.push((file, row, names)),
-                Ok(file) => restored.extend(self.install(&file, row, &names, project(&names))?),
-                Err(error) => {
-                    if final_report::interrupted(error.as_ref()) {
-                        return Err(error);
-                    }
-                    for (file, row, names) in pending {
-                        restored.extend(self.install(&file, row, &names, project(&names))?)
-                    }
-                    return Err(error);
+                let address = Address::deserialize(row)?;
+                let size = address.bytes;
+                if separate {
+                    let (file, cached) = self.archives.get(reader, &parent, address)?;
+                    Ok((Published::Separate(file), cached, size))
+                } else {
+                    let file = tempfile::tempfile_in(parent)?;
+                    let hit = address.fetch(reader, true, &file)?;
+                    Ok((Published::Combined(file), Some(hit), size))
                 }
+            });
+            let result = match fetch {
+                Ok(piece) => {
+                    pending.push((piece, row, names));
+                    if ahead && position + 1 < groups.len() {
+                        continue;
+                    }
+                    Ok(())
+                }
+                Err(error) if final_report::interrupted(error.as_ref()) => return Err(error),
+                Err(error) => Err(error),
+            };
+            // Both publication formats download the same bounded prefix.
+            // A failed download is observed before installing its predecessors.
+            for ((file, transfer), row, names) in pending.drain(..) {
+                let staged = names.intersection(&candidates).cloned().collect::<Names>();
+                let added = transfer.install(|| match file {
+                    Published::Separate(file) => self.install(&file, row, names, staged),
+                    Published::Combined(file) => {
+                        let mut modules = BTreeMap::new();
+                        for n in names {
+                            let key = self.targets[n]["key"]
+                                .as_str()
+                                .ok_or("missing report key")?;
+                            let binding = &self.modules[n];
+                            let path = binding[0].as_str().ok_or("missing report source")?;
+                            modules.insert(
+                                n.clone(),
+                                (key.to_owned(), path.to_owned(), binding[2].clone()),
+                            );
+                        }
+                        final_report::restore_combined(
+                            self.root,
+                            file,
+                            row,
+                            modules,
+                            &mut lake_reader,
+                        )
+                    }
+                })?;
+                for name in names {
+                    let status = if candidates.contains(name) {
+                        "candidate-staged"
+                    } else if added.contains(name) {
+                        "installed"
+                    } else {
+                        "conflict"
+                    };
+                    observe("report", name, status);
+                }
+                restored.extend(added.difference(&candidates).cloned());
             }
-        }
-        for (file, row, names) in pending {
-            restored.extend(self.install(&file, row, &names, project(&names))?)
+            result?;
         }
         Ok(())
     }
@@ -532,6 +655,94 @@ mod tests {
         assert!(matching(&layout, &"d".repeat(40), &mathlib, &names, &targets).is_err());
         layout["groups"]["Again"] = group;
         assert!(matching(&layout, &source, &mathlib, &names, &targets).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn both_index_formats_fetch_the_bounded_prefix_before_validating_the_first_archive(
+    ) -> Result<()> {
+        use crate::report_cache::transport::Http;
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, Mutex};
+        use ureq::{
+            http::{Request, Response},
+            middleware::MiddlewareNext,
+            Agent, Body, SendBody,
+        };
+
+        for separate in [false, true] {
+            for bounded in [false, true] {
+                let temp = tempfile::tempdir()?;
+                let root = temp.path();
+                let build = root.join(".lake/build");
+                let suffix = if separate { "-report" } else { "" };
+                let tag = format!("lean-modules-{}{suffix}", "a".repeat(40));
+                let body = b"bad archive";
+                let sha = format!("{:x}", Sha256::digest(body));
+                let mut release =
+                    json!({"id":1,"tag_name":tag,"draft":false,"prerelease":false,"assets":[]});
+                let mut index = json!({"schema":"lean-module-shards-v1","targets":{},"shards":{}});
+                if separate {
+                    index["kind"] = json!("report");
+                }
+                let modules = json!({"A":["A.lean",".",null],"B":["B.lean",".",null]});
+                let targets = json!({"A":{"key":"a"},"B":{"key":"b"}});
+                for (id, module, group) in [(1, "A", "Z"), (2, "B", "A")] {
+                    let asset = format!("{group}.tar.gz");
+                    let size = if bounded || id == 1 {
+                        body.len()
+                    } else {
+                        1 << 30
+                    };
+                    release["assets"].as_array_mut().unwrap().push(json!({
+                        "name":asset,"id":id,"size":size,"digest":format!("sha256:{sha}"),"state":"uploaded"
+                    }));
+                    index["targets"][module] = json!({"key":targets[module]["key"],"shard":group,"report_inputs":[module]});
+                    let shard = &mut index["shards"][group];
+                    *shard = json!({"members":[module],"key":group,"asset":asset,"version":tag,"sha256":sha,"bytes":size});
+                    if separate {
+                        shard["artifact_kind"] = json!("report");
+                        shard["fingerprint"] = json!("f".repeat(64));
+                    }
+                }
+                let paths = Arc::new(Mutex::new(Vec::new()));
+                let requests = Arc::clone(&paths);
+                let agent = Agent::config_builder()
+                    .middleware(move |request: Request<SendBody>, _: MiddlewareNext<'_>| {
+                        let path = request.uri().path();
+                        let data = if path.contains("/releases/tags/") {
+                            serde_json::to_vec(&release).unwrap()
+                        } else {
+                            requests
+                                .lock()
+                                .unwrap()
+                                .push(path.rsplit('/').next().unwrap().to_owned());
+                            body.to_vec()
+                        };
+                        Ok(Response::builder()
+                            .status(200)
+                            .header("Content-Length", data.len())
+                            .body(Body::builder().data(data))
+                            .unwrap())
+                    })
+                    .build()
+                    .new_agent();
+                let mut reader = Reader::test_worker(Http::test_reader(agent));
+                let mut recovery = Recovery::new(root, &modules, &targets, "", "", &build)?;
+                let mut restored = Names::new();
+                let wanted = Names::from(["A".into(), "B".into()]);
+                let error = recovery
+                    .published(&mut reader, &index, &wanted, &mut restored)
+                    .unwrap_err();
+                assert!(restored.is_empty());
+                let expected = if bounded {
+                    vec!["Z.tar.gz", "A.tar.gz"]
+                } else {
+                    vec!["Z.tar.gz"]
+                };
+                assert_eq!(*paths.lock().unwrap(), expected, "{error}");
+            }
+        }
         Ok(())
     }
 

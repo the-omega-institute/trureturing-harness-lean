@@ -1,5 +1,11 @@
 #![cfg(not(verus_keep_ghost))]
-use super::{super::activation::Workspace, choose, portable, report_hits, seed_job, Choice};
+use super::{
+    super::{
+        activation::Workspace,
+        archive::{observe, Transfer},
+    },
+    choose, portable, report_hits, seed_job, Choice,
+};
 use crate::{
     compiler_install::runtime::{check_space, field, Module, RestoreRequest, Shard},
     final_report,
@@ -13,7 +19,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, env, fs, path::Path, time::Instant};
+use std::{collections::BTreeMap, env, fs, path::Path};
 
 #[derive(Default, Serialize)]
 struct Stats {
@@ -169,25 +175,6 @@ struct Batch {
     modules: Value,
 }
 
-fn observed() -> bool {
-    env::var("LEAN_CACHE_OBSERVE").map_or_else(
-        |_| {
-            env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
-                && env::var("GITHUB_JOB").as_deref() == Ok("current")
-        },
-        |value| value == "1",
-    )
-}
-
-fn observe(kind: &str, name: &str, reason: &str) {
-    if observed() {
-        eprintln!(
-            "LEAN_CACHE_OBSERVATION {}",
-            json!({"kind":kind,"module":name,"reason":reason})
-        );
-    }
-}
-
 fn batches(
     scope: &Scope,
     inventory: &Value,
@@ -264,28 +251,6 @@ struct Hits {
 }
 
 impl Batch {
-    fn observe(&self, reason: &str) {
-        for name in &self.request.members {
-            observe("compiler", name, reason);
-        }
-    }
-    fn transfer(
-        &self,
-        transport: Option<&str>,
-        size: Option<u64>,
-        download: u128,
-        restore: Option<u128>,
-        ok: bool,
-    ) {
-        if observed() {
-            eprintln!(
-                "LEAN_CACHE_TRANSFER {}",
-                json!({"kind":"compiler","shard":self.name,"selected":self.request.members.len(),
-                "transport":transport,"archive_bytes":size,"download_ns":download,"restore_ns":restore,
-                "status":if ok{"completed"}else{"failed"}})
-            );
-        }
-    }
     fn recover(
         &self,
         root: &Path,
@@ -300,7 +265,6 @@ impl Batch {
         }
         fs::create_dir_all(&lake)?;
         let row = &index["shards"][&self.name];
-        let start = Instant::now();
         let download = || -> Result<_> {
             let members = Names::deserialize(&row["members"])?;
             if index["kind"] != row["artifact_kind"]
@@ -312,23 +276,14 @@ impl Batch {
             check_space(&lake, size)?;
             let file = tempfile::tempfile_in(&lake)?;
             let hit = fetch(row, &file)?;
-            Ok((
-                file,
-                if hit {
-                    "actions-cache"
-                } else {
-                    "github-release"
-                },
-                size,
-            ))
+            Ok((file, Some(hit), size))
         };
-        let (file, transport, size) = download().inspect_err(|_| {
-            self.observe("download-failed");
-            self.transfer(None, None, start.elapsed().as_nanos(), None, false);
-        })?;
-        let download = start.elapsed().as_nanos();
-        self.observe("fetched");
-        let start = Instant::now();
+        let (file, transfer) = Transfer::fetch(
+            "compiler",
+            &self.name,
+            self.request.members.iter(),
+            download,
+        )?;
         let install = || -> Result<_> {
             let mask = report_shard::InstallMask::block()?;
             let scratch = tempfile::tempdir_in(&lake)?;
@@ -355,15 +310,7 @@ impl Batch {
             mask.check()?;
             Ok(result.restored)
         };
-        let result = install().inspect_err(|_| self.observe("restore-failed"));
-        self.transfer(
-            Some(transport),
-            Some(size),
-            download,
-            Some(start.elapsed().as_nanos()),
-            result.is_ok(),
-        );
-        let added = result?;
+        let added = transfer.install(install)?;
         for name in &self.request.members {
             let reason = if !added.contains(name) {
                 "conflict"

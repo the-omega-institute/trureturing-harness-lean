@@ -25,6 +25,17 @@ fn outstanding(selected: bool, installed: bool) -> bool {
     selected && !installed
 }
 
+// An explicit switch always takes precedence over the runner default.
+#[cfg_attr(verus_keep_ghost, verus_spec(enabled => ensures
+    enabled == (match setting { Some(v) => v, None => actions && current }),
+))]
+fn observing(setting: Option<bool>, actions: bool, current: bool) -> bool {
+    match setting {
+        Some(enabled) => enabled,
+        None => actions && current,
+    }
+}
+
 mod activation;
 mod archive;
 pub(crate) mod compilers;
@@ -127,6 +138,17 @@ fn recover<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observations_default_to_current_actions_jobs_and_allow_an_explicit_override() {
+        for actions in [false, true] {
+            for current in [false, true] {
+                assert_eq!(observing(None, actions, current), actions && current);
+                assert!(observing(Some(true), actions, current));
+                assert!(!observing(Some(false), actions, current));
+            }
+        }
+    }
 
     #[test]
     fn cache_coverage_never_double_counts_and_reserve_boundaries_are_inclusive() {

@@ -175,8 +175,12 @@ The eight-file Actions package alone cannot supply these inputs.
 
 The paired worker and companion require a checkout without a tools pin,
 `FULL_BUILD=1` and an absolute executable `TRURETURING_REPORT_TARGETS`.
-The current host selects `report_progress.py` for `publish` (`work`) and
-`finalize-lane` (`cache-final-lane`).
+The owner checks the installed worker before choosing the publication entry.
+A native worker receives `report-worker publish` for ordinary work and
+`report-worker run PUBLISHER` for lane finalization. Historical workers
+receive `report-worker run SCRIPT` with the owner's `report_progress.py`
+adapter. Keep the `work` or `cache-final-lane` arguments and inherited
+installation guard in both cases. Start exactly one worker after selection.
 
 For ordinary publication, a driver started by this worker can send
 `{"reports":["A"],"inputs":["B"]}` on stdin to the same executable with

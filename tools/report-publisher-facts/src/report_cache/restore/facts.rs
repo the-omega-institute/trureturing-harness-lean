@@ -26,10 +26,41 @@ pub(super) struct Summary {
     named_material_owners: usize,
 }
 
+// Each cached root is canonical, but a later frontier may supply an earlier
+// module name. Python's manifest preserves the first occurrence across roots.
+#[derive(Default)]
+struct Entries {
+    order: Vec<String>,
+    values: Keys,
+}
+
+impl Entries {
+    fn record(&mut self, name: &str, value: &str) -> Result<()> {
+        if let Some(previous) = self.values.get(name) {
+            if previous != value {
+                return Err(format!("incompatible protected Report facts for {name}").into());
+            }
+        } else {
+            self.order.push(name.to_owned());
+            self.values.insert(name.to_owned(), value.to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Entries {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.order.iter().map(|name| (name, &self.values[name])))
+    }
+}
+
 #[derive(Default)]
 struct Facts {
-    keys: Keys,
-    rows: Keys,
+    keys: Entries,
+    rows: Entries,
     owners: Names,
 }
 
@@ -41,14 +72,7 @@ impl Facts {
             let sha = row["origin"]["report_sha256"]
                 .as_str()
                 .ok_or("missing Report origin")?;
-            if self
-                .rows
-                .entry(module.clone())
-                .or_insert_with(|| sha.to_owned())
-                != sha
-            {
-                return Err(format!("incompatible protected Report facts for {module}").into());
-            }
+            self.rows.record(module, sha)?;
             let names = declarations.entry(module.clone()).or_default();
             for d in row["declarations"]
                 .as_array()
@@ -67,7 +91,7 @@ impl Facts {
                 self.materials(templates, &declarations);
             }
         }
-        self.keys.insert(name.into(), key.into());
+        self.keys.record(name, key)?;
         Ok(facts.keys().cloned().collect())
     }
 
@@ -99,12 +123,12 @@ impl Facts {
         }
     }
 
-    fn publish(&self, destination: &Path) -> Result<()> {
+    fn write_manifest(&self, destination: &Path) -> Result<()> {
         #[derive(Serialize)]
         struct Manifest<'a> {
             schema: &'static str,
-            keys: &'a Keys,
-            rows: &'a Keys,
+            keys: &'a Entries,
+            rows: &'a Entries,
         }
         let destination_parent = destination
             .parent()
@@ -120,8 +144,13 @@ impl Facts {
             },
         )?;
         file.persist(destination)?;
+        Ok(())
+    }
+
+    fn publish(&self, destination: &Path) -> Result<()> {
+        self.write_manifest(destination)?;
         if let Some(output) =
-            env::var_os("GITHUB_OUTPUT").filter(|v| !self.keys.is_empty() && !v.is_empty())
+            env::var_os("GITHUB_OUTPUT").filter(|v| !self.keys.order.is_empty() && !v.is_empty())
         {
             let mut writer = OpenOptions::new().append(true).create(true).open(output)?;
             writeln!(writer, "facts-manifest={}", destination.display())?;
@@ -225,7 +254,7 @@ impl Recovery<'_> {
         }
         let summary = Summary {
             report_roots: roots.len(),
-            fact_hits: facts.keys.len(),
+            fact_hits: facts.keys.order.len(),
             fact_covered: reports.intersection(&covered).count(),
             report_frontier: visited.len(),
             named_material_owners: named.len(),
@@ -298,6 +327,43 @@ mod tests {
             )])))
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_preserves_first_hits_and_shared_rows_across_waves() -> Result<()> {
+        let roots = Names::from(["D5.A".into(), "D5.Z".into()]);
+        let members = Names::from(["D5.A".into(), "D5.B".into(), "D5.Z".into()]);
+        let graph = Graph::from([("D5.A".into(), Names::from(["D5.B".into()]))]);
+        let row = |sha: &str| json!({"origin":{"report_sha256":sha},"declarations":[],"header":{}});
+        let mut facts = Facts::default();
+        let mut waves = Vec::new();
+        frontier::traverse(&roots, &members, &graph, |names| {
+            waves.push(names.clone());
+            let (name, key, content) = if names.contains("D5.Z") {
+                ("D5.Z", "kz", json!({"facts":{"D5.Z":row("z")}}))
+            } else {
+                (
+                    "D5.B",
+                    "kb",
+                    json!({"facts":{"D5.B":row("b"),"D5.Z":row("z")}}),
+                )
+            };
+            Ok(Graph::from([(
+                name.into(),
+                facts.add(name, key, &content)?,
+            )]))
+        })?;
+        assert_eq!(waves, [roots, Names::from(["D5.B".into()])]);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("selection");
+        facts.write_manifest(&path)?;
+        let expected = br#"{"schema":"lean-report-fact-selection-v1","keys":{"D5.Z":"kz","D5.B":"kb"},"rows":{"D5.Z":"z","D5.B":"b"}}"#;
+        assert_eq!(std::fs::read(&path)?, expected);
+        assert!(facts
+            .add("D5.B", "kb", &json!({"facts":{"D5.Z":row("bad")}}))
+            .is_err());
+        assert_eq!(std::fs::read(&path)?, expected);
         Ok(())
     }
 

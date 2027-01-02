@@ -309,7 +309,9 @@ where
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(crate) use native::{interrupted, prerequisite_error, publish, restore_download, run};
+pub(crate) use native::{
+    interrupted, prerequisite_error, publish, restore_combined, restore_download, run,
+};
 
 #[cfg(not(verus_keep_ghost))]
 mod native {
@@ -846,6 +848,31 @@ mod native {
         combined: bool,
         reader: &mut Option<report_trace::Reader>,
     ) -> Result<Names> {
+        restore_with(root, raw, modules, combined, reader, |row, lake| {
+            row.download(lake, remote, combined)
+        })
+    }
+
+    // Hosted restore may already have fetched a bounded prefix of combined
+    // archives. Keep their private handles and the same verification path.
+    pub(crate) fn restore_combined(
+        root: &Path,
+        file: fs::File,
+        raw: &Value,
+        modules: Modules,
+        reader: &mut Option<report_trace::Reader>,
+    ) -> Result<Names> {
+        restore_with(root, raw, modules, true, reader, |_, _| Ok(file))
+    }
+
+    fn restore_with(
+        root: &Path,
+        raw: &Value,
+        modules: Modules,
+        combined: bool,
+        reader: &mut Option<report_trace::Reader>,
+        fetch: impl FnOnce(&Shard, &Path) -> Result<fs::File>,
+    ) -> Result<Names> {
         let mut row = Shard::deserialize(raw)?;
         let fingerprint = match (combined, raw.get("artifact_kind")) {
             (false, Some(kind)) if kind == "report" => Some(
@@ -874,7 +901,7 @@ mod native {
             return Err("unsafe restore destination".into());
         }
         fs::create_dir_all(&lake)?;
-        let file = row.download(&lake, remote, combined)?;
+        let file = fetch(&row, &lake)?;
         let installed = selection.install(root, reader, || {
             downloaded(file, row.bytes, &row.sha256, fingerprint)
         })?;

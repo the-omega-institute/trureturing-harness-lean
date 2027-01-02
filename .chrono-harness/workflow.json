@@ -44,7 +44,26 @@
     ],
     "evidence": ".chrono-harness/state/integration.json"
   },
-  "retirements": [],
+  "retirements": [
+    {
+      "kind": "test",
+      "id": "benchmark-producer-inputs-policy",
+      "replacement": null,
+      "reason": "The host retired its scoped benchmark and the producer's only caller in #46370."
+    },
+    {
+      "kind": "script",
+      "id": "benchmark-producer-inputs",
+      "replacement": null,
+      "reason": "The host retired its scoped benchmark and the producer's only caller in #46370."
+    },
+    {
+      "kind": "script",
+      "id": "benchmark-producer-inputs-policy",
+      "replacement": null,
+      "reason": "The host retired its scoped benchmark and the producer's only caller in #46370."
+    }
+  ],
   "migrations": [],
   "historical_profiles": []
 }

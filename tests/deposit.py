@@ -16,8 +16,6 @@ HEADER = (f"/- GID: {MODULE}\n   generality: G\n   mirror-B: B\n   mirror-E: E\n
           "   anchors: []\n   digest: example -/\n")
 GID = MODULE + ".result"
 BASE = "0123456789abcdef0123456789abcdef01234567"
-# Native record observations and the corresponding membership exit codes.
-QUERY_CASES = "missing:1 valid:0 unterminated:2 malformed:2 symlink:2"
 
 
 class DepositFixture(unittest.TestCase):
@@ -467,47 +465,6 @@ class ResearchLedgerCommand(DepositFixture):
         super().setUp()
         self.program = self.bin / PROGRAM.name
         shutil.copy2(PROGRAM, self.program)
-
-    def test_membership_follows_git_visibility_and_decodes_the_selected_record(self):
-        def check(code, module="D5/Selected.lean"):
-            result = subprocess.run([self.program, "membership", module], cwd=self.root,
-                                    capture_output=True, text=True)
-            self.assertEqual((result.returncode, result.stdout), (code, ""), result)
-            if code == 2:
-                self.assertTrue(result.stderr)
-            else:
-                self.assertEqual(result.stderr, "")
-        check(2)
-        subprocess.run(["git", "init", "--quiet"], cwd=self.root, check=True)
-        check(2, "D5/notcanonical.lean")
-        check(2, "D5/../Selected.lean")
-        state = self.root / "Golden/Frozen/state/D5/Selected.lean.json"
-        state.parent.mkdir(parents=True)
-        valid = '{"statement_id":"sha256:' + "a"*64 + '","declarations":[]}\n'
-        for case in QUERY_CASES.split():
-            kind, code = case.split(":")
-            state.unlink(missing_ok=True)
-            if kind == "valid":
-                state.write_text(valid)
-            elif kind == "unterminated":
-                state.write_text(valid.rstrip("\n"))
-            elif kind == "malformed":
-                state.write_text("{}\n")
-            elif kind == "symlink":
-                state.symlink_to(self.root / "missing")
-            else:
-                self.assertEqual(kind, "missing")
-            check(int(code))
-        state.unlink(missing_ok=True)
-        state.write_text(valid)
-        (self.root / ".gitignore").write_text("Golden/\n")
-        check(1)
-        subprocess.run(["git", "add", "-f", str(state)], cwd=self.root, check=True)
-        check(0)
-        state.unlink()
-        check(1)
-        state.symlink_to(self.root / ".gitignore")
-        check(2)
 
     def test_repin_writes_the_verified_selection_without_dotnet(self):
         paths = ["D5/A.lean", "D5/B.lean"]

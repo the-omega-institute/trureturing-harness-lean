@@ -7847,10 +7847,6 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:tools/shared/frozen_membership.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:tools/frozen-refresh/src/membership_reader.rs"
         },
         {

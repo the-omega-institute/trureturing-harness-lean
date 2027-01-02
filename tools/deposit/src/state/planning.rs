@@ -244,16 +244,8 @@ mod runtime {
         }
         let mut checked = BTreeMap::new();
         if !reports.is_empty() {
-            let pinned = std::env::var_os("STRATALINT_FROZEN_REFRESH_MEASURER");
-            let fallback = if repin {
-                std::env::var_os("TRURETURING_AGENT_SCRIPTS_ROOT")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "build/agent-scripts".into())
-            } else {
-                ".".into()
-            };
-            let tool = pinned.as_ref().unwrap_or(&fallback);
-            for item in run(reports, Path::new(tool), pinned.is_some())? {
+            let tool = std::env::var_os("STRATALINT_FROZEN_REFRESH_MEASURER").unwrap_or_default();
+            for item in run(reports, Path::new(&tool))? {
                 checked.insert(item.module, (item.mathlib_only, item.declarations));
             }
         }

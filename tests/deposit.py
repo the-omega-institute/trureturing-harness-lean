@@ -237,6 +237,10 @@ class DepositFixture(unittest.TestCase):
         state.parent.mkdir(parents=True)
         state.write_text(initial)
         changed = dict(row, declarations=[dict(decl, statement_id=other)])
+        del env["STRATALINT_FROZEN_REFRESH_MEASURER"]
+        prepare([changed], error="STRATALINT_FROZEN_REFRESH_MEASURER")
+        self.assertEqual(state.read_text(), initial)
+        env["STRATALINT_FROZEN_REFRESH_MEASURER"] = str(tool)
         plan = prepare([changed])[0]
         self.assertEqual(plan["previous"], initial)
         self.assertNotEqual(plan["candidate"], initial)
@@ -257,12 +261,9 @@ class DepositFixture(unittest.TestCase):
         self.assertEqual(state.read_text(), strict)
 
     def test_measure_frozen_bounds_request_and_returns_only_checked_rows(self):
-        script = self.root / "tools/scripts/agent/frozen-dependencies.sh"
-        script.parent.mkdir(parents=True, exist_ok=True)
-        script.write_text("#!/bin/bash\necho instrumented\ncp \"$1\" request.json\ncp measured.json \"$2\"\n")
         pinned = self.root / "pinned tool"
         pinned.write_text("#!/bin/bash\n[ \"$1\" = measure-dependencies ] || exit 4\n"
-                          "exec /bin/bash tools/scripts/agent/frozen-dependencies.sh \"$2\" \"$3\"\n")
+                          "echo instrumented\ncp \"$2\" request.json\ncp measured.json \"$3\"\n")
         pinned.chmod(0o700)
         reports = [dict(module=f"D5.M{i}", imports=[], declarations=[]) for i in range(16)]
         measured = [dict(module=r["module"], strictEligible=True, declarations=[]) for r in reports]
@@ -270,9 +271,8 @@ class DepositFixture(unittest.TestCase):
         response.write_text(json.dumps(measured))
         request = self.root / "request.json"
 
-        def run(rows, mode="--agent-root"):
-            target = self.root if mode == "--agent-root" else pinned
-            return subprocess.run([PROGRAM, "measure-frozen", mode, target], cwd=self.root,
+        def run(rows, option="--pinned", tool=pinned):
+            return subprocess.run([PROGRAM, "measure-frozen", option, tool], cwd=self.root,
                                   input=json.dumps(rows), text=True, capture_output=True)
 
         for invalid in [[], reports + reports[:1], reports[:1] * 2]:
@@ -280,17 +280,25 @@ class DepositFixture(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertFalse(request.exists())
             self.assertEqual(result.stdout, "")
-        for mode in ["--pinned", "--agent-root"]:
-            result = run(reports, mode)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(request.read_text()), [r["module"] for r in reports])
-            self.assertEqual([r["module"] for r in json.loads(result.stdout)], json.loads(request.read_text()))
-            self.assertIn("instrumented", result.stderr)
+        legacy = self.root / "tools/scripts/agent/frozen-dependencies.sh"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text('touch request.json\n')
+        for option, tool in [("--agent-root", self.root), ("--pinned", pinned.name)]:
+            result = run(reports, option, tool)
+            self.assertEqual((result.returncode, result.stdout), (2, ""))
+            if option == "--pinned":
+                self.assertIn("explicit measurement path", result.stderr)
+            self.assertFalse(request.exists())
+        result = run(reports)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(request.read_text()), [r["module"] for r in reports])
+        self.assertEqual([r["module"] for r in json.loads(result.stdout)], json.loads(request.read_text()))
+        self.assertIn("instrumented", result.stderr)
         response.write_text(json.dumps(measured[:-1]))
         result = run(reports)
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertIn("missing modules", result.stderr)
-        script.write_text("exit 7\n")
+        pinned.write_text("#!/bin/bash\nexit 7\n")
         result = run(reports)
         self.assertEqual((result.returncode, result.stdout), (2, ""))
         self.assertIn("measurement exited 7", result.stderr)
@@ -1030,6 +1038,52 @@ class ResearchLedgerCommand(DepositFixture):
             self.assertIn("pin or declaration inventory", self.run_command(*refresh, status=2)[0])
             self.assertEqual(state.read_text(), bad)
         self.assertEqual((self.root / "measured").read_text(), "11")
+
+    def test_require_a_measurer_path_only_for_frozen_writes_that_need_it(self):
+        path = MODULE + ".lean"
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_text(HEADER)
+        self.native_fixture([path], "scoped report.json")
+        state = self.root / "Golden/Frozen/state" / (path + ".json")
+        report = ["--candidate-lean-report", "scoped report.json"]
+        add = ["ledger-align", "--add", path, *report]
+        repin = ["ledger-align", "--selector", path, *report]
+        refresh = ["ledger-align", "--refresh-annotations", *repin[1:]]
+        key = "STRATALINT_FROZEN_REFRESH_MEASURER"
+        tool = Path(self.env.pop(key))
+        tool.write_text(tool.read_text() + '\nopen("measured", "a").write("1")\n')
+        used = self.root / "measured"
+        override = self.root / "other agent"
+        self.env.pop("TRURETURING_AGENT_SCRIPTS_ROOT", None)
+        for root in (self.root, self.root / "build/agent-scripts", override):
+            legacy = root / "tools/scripts/agent/frozen-dependencies.sh"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("echo legacy >> measured\nexit 71\n")
+
+        for value in (None, "", tool.name):
+            if value is not None:
+                self.env[key] = value
+            message, _ = self.run_command(*add, status=2)
+            self.assertFalse(used.exists())
+            self.assertFalse(state.exists())
+            self.assertIn(key, message)
+        self.env[key] = str(tool)
+        self.run_command(*add)
+        self.assertEqual(used.read_text(), "1")
+        before = state.stat().st_ino, state.read_bytes()
+        del self.env[key]
+        self.run_command(*repin)
+        self.assertIn("unchanged=1", self.stdout)
+        for root in (None, override):
+            if root:
+                self.env["TRURETURING_AGENT_SCRIPTS_ROOT"] = str(root)
+            self.assertIn(key, self.run_command(*refresh, status=2)[0])
+            self.assertEqual((state.stat().st_ino, state.read_bytes()), before)
+        self.assertEqual(used.read_text(), "1")
+        self.env[key] = str(tool.relative_to(self.root))
+        self.run_command(*refresh)
+        self.assertEqual(used.read_text(), "11")
+        self.assertEqual((state.stat().st_ino, state.read_bytes()), before)
 
     def test_research_first_freeze_uses_explicit_report_without_dotnet(self):
         path = MODULE + ".lean"

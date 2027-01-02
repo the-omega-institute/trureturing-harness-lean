@@ -361,12 +361,11 @@ mod deposit {
             return Ok(());
         }
         if let [verb, mode, tool] = args.as_slice() {
-            if verb == "measure-frozen" && (mode == "--pinned" || mode == "--agent-root") {
+            if verb == "measure-frozen" && mode == "--pinned" {
                 return crate::state::measure(
                     io::stdin().lock(),
                     io::stdout().lock(),
                     Path::new(tool),
-                    mode == "--pinned",
                 )
                 .map_err(|reason| {
                     eprintln!("LEDGER_MEASUREMENT_INVALID {reason}");

@@ -23,6 +23,25 @@ fn valid_request(modules: usize, unique: bool) -> bool {
     (modules > 0 && modules <= 16) && unique
 }
 
+// On Unix a slash makes the command a path. A bare name would search PATH
+// and could select a different driver from the one the host intended.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (exists|i: int| 0 <= i < path.len() && #[trigger] path@[i] == 47)
+))]
+fn explicit_measurer(path: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= path.len(), forall|j: int| 0 <= j < i ==> #[trigger] path@[j] != 47,
+        decreases path.len() - i))]
+    while i < path.len() {
+        if path[i] == 47 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{check_batch, measure};
 #[cfg(not(verus_keep_ghost))]
@@ -230,10 +249,9 @@ mod runtime {
         input: impl Read,
         output: impl Write,
         tool: &Path,
-        pinned: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let reports: Vec<Report> = serde_json::from_reader(input)?;
-        let checked = run(reports, tool, pinned)?;
+        let checked = run(reports, tool)?;
         serde_json::to_writer(output, &checked)?;
         Ok(())
     }
@@ -241,12 +259,16 @@ mod runtime {
     pub(in crate::state) fn run(
         reports: Vec<Report>,
         tool: &Path,
-        pinned: bool,
     ) -> Result<Vec<Checked>, Box<dyn std::error::Error>> {
         let modules: Vec<_> = reports.iter().map(|r| r.module.as_str()).collect();
         let unique = modules.iter().collect::<BTreeSet<_>>().len() == modules.len();
         if !super::valid_request(modules.len(), unique) {
             return Err("expected 1 to 16 distinct measurement modules".into());
+        }
+        if !super::explicit_measurer(tool.as_os_str().as_encoded_bytes()) {
+            return Err(
+                "expected an explicit measurement path (STRATALINT_FROZEN_REFRESH_MEASURER)".into(),
+            );
         }
         let temp = tempfile::Builder::new()
             .prefix("frozen-dependencies-")
@@ -254,17 +276,9 @@ mod runtime {
         let request = temp.path().join("request.json");
         let response = temp.path().join("response.json");
         fs::write(&request, serde_json::to_vec(&modules)?)?;
-        let mut command = if pinned {
-            let mut child = Command::new(tool);
-            child.arg("measure-dependencies");
-            child
-        } else {
-            let mut child = Command::new("/bin/bash");
-            child.arg(tool.join("tools/scripts/agent/frozen-dependencies.sh"));
-            child
-        };
         // The caller bounds the entire process tree. Keep stdout for checked rows only.
-        let status = command
+        let status = Command::new(tool)
+            .arg("measure-dependencies")
             .arg(request)
             .arg(&response)
             .stdin(Stdio::null())

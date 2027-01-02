@@ -24,20 +24,96 @@ fn status(answer: Membership) -> i32 {
     }
 }
 
-// Only a successful miss may bypass record validation and report absence.
+// A directory scan may succeed with no rows even when a record exists.
+// Conversely a tracked file may be absent because Git skipped its checkout.
+enum Miss {
+    Missing,
+    Ignore { success: bool, quiet: bool },
+    Index { success: bool, ordinary: bool },
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == match evidence {
+    Miss::Missing => !listed,
+    Miss::Ignore { success, quiet } => !listed && success && quiet,
+    Miss::Index { success, ordinary } => listed && success && ordinary,
+}))]
+fn confirmed(listed: bool, evidence: Miss) -> bool {
+    match evidence {
+        Miss::Missing => !listed,
+        Miss::Ignore { success, quiet } => !listed && success && quiet,
+        Miss::Index { success, ordinary } => listed && success && ordinary,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(answer =>
-    requires read.requires(()),
+    requires read.requires(()), confirm.requires((true,)), confirm.requires((false,)),
     ensures match visible {
         Err(_) => answer == Membership::Failed,
-        Ok(false) => answer == Membership::Absent,
-        Ok(true) => read.ensures((), answer),
+        Ok(listed) => match answer {
+            Membership::Present => listed && read.ensures((), Membership::Present),
+            Membership::Absent => (!listed || read.ensures((), Membership::Absent))
+                && confirm.ensures((listed,), true),
+            Membership::Failed => (listed && read.ensures((), Membership::Failed)) ||
+                ((!listed || read.ensures((), Membership::Absent)) && confirm.ensures((listed,), false)),
+        },
     },
 ))]
-fn selected<E>(visible: Result<bool, E>, read: impl Fn() -> Membership) -> Membership {
-    match visible {
-        Err(_) => Membership::Failed,
-        Ok(false) => Membership::Absent,
-        Ok(true) => read(),
+fn selected<E>(
+    visible: Result<bool, E>,
+    read: impl Fn() -> Membership,
+    confirm: impl Fn(bool) -> bool,
+) -> Membership {
+    let listed = match visible {
+        Ok(listed) => listed,
+        Err(_) => return Membership::Failed,
+    };
+    if listed {
+        match read() {
+            Membership::Absent => (),
+            other => return other,
+        }
+    }
+    if confirm(listed) {
+        Membership::Absent
+    } else {
+        Membership::Failed
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn check_miss(path: &str, literal: &str, listed: bool) -> std::io::Result<Miss> {
+    let mut git = std::process::Command::new("git");
+    git.arg("--no-optional-locks")
+        .env_remove("GIT_LITERAL_PATHSPECS");
+    if listed {
+        // Only H identifies a normal tracked deletion. S is skip-worktree.
+        let result = git
+            .args(["ls-files", "-z", "--full-name", "-t", "--", literal])
+            .output()?;
+        return Ok(Miss::Index {
+            success: result.status.success(),
+            ordinary: result.stdout == format!("H {path}\0").as_bytes(),
+        });
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Miss::Missing),
+        Err(e) => Err(e),
+        Ok(_) => {
+            // Respect ignored untracked files without reading their contents.
+            // check-ignore rejects even implicit pathspec magic.
+            let result = git
+                .env_remove("GIT_GLOB_PATHSPECS")
+                .env_remove("GIT_NOGLOB_PATHSPECS")
+                .env_remove("GIT_ICASE_PATHSPECS")
+                .args(["check-ignore", "--quiet", "--", path])
+                .output()?;
+            // An unreadable nested .gitignore can leave a parent exclusion
+            // in force and still return success with a warning.
+            Ok(Miss::Ignore {
+                success: result.status.success(),
+                quiet: result.stdout.is_empty() && result.stderr.is_empty(),
+            })
+        }
     }
 }
 
@@ -57,7 +133,18 @@ fn query(module: &std::ffi::OsStr) -> Membership {
     let visible = git_inventory::inventory(&[&literal], false)
         .map(|entries| entries.contains_key(&path))
         .inspect_err(|e| eprintln!("LEDGER_FROZEN_INVALID {e}"));
-    selected(visible, || membership(std::path::Path::new("."), module))
+    selected(
+        visible,
+        || membership(std::path::Path::new("."), module),
+        |listed| {
+            let ok = check_miss(&path, &literal, listed)
+                .is_ok_and(|evidence| confirmed(listed, evidence));
+            if !ok {
+                eprintln!("LEDGER_FROZEN_INVALID cannot confirm absence of {path}");
+            }
+            ok
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -75,7 +75,7 @@ fn git(args: &[String]) {
     }
 }
 
-fn private_reader(root: &Path, bin: &Path, reader: &Path) {
+fn installed_pair(root: &Path, bin: &Path, driver: &Path, reader: &Path) {
     symlink(env::current_exe().unwrap(), bin.join("git")).unwrap();
     let state = root.join(STATE);
     fs::create_dir_all(state.parent().unwrap()).unwrap();
@@ -84,8 +84,8 @@ fn private_reader(root: &Path, bin: &Path, reader: &Path) {
         "a".repeat(64)
     );
     fs::write(&state, &record).unwrap();
-    let check = |args: &[&str], mode: &str, code: i32| {
-        let result = Command::new(reader)
+    let check = |entry: &Path, args: &[&str], mode: &str, code: i32| {
+        let result = Command::new(entry)
             .args(args)
             .current_dir(root)
             .env_clear()
@@ -115,9 +115,10 @@ fn private_reader(root: &Path, bin: &Path, reader: &Path) {
         &["membership", MODULE, "extra"],
         &["membership", "../D5/Example.lean"],
     ] {
-        check(args, "tracked", 2);
+        check(reader, args, "tracked", 2);
     }
     let args = ["membership", MODULE];
+    check(reader, &args, "tracked", 0);
     for (mode, code) in [
         ("ignored", 1),
         ("tracked", 0),
@@ -126,15 +127,20 @@ fn private_reader(root: &Path, bin: &Path, reader: &Path) {
         ("failed index", 2),
         ("failed others", 2),
     ] {
-        check(&args, mode, code);
+        check(driver, &args, mode, code);
     }
     assert_eq!(fs::read_to_string(&state).unwrap(), record);
     fs::write(&state, record.trim_end()).unwrap();
-    check(&args, "tracked", 2);
+    check(driver, &args, "tracked", 2);
     fs::remove_file(&state).unwrap();
-    check(&args, "tracked", 1);
+    check(driver, &args, "tracked", 1);
     fs::write(&state, &record).unwrap();
-    check(&args, "tracked", 0);
+    check(driver, &args, "tracked", 0);
+    let withdrawn = root.join("withdrawn");
+    fs::rename(reader, &withdrawn).unwrap();
+    check(driver, &args, "tracked", 2);
+    fs::rename(withdrawn, reader).unwrap();
+    check(driver, &args, "tracked", 0);
     assert_eq!(fs::read_to_string(&state).unwrap(), record);
 }
 
@@ -233,6 +239,6 @@ fn main() {
     let installed = env::var_os("FROZEN_MEMBERSHIP_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-frozen-membership").into());
     fs::copy(installed, &reader).unwrap();
-    private_reader(&root, &bin, &reader);
+    installed_pair(&root, &bin, &driver, &reader);
     println!("membership command cases passed");
 }

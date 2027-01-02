@@ -61,52 +61,6 @@ jobs:
             cmp "$stage/$member" "$installed/$member"
             test -x "$installed/$member"
           done
-          # The Rust membership tests replace the reader to inject failures.
-          # Exercise the actual installed pair on this runner as well.
-          git init --quiet "$RUNNER_TEMP/membership"
-          cd "$RUNNER_TEMP/membership"
-          module=D5/Example.lean
-          state="Golden/Frozen/state/$module.json"
-          mkdir -p Golden/Frozen/state/D5
-          printf '{"statement_id":"sha256:%064d","declarations":[]}\n' 0 > "$state"
-          check_membership() {
-            rc=0
-            "$installed/$driver" membership "$1" >stdout 2>stderr || rc=$?
-            printf 'membership %s expected %s, got %s\n' "$1" "$2" "$rc"
-            test "$rc" -eq "$2"
-            test ! -s stdout
-            if [ "$rc" -eq 2 ]; then
-              test -s stderr
-            else
-              test ! -s stderr
-            fi
-          }
-          # A complete deposit writer would accept this publication command.
-          rc=0
-          "$installed/$reader" project-frozen </dev/null >stdout 2>stderr || rc=$?
-          test "$rc" -eq 2
-          test ! -s stdout
-          test -s stderr
-          printf '/Golden/\n' > .git/info/exclude
-          check_membership "$module" 1
-          export GIT_INDEX_FILE="$RUNNER_TEMP/selected index"
-          git add -f -- "$state"
-          cp "$GIT_INDEX_FILE" "$RUNNER_TEMP/original index"
-          export GIT_LITERAL_PATHSPECS=1
-          check_membership "$module" 0
-          check_membership D5/Absent.lean 1
-          # Only genuine absence permits editing. Both failures must be reversible.
-          printf '{' > "$state"
-          check_membership "$module" 2
-          git show ":$state" > "$state"
-          check_membership "$module" 0
-          mv "$installed/$reader" "$RUNNER_TEMP/withdrawn-reader"
-          check_membership "$module" 2
-          mv "$RUNNER_TEMP/withdrawn-reader" "$installed/$reader"
-          check_membership "$module" 0
-          cmp "$GIT_INDEX_FILE" "$RUNNER_TEMP/original index"
-          git show ":$state" > "$RUNNER_TEMP/original record"
-          cmp "$state" "$RUNNER_TEMP/original record"
       - name: Exercise the unpacked refresh driver and reader
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/refresh-target

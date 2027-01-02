@@ -35,6 +35,23 @@ pub fn status(answer: Membership) -> i32 {
     }
 }
 
+// Only a successful miss may bypass record validation and report absence.
+#[cfg_attr(verus_keep_ghost, verus_spec(answer =>
+    requires read.requires(()),
+    ensures match visible {
+        Err(_) => answer == Membership::Failed,
+        Ok(false) => answer == Membership::Absent,
+        Ok(true) => read.ensures((), answer),
+    },
+))]
+fn selected<E>(visible: Result<bool, E>, read: impl Fn() -> Membership) -> Membership {
+    match visible {
+        Err(_) => Membership::Failed,
+        Ok(false) => Membership::Absent,
+        Ok(true) => read(),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod record {
     use super::{state_membership, Membership};
@@ -297,13 +314,9 @@ pub(crate) mod record {
             return Membership::Failed;
         };
         let literal = format!(":(literal){path}");
-        match crate::git_inventory::inventory(&[&literal], false) {
-            Err(e) => {
-                eprintln!("LEDGER_FROZEN_INVALID {e}");
-                Membership::Failed
-            }
-            Ok(entries) if entries.contains_key(&path) => membership(Path::new("."), module),
-            Ok(_) => Membership::Absent,
-        }
+        let visible = crate::git_inventory::inventory(&[&literal], false)
+            .map(|entries| entries.contains_key(&path))
+            .inspect_err(|e| eprintln!("LEDGER_FROZEN_INVALID {e}"));
+        super::selected(visible, || membership(Path::new("."), module))
     }
 }

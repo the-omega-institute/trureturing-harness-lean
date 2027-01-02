@@ -979,7 +979,11 @@ mod native {
 
         #[test]
         fn worker_combined_pointer_takes_precedence_even_when_its_index_is_missing() -> Result<()> {
-            let combined = json!({"mathlib":"math","targets":{"A":null}});
+            let keys = [("A".into(), "a".into())];
+            let combined = json!({
+                "mathlib":"math",
+                "targets":{"A":{"key":"a","shard":"G","report_inputs":[]}}
+            });
             for (link, selected) in [(None, true), (Some("missing"), false)] {
                 let mut index = combined.clone();
                 if let Some(link) = link {
@@ -989,9 +993,12 @@ mod native {
                     compiler: Some(index),
                     ..Default::default()
                 };
-                let reply = worker_baseline(&mut remote, "math", &[])?;
+                let reply = worker_baseline(&mut remote, "math", &keys)?;
                 if selected {
-                    assert_eq!(reply, json!({"index":combined,"compiler":true,"groups":[]}));
+                    assert_eq!(
+                        reply,
+                        json!({"index":combined,"compiler":true,"groups":[["G",["A"]]]})
+                    );
                     assert_eq!(remote.calls, ["latest:false", "latest:true"]);
                 } else {
                     assert_eq!(reply, json!({}));
@@ -1006,6 +1013,7 @@ mod native {
 
         #[test]
         fn worker_rejects_invalid_history_and_skips_unavailable_indexes() -> Result<()> {
+            let keys = [("A".into(), "a".into())];
             let mut remote = ReadHistory::default();
             for index in [
                 None,
@@ -1013,12 +1021,12 @@ mod native {
                 Some(json!({"mathlib":"other"})),
             ] {
                 remote.compiler = index;
-                assert_eq!(worker_baseline(&mut remote, "math", &[])?, json!({}));
+                assert_eq!(worker_baseline(&mut remote, "math", &keys)?, json!({}));
                 assert_eq!(remote.calls, ["latest:false", "latest:true"]);
                 remote.calls.clear();
             }
             remote.compiler = Some(json!({"combined_report_version":7}));
-            assert!(worker_baseline(&mut remote, "math", &[]).is_err());
+            assert!(worker_baseline(&mut remote, "math", &keys).is_err());
             assert_eq!(remote.calls, ["latest:false", "latest:true"]);
             Ok(())
         }

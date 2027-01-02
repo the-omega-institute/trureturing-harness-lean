@@ -108,6 +108,12 @@ mod native {
             "GIT_WORK_TREE",
             "GIT_INDEX_FILE",
             "GIT_COMMON_DIR",
+            // The interface inventory and recursive Lean source queries use
+            // their own pathspecs, including in Git children of Lake.
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
         ] {
             cmd.env_remove(key);
         }
